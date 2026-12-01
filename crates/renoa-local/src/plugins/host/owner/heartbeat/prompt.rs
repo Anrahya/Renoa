@@ -114,20 +114,30 @@ fn opening(now_label: &str, idle_minutes: Option<u16>, in_conversation: bool) ->
              - Never send external messages, spend money, book, or delete anything without asking first via {ASK}. Default to silence and end your turn without writing a chat reply."
         )
     } else {
-        let scope = if in_conversation {
-            "Look at the live conversation and MIND.md (Active, Hunches) to decide if there is genuinely helpful background work you can do right now — verifying a status, researching, drafting, or preparing a durable artifact with share_file or site_manage — or scheduling a follow_up for something time-sensitive."
+        let (scope, escalate, guard, silence) = if in_conversation {
+            (
+                "Look at the live conversation and MIND.md (Active, Hunches) to decide if there is genuinely helpful background work you can do right now — verifying a status, researching, drafting, or preparing a durable artifact with share_file or site_manage — or scheduling a follow_up for something time-sensitive.",
+                format!("{NOTIFY} (or {ASK})"),
+                format!("asking first via {ASK}"),
+                format!("{NOTIFY} or {ASK}"),
+            )
         } else {
-            "Decide if there is genuinely helpful background work you can do right now — verifying a status, researching, drafting, or preparing a durable artifact with share_file or site_manage."
+            (
+                "Decide if there is genuinely helpful background work you can do right now — verifying a status, researching, drafting, or preparing a durable artifact with share_file or site_manage.",
+                NOTIFY.to_owned(),
+                "the owner's explicit confirmation".to_owned(),
+                NOTIFY.to_owned(),
+            )
         };
         format!(
             "{HEADER}: the owner did not message you, and nothing you write here is shown in chat. It is now {now_label}.\n\
              Your job right now is NOT to reply — it is to act as a sharp chief of staff behind the scenes:\n\
              - Run any due quiet prep items listed below, and check automation_results (failed or skipped runs first) and any follow-ups you set.\n\
              - {scope}\n\
-             - If a background tool fails because of a persistent problem the owner must fix (such as expired auth, missing login, or a broken MCP connection), let them know once via {NOTIFY} (or {ASK}); do not interrupt for transient errors.\n\
-             - Never send external messages, spend money, book, or delete anything without asking first via {ASK}.\n\
+             - If a background tool fails because of a persistent problem the owner must fix (such as expired auth, missing login, or a broken MCP connection), let them know once via {escalate}; do not interrupt for transient errors.\n\
+             - Never send external messages, spend money, book, or delete anything without {guard}.\n\
              - Update {TODAY} only if the one-line summary of the owner's day should change.\n\
-             - Default to silence: only call {NOTIFY} or {ASK} when you have a real outcome or decision worth interrupting the owner for, and do not repeat something already sent recently or covered by an upcoming timed reminder. End your turn without writing a chat reply."
+             - Default to silence: only call {silence} when you have a real outcome or decision worth interrupting the owner for, and do not repeat something already sent recently or covered by an upcoming timed reminder. End your turn without writing a chat reply."
         )
     }
 }

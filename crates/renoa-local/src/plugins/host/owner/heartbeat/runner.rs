@@ -347,25 +347,35 @@ async fn close_stale_except(
         if skip_run == Some(pin.run_id) {
             continue;
         }
-        // Clean up any leftover pin whose automation run already finished in
-        // the catalog (e.g. a crash right after `runs::end` before unlink).
+        // A pin whose automation run is no longer pending (finished, pruned by
+        // retention, or deleted) only needs any unfinished kernel operation
+        // closed before the leftover pin file is unlinked.
         let database = at.database.clone();
         let run_id = pin.run_id;
-        let run_finished: bool = tokio::task::spawn_blocking(move || -> Result<_, PluginError> {
+        let run_pending: bool = tokio::task::spawn_blocking(move || -> Result<_, PluginError> {
             let db = catalog::open_verified(&database)?;
-            let finished = db
-                .query_row(
-                    "SELECT output IS NOT NULL FROM host_automation_runs WHERE id = ?1",
-                    [run_id.to_string()],
-                    |row| row.get::<_, bool>(0),
-                )
-                .optional()?
-                .unwrap_or(false);
-            Ok(finished)
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM host_automation_runs WHERE id = ?1 AND output IS NULL)",
+                [run_id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?)
         })
         .await
         .map_err(|error| PluginError::Unavailable(error.to_string()))??;
-        if run_finished {
+        if !run_pending {
+            if !pin.closed {
+                let standing = session
+                    .command_standing(CommandId::from_uuid(pin.run_id))
+                    .map_err(|error| PluginError::Unavailable(error.to_string()))?;
+                if standing.admitted {
+                    let cancelled = CancellationToken::new();
+                    cancelled.cancel();
+                    let _ = session
+                        .execute_heartbeat(pin.run_id, &pin.prompt, pin.principal, cancelled)
+                        .await
+                        .map_err(|error| PluginError::Unavailable(error.to_string()))?;
+                }
+            }
             pin::remove(&at.data_directory, pin.run_id);
             continue;
         }

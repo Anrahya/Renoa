@@ -548,7 +548,7 @@ back to UTC for a zone without an IANA name, plus an optional one-shot idle
 check-in `idle_check_minutes` after the owner's last message in a single-principal
 conversation. The setting is `renoa.owner`'s,
 `{"heartbeat_hours": n, "idle_check_minutes": m}` with `n` from 0 to 24 and `m`
-0 or 5 to 240. For the main agent, when unset it defaults to every 3 hours with
+from 0 to 240 (0 turns idle check off). For the main agent, when unset it defaults to every 3 hours with
 a 30-minute idle check-in; for other agents it defaults to off until the owner
 sets it with `PUT /v1/host/agents/{id}/heartbeat`
 (`{operation_id, heartbeat_hours}`, which returns `{heartbeat_hours}`, as `GET`

@@ -1144,56 +1144,9 @@ async fn crashed_heartbeat_pin_closes_cleanly_before_next_user_turn_and_replays_
     // and crashed before `finish_plugin_run` / pin removal.
     let run_id = Uuid::new_v4();
     let steady_id = crate::plugins::host::owner::heartbeat::steady_id(agent);
-    let prompt = "This is your background heartbeat: simulated crash recovery test.";
-    let workspace = session.pass_ref().workspace;
-    let pin_dir = host.home().path().join("state").join("heartbeat-inflight");
-    fs::create_dir_all(&pin_dir).expect("pin dir");
-    fs::write(
-        pin_dir.join(format!("{run_id}.json")),
-        serde_json::to_vec(&json!({
-            "run_id": run_id,
-            "session_id": session.id(),
-            "workspace": workspace,
-            "principal": owner,
-            "prompt": prompt,
-            "local_now": "2026-11-28T12:00:00",
-            "quiet_session_ids": [],
-            "quiet_timed": [],
-        }))
-        .expect("encode pin"),
-    )
-    .expect("write pin");
-
-    // Admit and finish `run_id` directly in the session (as if before crash).
-    let outcome = session
-        .execute_heartbeat(run_id, prompt, Some(owner), CancellationToken::new())
-        .await
-        .expect("admit heartbeat");
-    assert!(matches!(outcome, LocalTurnOutcome::Completed { .. }));
-
-    // Owner sends a new message: `close_stale_background` closes the pin once
-    // and marks `closed: true` so a second owner message before scheduler retry
-    // does not re-drive it.
-    let next = session
-        .execute_turn_observed_with_cancellation(
-            Uuid::new_v4(),
-            vec![ContentBlock::text("Still here")],
-            TurnObservation::from_unix_milliseconds(chat_ms + 60_000).expect("obs"),
-            Arc::new(Quiet),
-            CancellationToken::new(),
-            speaker,
-        )
-        .await
-        .expect("owner turn after simulated crash");
-    assert!(matches!(next, LocalTurnOutcome::Completed { .. }));
-    let pin_after_close: serde_json::Value = serde_json::from_slice(
-        &fs::read(pin_dir.join(format!("{run_id}.json"))).expect("pin kept for retry"),
-    )
-    .expect("decode pin");
-    assert_eq!(pin_after_close["closed"], json!(true));
-
-    // Admit the matching automation run row so `finish_plugin_run` commits and
-    // removes the pin atomically after recording the run outcome.
+    // Admit the matching automation run row before freezing the pin (as the
+    // scheduler always does in production), plus a second stale pin whose run
+    // row was already pruned by retention.
     let scheduler = host.automation_scheduler().expect("scheduler");
     scheduler
         .next_run(chat_ms, false)
@@ -1207,6 +1160,61 @@ async fn crashed_heartbeat_pin_closes_cleanly_before_next_user_turn_and_replays_
             rusqlite::params![run_id.to_string(), steady_id.to_string(), agent.to_string(), chat_ms],
         )
         .expect("insert pending run");
+
+    let pruned_run_id = Uuid::new_v4();
+    let prompt = "This is your background heartbeat: simulated crash recovery test.";
+    let workspace = session.pass_ref().workspace;
+    let pin_dir = host.home().path().join("state").join("heartbeat-inflight");
+    fs::create_dir_all(&pin_dir).expect("pin dir");
+    for id in [run_id, pruned_run_id] {
+        fs::write(
+            pin_dir.join(format!("{id}.json")),
+            serde_json::to_vec(&json!({
+                "run_id": id,
+                "session_id": session.id(),
+                "workspace": workspace,
+                "principal": owner,
+                "prompt": prompt,
+                "local_now": "2026-11-28T12:00:00",
+                "quiet_session_ids": [],
+                "quiet_timed": [],
+            }))
+            .expect("encode pin"),
+        )
+        .expect("write pin");
+    }
+
+    // Admit and finish `run_id` directly in the session (as if before crash).
+    let outcome = session
+        .execute_heartbeat(run_id, prompt, Some(owner), CancellationToken::new())
+        .await
+        .expect("admit heartbeat");
+    assert!(matches!(outcome, LocalTurnOutcome::Completed { .. }));
+
+    // Owner sends a new message: `close_stale_background` closes the pending
+    // pin once (`closed: true`), keeping it for scheduler retry, and removes
+    // the stale pin whose catalog run was already pruned.
+    let next = session
+        .execute_turn_observed_with_cancellation(
+            Uuid::new_v4(),
+            vec![ContentBlock::text("Still here")],
+            TurnObservation::from_unix_milliseconds(chat_ms + 60_000).expect("obs"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            speaker,
+        )
+        .await
+        .expect("owner turn after simulated crash");
+    assert!(matches!(next, LocalTurnOutcome::Completed { .. }));
+    assert!(
+        !pin_dir.join(format!("{pruned_run_id}.json")).exists(),
+        "pin with no pending catalog row (finished or pruned) is cleaned up"
+    );
+    let pin_after_close: serde_json::Value = serde_json::from_slice(
+        &fs::read(pin_dir.join(format!("{run_id}.json"))).expect("pin kept for retry"),
+    )
+    .expect("decode pin");
+    assert_eq!(pin_after_close["closed"], json!(true));
 
     // Scheduler retries the run even though `now_ms` has moved on: resumes the
     // frozen pin honestly without `CommandConflict`. The pin remains until
