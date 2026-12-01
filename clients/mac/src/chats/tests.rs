@@ -1,10 +1,12 @@
+use std::{cell::Cell, rc::Rc};
+
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
     WindowOptions, point, px, size, test::TestWindowExt as _,
 };
 use renoa_protocol::{
     CommandId, CommandInput, ExecutionEvent, ExecutionEventId, ExecutionEventKind, ExecutionId,
-    ExecutionTerminal, TargetRef,
+    ExecutionTerminal, LiveActivity, TargetRef,
 };
 use renoa_rcp_wire::{NodeId, TargetSummary, TaskEvent, TaskEventId, TaskEventKind};
 use tokio::sync::mpsc;
@@ -102,24 +104,24 @@ fn the_chats_follow_the_first_agent_show_its_turn_and_send_what_the_owner_types(
     };
     assert_eq!(followed, task_id);
 
-    for event in [
-        said(task_id, 0, CommandInput::from_text("What's for dinner?")),
-        executed(task_id, 1, ExecutionEventKind::TurnStarted),
-    ] {
-        updates.send(Update::Event(Box::new(event))).unwrap();
-    }
+    updates
+        .send(Update::Events(vec![
+            said(task_id, 0, CommandInput::from_text("What's for dinner?")),
+            executed(task_id, 1, ExecutionEventKind::TurnStarted),
+        ]))
+        .unwrap();
     cx.run_until_parked();
     chats.read_with(cx, |chats, _| {
         assert_eq!(chats.rows(), 2, "the owner's line, then the agent at work");
     });
     updates
-        .send(Update::Event(Box::new(executed(
+        .send(Update::Events(vec![executed(
             task_id,
             2,
             ExecutionEventKind::AssistantMessage {
                 text: "Pasta.".to_owned(),
             },
-        ))))
+        )]))
         .unwrap();
     cx.run_until_parked();
     chats.read_with(cx, |chats, cx| {
@@ -137,13 +139,13 @@ fn the_chats_follow_the_first_agent_show_its_turn_and_send_what_the_owner_types(
         assert_eq!(chats.scroller.read(cx).item_count(), 3);
     });
     updates
-        .send(Update::Event(Box::new(executed(
+        .send(Update::Events(vec![executed(
             task_id,
             3,
             ExecutionEventKind::ExecutionTerminated {
                 terminal: ExecutionTerminal::Completed,
             },
-        ))))
+        )]))
         .unwrap();
     cx.run_until_parked();
     chats.read_with(cx, |chats, cx| {
@@ -331,11 +333,11 @@ fn a_chat_shows_what_its_agent_is_for_until_something_is_said(cx: &mut TestAppCo
     );
 
     updates
-        .send(Update::Event(Box::new(said(
+        .send(Update::Events(vec![said(
             task_id,
             0,
             CommandInput::from_text("Tacos tonight?"),
-        ))))
+        )]))
         .unwrap();
     cx.run_until_parked();
     assert_eq!(
@@ -783,11 +785,11 @@ fn the_wheel_over_a_sheet_leaves_the_chat_behind_it_alone(cx: &mut TestAppContex
     let task_id = app_chat_task_id(node_id, "chef");
     for at in 0..40 {
         updates
-            .send(Update::Event(Box::new(said(
+            .send(Update::Events(vec![said(
                 task_id,
                 at,
                 CommandInput::from_text("A line long enough to take some room in the chat."),
-            ))))
+            )]))
             .unwrap();
     }
     cx.run_until_parked();
@@ -990,21 +992,21 @@ fn reply_links_open_shared_files_web_urls_show_errors_and_leave_malformed_plain(
     ];
     for (seq, text) in messages.iter().enumerate() {
         updates
-            .send(Update::Event(Box::new(executed(
+            .send(Update::Events(vec![executed(
                 task_id,
                 seq as u64,
                 ExecutionEventKind::AssistantMessage { text: text.clone() },
-            ))))
+            )]))
             .unwrap();
     }
     updates
-        .send(Update::Event(Box::new(executed(
+        .send(Update::Events(vec![executed(
             task_id,
             messages.len() as u64,
             ExecutionEventKind::ExecutionTerminated {
                 terminal: ExecutionTerminal::Completed,
             },
-        ))))
+        )]))
         .unwrap();
     cx.run_until_parked();
 
@@ -1198,17 +1200,10 @@ fn stop_button_cancels_active_turn_even_with_draft_and_surfaces_refusal(cx: &mut
     };
 
     updates
-        .send(Update::Event(Box::new(said(
-            task_id,
-            0,
-            CommandInput::from_text("Render clip"),
-        ))))
-        .unwrap();
-    updates
-        .send(Update::Event(Box::new(exec_cmd(
-            1,
-            ExecutionEventKind::TurnStarted,
-        ))))
+        .send(Update::Events(vec![
+            said(task_id, 0, CommandInput::from_text("Render clip")),
+            exec_cmd(1, ExecutionEventKind::TurnStarted),
+        ]))
         .unwrap();
     cx.run_until_parked();
 
@@ -1265,14 +1260,14 @@ fn stop_button_cancels_active_turn_even_with_draft_and_surfaces_refusal(cx: &mut
     });
 
     updates
-        .send(Update::Event(Box::new(exec_cmd(
+        .send(Update::Events(vec![exec_cmd(
             2,
             ExecutionEventKind::ExecutionTerminated {
                 terminal: ExecutionTerminal::Cancelled {
                     reason: "Stopped by owner.".to_owned(),
                 },
             },
-        ))))
+        )]))
         .unwrap();
     cx.run_until_parked();
 
@@ -1399,5 +1394,138 @@ fn setup_link_card_connects_dismisses_and_reports_ack_failure(cx: &mut TestAppCo
             .expect("card kept on launch failure");
         assert_eq!(shown.notice_id, second_id);
         assert!(chats.setup_links.problem_for(second_id).is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn replay_batch_and_coalesced_updates_notify_once_without_rebuilding_home(cx: &mut TestAppContext) {
+    let (_window, chats, mut asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    let cook = agent(node_id, "Cook");
+    let task_id = app_chat_task_id(node_id, "cook");
+    updates.send(Update::Agents(vec![cook])).unwrap();
+    cx.run_until_parked();
+    while chat_command(&mut asked).is_ok() {}
+
+    let chats_notifies = Rc::new(Cell::new(0_usize));
+    let home_notifies = Rc::new(Cell::new(0_usize));
+    let chats_hits = Rc::clone(&chats_notifies);
+    let home_hits = Rc::clone(&home_notifies);
+    let home = chats.read_with(cx, |chats, _| chats.home.clone());
+    cx.update(|cx| {
+        cx.observe(&chats, move |_, _| {
+            chats_hits.set(chats_hits.get() + 1);
+        })
+        .detach();
+        cx.observe(&home, move |_, _| {
+            home_hits.set(home_hits.get() + 1);
+        })
+        .detach();
+    });
+
+    // A full multi-turn replay batch notifies `chats` once and leaves `home` alone.
+    let cmd = CommandId::new();
+    let exec_id = ExecutionId::new();
+    let exec = |seq: u64, kind: ExecutionEventKind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: exec_id,
+                sequence: seq,
+                recorded_at_ms: i64::try_from(seq).expect("seq") * MINUTE_MS,
+                kind,
+            },
+        },
+    };
+    updates
+        .send(Update::Events(vec![
+            said(task_id, 0, CommandInput::from_text("First question")),
+            exec(1, ExecutionEventKind::TurnStarted),
+            exec(
+                2,
+                ExecutionEventKind::ToolStarted {
+                    call_id: "call-1".to_owned(),
+                    name: "lookup".to_owned(),
+                    arguments: serde_json::json!({}),
+                    activity: Some("Checking pantry".to_owned()),
+                },
+            ),
+            exec(
+                3,
+                ExecutionEventKind::AssistantMessage {
+                    text: "Pasta is ready.".to_owned(),
+                },
+            ),
+            exec(
+                4,
+                ExecutionEventKind::ExecutionTerminated {
+                    terminal: ExecutionTerminal::Completed,
+                },
+            ),
+        ]))
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(chats_notifies.get(), 1);
+    assert_eq!(home_notifies.get(), 0);
+    chats.read_with(cx, |chats, cx| {
+        assert_eq!(chats.scroller.read(cx).item_count(), 2);
+        assert_eq!(chats.preview(task_id), "Pasta is ready.");
+        assert!(!chats.transcripts[&task_id].working());
+    });
+
+    // No-op live frames (such as TextDelta) do not wake GPUI or Home.
+    chats_notifies.set(0);
+    home_notifies.set(0);
+    updates
+        .send(Update::Live {
+            task_id,
+            command_id: cmd,
+            activity: LiveActivity::TextDelta {
+                sequence: 0,
+                text: "chunk".to_owned(),
+            },
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(chats_notifies.get(), 0);
+    assert_eq!(home_notifies.get(), 0);
+
+    // Bursting several updates before the executor drains coalesces into one notify.
+    chats_notifies.set(0);
+    home_notifies.set(0);
+    updates
+        .send(Update::Purpose {
+            node_id,
+            target: "cook".to_owned(),
+            purpose: "Cooks dinner".to_owned(),
+        })
+        .unwrap();
+    updates
+        .send(Update::Events(vec![said(
+            task_id,
+            5,
+            CommandInput::from_text("Second question"),
+        )]))
+        .unwrap();
+    updates
+        .send(Update::Events(vec![exec(
+            6,
+            ExecutionEventKind::AssistantMessage {
+                text: "Salad too.".to_owned(),
+            },
+        )]))
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(chats_notifies.get(), 1);
+    assert_eq!(home_notifies.get(), 0);
+    chats.read_with(cx, |chats, cx| {
+        assert_eq!(chats.scroller.read(cx).item_count(), 4);
+        assert_eq!(chats.preview(task_id), "Salad too.");
     });
 }

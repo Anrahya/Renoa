@@ -15,8 +15,8 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use renoa_protocol::{CommandId, ExecutionEventKind};
-use renoa_rcp_wire::{TargetSummary, TaskEventKind, TaskId};
+use renoa_protocol::CommandId;
+use renoa_rcp_wire::{TargetSummary, TaskId};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -25,7 +25,6 @@ use crate::{
     face::Look,
     home::Home,
     link::{Command, Update, host_agent},
-    notice::now_ms,
     theme::Palette,
 };
 
@@ -144,8 +143,18 @@ impl Chats {
         .detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let _updates = cx.spawn_in(window, async move |this, cx| {
-            while let Some(update) = updates.recv().await {
-                let applied = this.update_in(cx, |this, window, cx| this.apply(update, window, cx));
+            let mut batch = Vec::new();
+            while let Some(first) = updates.recv().await {
+                batch.push(first);
+                while batch.len() < updates::MAX_UPDATES_PER_TICK {
+                    let Ok(next) = updates.try_recv() else {
+                        break;
+                    };
+                    batch.push(next);
+                }
+                let applied = this.update_in(cx, |this, window, cx| {
+                    this.apply_batch(batch.drain(..), window, cx);
+                });
                 if applied.is_err() {
                     return;
                 }
@@ -206,101 +215,6 @@ impl Chats {
         if self.sheet.is_none() && self.jumping.is_none() {
             self.refocus(window, cx);
         }
-        cx.notify();
-    }
-
-    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
-        match update {
-            Update::Linked(linked) => {
-                self.linked = linked;
-                if !linked {
-                    self.stopping.clear();
-                    for transcript in self.transcripts.values_mut() {
-                        transcript.clear_live();
-                    }
-                }
-                self.home.update(cx, |home, cx| home.set_linked(linked, cx));
-            }
-            Update::Agents(agents) => {
-                self.listed = agents;
-                self.arrange_agents(window, cx);
-                self.forget_gone_chats();
-            }
-            Update::Purpose {
-                node_id,
-                target,
-                purpose,
-            } => {
-                self.purposes
-                    .insert(app_chat_task_id(node_id, &target), purpose.into());
-            }
-            Update::Look {
-                node_id,
-                target,
-                look,
-            } => {
-                self.looks.insert(app_chat_task_id(node_id, &target), look);
-            }
-            Update::Main(main) => {
-                self.main = main;
-                self.arrange_agents(window, cx);
-            }
-            Update::Event(event) => {
-                if let TaskEventKind::ExecutionEvent {
-                    command_id,
-                    event: exec,
-                } = &event.kind
-                    && matches!(exec.kind, ExecutionEventKind::ExecutionTerminated { .. })
-                {
-                    self.stopping.remove(command_id);
-                    self.stop_notices.remove(&event.task_id);
-                }
-                let timed = self
-                    .transcripts
-                    .entry(event.task_id)
-                    .or_default()
-                    .apply(&event, now_ms());
-                if self.chosen_task() == Some(event.task_id) {
-                    self.show_rows(cx);
-                    // A line that took a time may now show one above it.
-                    if let Some(timed) = timed {
-                        self.scroller
-                            .update(cx, |scroller, cx| scroller.remeasure_items(timed, cx));
-                    }
-                }
-            }
-            Update::Live {
-                task_id,
-                command_id,
-                activity,
-            } => {
-                if let Some(transcript) = self.transcripts.get_mut(&task_id)
-                    && transcript.apply_live(command_id, &activity)
-                    && self.chosen_task() == Some(task_id)
-                {
-                    self.show_rows(cx);
-                }
-            }
-            Update::NotSent { task_id, text } => {
-                self.unsent.insert(task_id);
-                // Give the text back, ahead of anything the owner typed since.
-                if self.chosen_task() == Some(task_id) {
-                    let typed = self.composer.read(cx).value().to_string();
-                    let restored = joined(text, &typed);
-                    self.composer
-                        .update(cx, |composer, cx| composer.set_value(restored, window, cx));
-                } else {
-                    let draft = self.drafts.remove(&task_id).unwrap_or_default();
-                    self.drafts.insert(task_id, joined(text, &draft));
-                }
-            }
-            Update::SetupLinks(links) => self.setup_links.set(links),
-            Update::SignedOut => cx.emit(SignedOut),
-        }
-        // Home shows each agent as the chats do.
-        let members = self.members();
-        self.home
-            .update(cx, |home, cx| home.set_members(members, cx));
         cx.notify();
     }
 
@@ -494,3 +408,4 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 mod thread;
+mod updates;
