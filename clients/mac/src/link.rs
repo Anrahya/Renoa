@@ -25,9 +25,8 @@ use crate::{
 };
 use host::HostCall;
 use notices::Notices;
-use session::{
-    Aborting, Followed, Outgoing, Through, flush, follow, forward, note, request_stop, within,
-};
+use replay::{REPLAY_CONTROL_CAPACITY, ReplayControl, forward};
+use session::{Aborting, Followed, Outgoing, Through, flush, follow, note, request_stop, within};
 pub use session::{Endpoints, Pace, StopProblem};
 pub use sign_in::{SignInStep, sign_in};
 
@@ -56,7 +55,9 @@ pub enum Update {
     },
     /// The Host's main agent, by its Host agent id; `None` while it names none.
     Main(Option<Uuid>),
-    Event(Box<TaskEvent>),
+    /// Replayed history arrives as one batch per chat so the views do not
+    /// repaint intermediate turns; live records arrive as one-event batches.
+    Events(Vec<TaskEvent>),
     Live {
         task_id: TaskId,
         command_id: CommandId,
@@ -243,6 +244,7 @@ pub async fn session(
             }
         };
         let refresh_notices = Arc::new(Notify::new());
+        let (replay_tx, replay_rx) = mpsc::channel(REPLAY_CONTROL_CAPACITY);
         // Events are read apart from the calls below, so a long replay never
         // holds up a reply.
         let forwarder = tokio::spawn(forward(
@@ -250,6 +252,7 @@ pub async fn session(
             Arc::clone(&kept.through),
             updates.clone(),
             Arc::clone(&refresh_notices),
+            replay_rx,
         ));
         let _ = updates.send(Update::Linked(true));
         let ended = linked(
@@ -259,6 +262,7 @@ pub async fn session(
             pace.agents_every,
             &notices,
             &refresh_notices,
+            &replay_tx,
             &mut commands,
             &updates,
             &mut kept,
@@ -326,6 +330,7 @@ async fn linked(
     agents_every: Duration,
     notices: &Notices,
     refresh_notices: &Arc<Notify>,
+    replay: &mpsc::Sender<ReplayControl>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     updates: &mpsc::UnboundedSender<Update>,
     kept: &mut Kept,
@@ -353,7 +358,7 @@ async fn linked(
             command = commands.recv() => match command {
                 None => return Ended::ViewsGone,
                 Some(command) => match kept.hold(command) {
-                    None => catch_up(connection, updates, kept).await,
+                    None => catch_up(connection, updates, replay, kept).await,
                     Some(Immediate::Host(call)) => {
                         let connection = connection.clone();
                         // A call the link outlives is answered Lost when it ends.
@@ -419,7 +424,7 @@ async fn linked(
                         refresh_notices.notify_one();
                     }
                     let _ = updates.send(Update::Agents(listed));
-                    catch_up(connection, updates, kept).await
+                    catch_up(connection, updates, replay, kept).await
                 }
                 Err(error) => Err(error),
             },
@@ -436,10 +441,11 @@ async fn linked(
 async fn catch_up(
     connection: &Connection,
     updates: &mpsc::UnboundedSender<Update>,
+    replay: &mpsc::Sender<ReplayControl>,
     kept: &mut Kept,
 ) -> Result<(), ClientError> {
     for (task_id, chat) in kept.followed.iter_mut().filter(|(_, chat)| !chat.attached) {
-        follow(connection, *task_id, chat, &kept.through).await?;
+        follow(connection, *task_id, chat, &kept.through, replay).await?;
     }
     flush(connection, &mut kept.outbox, updates).await
 }
@@ -447,6 +453,7 @@ async fn catch_up(
 pub mod host;
 mod notices;
 mod profiles;
+mod replay;
 mod session;
 mod sign_in;
 

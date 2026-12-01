@@ -4,19 +4,19 @@
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use renoa_protocol::{Author, CommandId, CommandInput, ExecutionEventKind, TargetRef};
-use renoa_rcp_client::{ClientError, Connection, Events, StopOutcome, SurfaceEvent};
-use renoa_rcp_wire::{NodeId, TaskEventKind, TaskId};
+use renoa_protocol::{Author, CommandId, CommandInput, TargetRef};
+use renoa_rcp_client::{ClientError, Connection, StopOutcome};
+use renoa_rcp_wire::{NodeId, TaskId};
 use tokio::{
-    sync::{Notify, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     task::JoinHandle,
 };
 
-use super::Update;
+use super::{Update, replay::ReplayControl};
 
 const DEFAULT_ORIGIN: &str = "https://renoa.live";
 
@@ -122,7 +122,7 @@ pub(super) type Through = Arc<Mutex<HashMap<TaskId, u64>>>;
 
 /// Notes that `task_id` was received through `sequence`; it never moves back.
 pub(super) fn note(through: &Through, task_id: TaskId, sequence: u64) {
-    let mut through = through.lock().expect("through lock");
+    let mut through = through.lock().unwrap_or_else(PoisonError::into_inner);
     let last = through.entry(task_id).or_insert(sequence);
     *last = (*last).max(sequence);
 }
@@ -135,18 +135,56 @@ pub(super) async fn follow(
     task_id: TaskId,
     chat: &mut Followed,
     through: &Through,
+    replay: &mpsc::Sender<ReplayControl>,
 ) -> Result<(), ClientError> {
     let opened = within(connection.open_task(task_id, chat.node_id, chat.target.clone())).await;
     if !settled(connection, opened).await? {
         return Ok(());
     }
-    let after = through.lock().expect("through lock").get(&task_id).copied();
-    chat.attached = settled(
-        connection,
-        within(connection.attach_live(task_id, after)).await,
-    )
-    .await?;
-    Ok(())
+    let after = through
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&task_id)
+        .copied();
+    let (ack, ready) = oneshot::channel();
+    if replay
+        .send(ReplayControl::Begin {
+            task_id,
+            after,
+            ack,
+        })
+        .await
+        .is_err()
+        || ready.await.is_err()
+    {
+        return Err(ClientError::Transport(
+            "event forwarder ended before attach".to_owned(),
+        ));
+    }
+    match within(connection.attach_live(task_id, after)).await {
+        Ok(through_sequence) => {
+            if replay
+                .send(ReplayControl::Attached {
+                    task_id,
+                    through_sequence,
+                })
+                .await
+                .is_err()
+            {
+                return Err(ClientError::Transport("event forwarder ended".to_owned()));
+            }
+            chat.attached = true;
+            Ok(())
+        }
+        Err(error) => {
+            let forwarder_alive = replay.send(ReplayControl::Cancel { task_id }).await.is_ok();
+            let _ = settled(connection, Err::<(), _>(error)).await?;
+            if !forwarder_alive {
+                return Err(ClientError::Transport("event forwarder ended".to_owned()));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Sends every waiting message in order. A refusal drops a message and tells
@@ -234,40 +272,5 @@ impl Aborting {
 impl Drop for Aborting {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-/// Passes events on as they arrive, notes the last one of each chat, and wakes
-/// notice reads whenever an agent turn ends (as a setup link ends its turn).
-pub(super) async fn forward(
-    mut events: Events,
-    through: Through,
-    updates: mpsc::UnboundedSender<Update>,
-    refresh_notices: Arc<Notify>,
-) {
-    while let Some(Ok(item)) = events.next_event().await {
-        let send = match item {
-            SurfaceEvent::Task(event) => {
-                note(&through, event.task_id, event.sequence);
-                if let TaskEventKind::ExecutionEvent { event: exec, .. } = &event.kind
-                    && matches!(exec.kind, ExecutionEventKind::ExecutionTerminated { .. })
-                {
-                    refresh_notices.notify_one();
-                }
-                Update::Event(event)
-            }
-            SurfaceEvent::Live {
-                task_id,
-                command_id,
-                activity,
-            } => Update::Live {
-                task_id,
-                command_id,
-                activity,
-            },
-        };
-        if updates.send(send).is_err() {
-            return;
-        }
     }
 }

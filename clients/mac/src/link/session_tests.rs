@@ -9,7 +9,9 @@ use std::{
 };
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use renoa_protocol::{CommandId, CommandInput, ExecutionEventKind, ExecutionTerminal, TargetRef};
+use renoa_protocol::{
+    CommandId, CommandInput, ExecutionEventKind, ExecutionTerminal, LiveActivity, TargetRef,
+};
 use renoa_rcp_client::StopOutcome;
 use renoa_rcp_wire::{
     ClientMessage, DeviceCredential, DeviceCredentials, DeviceId, ErrorCode, HeldNotice,
@@ -387,15 +389,22 @@ async fn a_long_replay_does_not_hold_up_the_reply_it_came_with() {
         "the call after the replay ran on the same connection"
     );
     let mut events = 0;
+    let mut batches = 0;
     timeout(Duration::from_secs(10), async {
-        while events < REPLAYED {
-            if let Some(Update::Event(_)) = running.updates.recv().await {
-                events += 1;
+        while events < REPLAYED as usize {
+            if let Some(Update::Events(batch)) = running.updates.recv().await {
+                events += batch.len();
+                batches += 1;
             }
         }
     })
     .await
     .expect("every replayed event reaches the views");
+    assert_eq!(events, REPLAYED as usize);
+    assert_eq!(
+        batches, 1,
+        "all 600 replayed events arrive together in one batch"
+    );
 }
 
 #[tokio::test]
@@ -1288,4 +1297,333 @@ async fn a_transient_set_notice_key_failure_retries_on_the_same_connection() {
 
     drop(commands);
     let _ = timeout(Duration::from_secs(5), session_task).await;
+}
+
+#[tokio::test]
+async fn replay_after_attached_arrives_as_one_batch_then_live_events_stream() {
+    let command_id = CommandId::new();
+    let (endpoints, _) = coordinator(Arc::new(move |_, frame: &ClientMessage| match frame {
+        ClientMessage::Attach {
+            request_id,
+            task_id,
+            ..
+        } => {
+            let mut replies = vec![reply(&ServerMessage::Attached {
+                request_id: *request_id,
+                task_id: *task_id,
+                through_sequence: Some(5),
+            })];
+            replies.extend((0..=5).map(|sequence| {
+                reply(&ServerMessage::TaskEvent {
+                    event: said(*task_id, sequence, CommandInput::from_text("replayed")),
+                })
+            }));
+            replies
+        }
+        ClientMessage::Submit { task_id, .. } => {
+            let mut replies = accepted(frame);
+            replies.push(reply(&ServerMessage::TaskEvent {
+                event: executed(*task_id, 6, ExecutionEventKind::TurnStarted),
+            }));
+            replies.push(reply(&ServerMessage::LiveActivity {
+                task_id: *task_id,
+                command_id,
+                activity: LiveActivity::Activity {
+                    text: "Checking".to_owned(),
+                },
+            }));
+            replies
+        }
+        other => chat_replies(other).expect("a chat frame"),
+    }))
+    .await;
+    let mut running = start(endpoints);
+    let replay_batch = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Update::Events(events)) = running.updates.recv().await {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("replayed batch arrives");
+    let seqs: Vec<u64> = replay_batch.iter().map(|event| event.sequence).collect();
+    assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5]);
+
+    running
+        .commands
+        .send(Command::Send {
+            task_id: running.task_id,
+            text: "Ping".to_owned(),
+            steer: false,
+            sent: None,
+        })
+        .expect("send");
+
+    let live_event = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Update::Events(events)) = running.updates.recv().await {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("live event arrives after replay");
+    assert_eq!(
+        live_event
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        vec![6]
+    );
+
+    let live_activity = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Update::Live {
+                command_id: got_cmd,
+                activity,
+                ..
+            }) = running.updates.recv().await
+            {
+                return (got_cmd, activity);
+            }
+        }
+    })
+    .await
+    .expect("live activity streams after replay");
+    assert_eq!(
+        live_activity,
+        (
+            command_id,
+            LiveActivity::Activity {
+                text: "Checking".to_owned()
+            }
+        )
+    );
+}
+
+#[tokio::test]
+async fn disconnect_mid_replay_does_not_deliver_partial_history_or_advance_cursor() {
+    let (endpoints, heard) =
+        coordinator(Arc::new(|connection, frame: &ClientMessage| match frame {
+            ClientMessage::Attach {
+                request_id,
+                task_id,
+                ..
+            } => {
+                if connection == 0 {
+                    let mut replies = vec![reply(&ServerMessage::Attached {
+                        request_id: *request_id,
+                        task_id: *task_id,
+                        through_sequence: Some(4),
+                    })];
+                    replies.extend((0..=2).map(|sequence| {
+                        reply(&ServerMessage::TaskEvent {
+                            event: said(*task_id, sequence, CommandInput::from_text("partial")),
+                        })
+                    }));
+                    replies.push(GARBAGE.to_owned());
+                    replies
+                } else {
+                    let mut replies = vec![reply(&ServerMessage::Attached {
+                        request_id: *request_id,
+                        task_id: *task_id,
+                        through_sequence: Some(4),
+                    })];
+                    replies.extend((0..=4).map(|sequence| {
+                        reply(&ServerMessage::TaskEvent {
+                            event: said(*task_id, sequence, CommandInput::from_text("complete")),
+                        })
+                    }));
+                    replies
+                }
+            }
+            other => chat_replies(other).expect("a chat frame"),
+        }))
+        .await;
+    let mut running = start(endpoints);
+
+    let first_events = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Update::Events(events)) = running.updates.recv().await {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("complete replay arrives on second connection");
+    assert_eq!(
+        first_events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4],
+        "truncated replay on connection 0 must never reach the views"
+    );
+
+    let attaches = hear(&heard, 2, |frame| {
+        matches!(frame, ClientMessage::Attach { .. })
+    })
+    .await;
+    assert!(matches!(
+        &attaches[1],
+        (
+            1,
+            ClientMessage::Attach {
+                after_sequence: None,
+                ..
+            }
+        )
+    ));
+}
+
+#[tokio::test]
+async fn reconnect_with_no_new_events_delivers_subsequent_live_events() {
+    let (endpoints, heard) =
+        coordinator(Arc::new(|connection, frame: &ClientMessage| match frame {
+            ClientMessage::Attach {
+                request_id,
+                task_id,
+                ..
+            } => {
+                if connection == 0 {
+                    let mut replies = vec![reply(&ServerMessage::Attached {
+                        request_id: *request_id,
+                        task_id: *task_id,
+                        through_sequence: Some(2),
+                    })];
+                    replies.extend((0..=2).map(|sequence| {
+                        reply(&ServerMessage::TaskEvent {
+                            event: said(*task_id, sequence, CommandInput::from_text("before")),
+                        })
+                    }));
+                    replies
+                } else {
+                    vec![reply(&ServerMessage::Attached {
+                        request_id: *request_id,
+                        task_id: *task_id,
+                        through_sequence: Some(2),
+                    })]
+                }
+            }
+            ClientMessage::Submit { task_id, .. } => {
+                if connection == 0 {
+                    vec![GARBAGE.to_owned()]
+                } else {
+                    let mut replies = accepted(frame);
+                    replies.push(reply(&ServerMessage::TaskEvent {
+                        event: executed(*task_id, 3, ExecutionEventKind::TurnStarted),
+                    }));
+                    replies
+                }
+            }
+            other => chat_replies(other).expect("a chat frame"),
+        }))
+        .await;
+    let mut running = start(endpoints);
+    let initial = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Update::Events(events)) = running.updates.recv().await {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("initial replay arrives");
+    assert_eq!(initial.len(), 3);
+
+    // Trigger disconnect on connection 0 so connection 1 attaches from cursor 2.
+    running
+        .commands
+        .send(Command::Send {
+            task_id: running.task_id,
+            text: "After reconnect".to_owned(),
+            steer: false,
+            sent: None,
+        })
+        .expect("send");
+
+    let live = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Update::Events(events)) = running.updates.recv().await {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("live event after empty reconnect arrives");
+    assert_eq!(
+        live.iter().map(|event| event.sequence).collect::<Vec<_>>(),
+        vec![3]
+    );
+    let attaches = hear(&heard, 2, |frame| {
+        matches!(frame, ClientMessage::Attach { .. })
+    })
+    .await;
+    assert!(matches!(
+        &attaches[1],
+        (
+            1,
+            ClientMessage::Attach {
+                after_sequence: Some(2),
+                ..
+            }
+        )
+    ));
+}
+
+#[tokio::test]
+async fn refused_attach_clears_pending_replay_and_retries_cleanly() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_in = Arc::clone(&attempts);
+    let (endpoints, heard) = coordinator(Arc::new(move |_, frame: &ClientMessage| match frame {
+        ClientMessage::Attach {
+            request_id,
+            task_id,
+            ..
+        } => {
+            if attempts_in.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![reply(&ServerMessage::Error {
+                    request_id: Some(*request_id),
+                    code: ErrorCode::NodeOffline,
+                    message: "offline".to_owned(),
+                })]
+            } else {
+                vec![
+                    reply(&ServerMessage::Attached {
+                        request_id: *request_id,
+                        task_id: *task_id,
+                        through_sequence: Some(1),
+                    }),
+                    reply(&ServerMessage::TaskEvent {
+                        event: said(*task_id, 0, CommandInput::from_text("retry 0")),
+                    }),
+                    reply(&ServerMessage::TaskEvent {
+                        event: said(*task_id, 1, CommandInput::from_text("retry 1")),
+                    }),
+                ]
+            }
+        }
+        other => chat_replies(other).expect("a chat frame"),
+    }))
+    .await;
+    let mut running = start(endpoints);
+    let batch = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Update::Events(events)) = running.updates.recv().await {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("retry after refused attach delivers full replay batch");
+    assert_eq!(
+        batch.iter().map(|event| event.sequence).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    let attaches = hear(&heard, 2, |frame| {
+        matches!(frame, ClientMessage::Attach { .. })
+    })
+    .await;
+    assert_eq!((attaches[0].0, attaches[1].0), (0, 0));
 }

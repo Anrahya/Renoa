@@ -253,7 +253,7 @@ impl Screen {
                 },
             ),
         ] {
-            updates.send(Update::Event(Box::new(event))).unwrap();
+            updates.send(Update::Events(vec![event])).unwrap();
         }
         let chats = cx.update(|cx| window.root(cx)).expect("the chats");
         let mut screen = Self {
