@@ -78,6 +78,7 @@ async fn every_non_workspace_catalog_component_has_one_runtime_binding() {
         "memory_note",
         "memory_recall",
         "memory_zoom",
+        "memory_nudge",
         "ask_owner",
         "notify_owner",
         "set_today",

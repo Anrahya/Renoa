@@ -384,10 +384,8 @@ impl<'a> Review<'a> {
         if claim.is_cancelled() {
             return Ok(Visit::Busy);
         }
-        // A pass left unfinished is closed first: the kernel admits nothing
-        // else in the session until it is. One that cannot close stays with
-        // its conversation, and the run goes on to the next.
-        if let Err(error) = close_stale(&session).await {
+        // Any background pass or heartbeat left unfinished is closed first.
+        if let Err(error) = session.close_stale_background_checked().await {
             self.unclosed(conversation.session, &error);
             return Ok(Visit::Unsettled);
         }

@@ -103,13 +103,16 @@ const AUTOMATION_TURNS: &str = r#"} else if (prompt.startsWith("Schedule for "))
     question: "Send the digest now?", choices: ["Yes", "No"], urgency: "soon"
   } }];
   stopReason = "tool_use";
-} else if (prompt.startsWith("This is your heartbeat")) {
-  // The first heartbeat has nothing to report but says so anyway; the next
-  // tells the owner one thing, then says it did.
-  const beats = request.messages.filter(message => message.role === "user"
-    && message.content.some(block => block.text?.includes("This is your heartbeat"))).length;
+} else if (prompt.startsWith("This is your background heartbeat")) {
+  // The first heartbeat has nothing to report and its no-op receipt is
+  // stripped from later turns; use a counter beside the state dir so beat 2
+  // calls notify_owner once.
+  const counterFile = join(workspace, "heartbeat_beats.count");
   const told = request.messages.slice(request.messages.findLastIndex(message => message.role === "user") + 1)
     .some(message => message.role === "tool");
+  const prev = existsSync(counterFile) ? Number(readFileSync(counterFile, "utf8")) : 0;
+  const beats = told ? prev : prev + 1;
+  if (!told) writeFileSync(counterFile, String(beats));
   if (beats === 1) {
     content = [{ type: "text", text: "Nothing to report." }];
   } else if (!told) {

@@ -122,8 +122,8 @@ async fn provisioned(h: &LocalHost) -> (AgentId, AgentId) {
         .expect("operator")
         .id;
     // The first agent is the Host's main agent, whose `renoa.memory` nightly
-    // run would be due beside these agents' own automations; it has its own
-    // tests.
+    // run and `renoa.owner` heartbeat would be due beside these agents' own
+    // automations; they have their own tests.
     crate::plugins::host::state::change(
         &h.config.database,
         parent,
@@ -132,6 +132,14 @@ async fn provisioned(h: &LocalHost) -> (AgentId, AgentId) {
         "no-nightly-memory",
     )
     .expect("turn the main agent's memory off");
+    crate::plugins::host::state::change(
+        &h.config.database,
+        parent,
+        crate::plugins::host::HostPluginId::Owner,
+        false,
+        "no-owner-heartbeat",
+    )
+    .expect("turn the main agent's heartbeat off");
     let child = h
         .create_agent(
             creator,

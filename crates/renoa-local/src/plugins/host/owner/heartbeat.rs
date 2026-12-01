@@ -1,48 +1,70 @@
-//! `renoa.owner`'s heartbeat: a check-in of the agent's own every few hours
-//! of the waking day, in which it reviews what happened and decides whether
-//! the owner should hear of it.
+//! `renoa.owner`'s heartbeat: a quiet background check-in inside the agent's
+//! latest owner conversation (receipted, invisible in chat UI), running on a
+//! waking-hours cadence plus an optional one-shot idle check after the owner
+//! goes quiet.
 //!
-//! The heartbeat is this plugin's trigger (see `triggers`), one per agent,
-//! while `renoa.owner` is on for it and its `heartbeat_hours` setting is set
-//! and not 0: the owner sets it, or asks the agent to. Unlike the memory plugin's runs, a heartbeat's run is sent to its agent
-//! as a message, on a task of the trigger's own, and quietly: what it writes
-//! there wakes no one, so only its `notify_owner` and `ask_owner` calls
-//! reach the owner. `set_today` works only in one of its runs ([`is_run`]).
+//! For the Host's main agent, heartbeat defaults to every 3 hours between
+//! 08:00 and 22:00 plus a 30-minute idle check; for other agents it stays off
+//! until explicitly configured. Setting `heartbeat_hours` to 0 turns both off.
+//! `set_today` works only inside a heartbeat run ([`is_run`]).
 //!
 //! This is not the scheduler's liveness heartbeat (`host_automation_scheduler`).
 
+use jiff::Timestamp;
 use renoa_kernel::{AgentId, CommandId};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{ASK, NOTIFY, TODAY};
 use crate::{
     AutomationSchedule, AutomationSpec,
+    host::definition::main_agent,
     plugins::{
         PluginError,
         host::{HostPluginId, settings, state, time::TimeSettings, triggers},
     },
 };
 
-const NAME: &str = "Heartbeat";
+mod pin;
+mod prompt;
+pub(crate) mod receipt;
+mod runner;
 
-/// The first and last hour of the waking day a heartbeat runs in, in the
+pub(crate) use runner::{close_stale, run};
+
+const NAME: &str = "Heartbeat";
+const IDLE_NAME: &str = "Heartbeat (idle check)";
+const TASK: &str =
+    "Run the owner heartbeat check-in quietly in the agent's latest owner conversation.";
+const IDLE_TASK: &str = "Run the one-shot quiet idle check-in after owner inactivity.";
+
+/// The first and last hour of the waking day a steady heartbeat runs in, in the
 /// agent's zone.
 const FIRST_HOUR: u8 = 8;
 const LAST_HOUR: u8 = 22;
 
-/// The most hours between two heartbeats: one a day.
+/// Default steady cadence for the Host's main agent when unset.
+pub(crate) const DEFAULT_MAIN_HOURS: u8 = 3;
+/// Default one-shot idle check delay for the Host's main agent when unset.
+pub(crate) const DEFAULT_IDLE_MINUTES: u16 = 30;
+/// Maximum allowed hours between steady heartbeats.
 const MOST_HOURS: u8 = 24;
+/// Maximum allowed minutes for the one-shot idle check.
+const MOST_IDLE_MINUTES: u16 = 240;
+/// Do not arm an idle check that would already be older than this (e.g. after
+/// extended offline downtime).
+const IDLE_STALE_MS: i64 = 2 * 3_600_000;
 
-/// The settings `renoa.owner` accepts. An absent `heartbeat_hours` is the
-/// default: no heartbeat.
+/// The settings `renoa.owner` accepts. Absent fields use the defaults for the
+/// Host's main agent (3h steady, 30m idle check) and stay off for other agents.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     heartbeat_hours: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_check_minutes: Option<u16>,
 }
 
 impl OwnerSettings {
@@ -50,41 +72,83 @@ impl OwnerSettings {
     pub(crate) fn validate(value: Value) -> Result<Self, PluginError> {
         let invalid = || {
             PluginError::Invalid(format!(
-                "renoa.owner takes {{\"heartbeat_hours\": n}}: how many hours apart the heartbeat runs between {FIRST_HOUR}:00 and {LAST_HOUR}:00, a whole number from 1 to {MOST_HOURS}, or 0 to turn it off."
+                "renoa.owner takes {{\"heartbeat_hours\": n, \"idle_check_minutes\": m}}: heartbeat_hours is 1 to {MOST_HOURS} between {FIRST_HOUR}:00 and {LAST_HOUR}:00 (0 turns heartbeat off); idle_check_minutes is 1 to {MOST_IDLE_MINUTES} minutes after inactivity (0 turns idle check off)."
             ))
         };
         let settings: Self = serde_json::from_value(value).map_err(|_| invalid())?;
         if settings
             .heartbeat_hours
             .is_some_and(|hours| hours > MOST_HOURS)
+            || settings
+                .idle_check_minutes
+                .is_some_and(|minutes| minutes > MOST_IDLE_MINUTES)
         {
             return Err(invalid());
         }
         Ok(settings)
     }
 
-    /// These settings with the heartbeat `hours` apart; 0 is off.
-    pub(crate) fn with_heartbeat(hours: u8) -> Result<Value, PluginError> {
-        Ok(serde_json::to_value(Self::validate(serde_json::json!({
-            "heartbeat_hours": hours
-        }))?)?)
+    /// These settings with the heartbeat `hours` apart; 0 is off. Preserves
+    /// any stored `idle_check_minutes` from `existing`.
+    pub(crate) fn with_heartbeat_preserving(
+        existing: Value,
+        hours: u8,
+    ) -> Result<Value, PluginError> {
+        let mut settings = Self::validate(existing)?;
+        settings.heartbeat_hours = Some(hours);
+        let value = serde_json::to_value(settings)?;
+        Ok(serde_json::to_value(Self::validate(value)?)?)
     }
 }
 
-/// How many hours apart `agent`'s heartbeat runs, from its stored settings;
-/// 0 is off. It holds whether or not `renoa.owner` is on for the agent.
-pub(crate) fn hours(db: &Connection, agent: AgentId) -> Result<u8, PluginError> {
-    let stored = OwnerSettings::validate(settings::read_in(db, agent, HostPluginId::Owner)?)?;
-    Ok(stored.heartbeat_hours.unwrap_or(0))
+/// The steady heartbeat trigger id for `agent`.
+pub(crate) fn steady_id(agent: AgentId) -> Uuid {
+    triggers::automation_id(HostPluginId::Owner, agent)
 }
 
-/// The heartbeats wanted: one for each agent with `renoa.owner` on and a
-/// heartbeat set, at minute 0 every [`hours`] from [`FIRST_HOUR`] to
-/// [`LAST_HOUR`] in the agent's zone. A zone without an IANA name keeps the
-/// hours in UTC. An agent whose settings cannot be read, such as a zone this
-/// Host no longer knows, is left out and logged as `heartbeat_unschedulable`,
-/// so it holds up no other trigger.
-pub(crate) fn wanted(db: &Connection) -> Result<Vec<(Uuid, AutomationSpec)>, PluginError> {
+/// The one-shot idle check trigger id for `agent`.
+pub(crate) fn idle_id(agent: AgentId) -> Uuid {
+    triggers::automation_id_named(HostPluginId::Owner, agent, "idle")
+}
+
+/// How many hours apart `agent`'s heartbeat runs, from its stored settings
+/// (defaulting to [`DEFAULT_MAIN_HOURS`] for the Host's main agent, `0` for
+/// other agents); `0` is off.
+pub(crate) fn hours(db: &Connection, agent: AgentId) -> Result<u8, PluginError> {
+    let stored = OwnerSettings::validate(settings::read_in(db, agent, HostPluginId::Owner)?)?;
+    if let Some(hours) = stored.heartbeat_hours {
+        return Ok(hours);
+    }
+    Ok(if main_agent(db)? == Some(agent) {
+        DEFAULT_MAIN_HOURS
+    } else {
+        0
+    })
+}
+
+/// How many minutes of owner silence trigger the one-shot idle heartbeat for
+/// `agent`; `0` is off (and always `0` when steady heartbeat is off).
+pub(crate) fn idle_minutes(db: &Connection, agent: AgentId) -> Result<u16, PluginError> {
+    if hours(db, agent)? == 0 {
+        return Ok(0);
+    }
+    let stored = OwnerSettings::validate(settings::read_in(db, agent, HostPluginId::Owner)?)?;
+    if let Some(minutes) = stored.idle_check_minutes {
+        return Ok(minutes);
+    }
+    Ok(if main_agent(db)? == Some(agent) {
+        DEFAULT_IDLE_MINUTES
+    } else {
+        0
+    })
+}
+
+/// The heartbeats wanted as of `now_ms`: steady waking-hours triggers plus any
+/// pending one-shot idle checks.
+pub(crate) fn wanted(
+    db: &Connection,
+    now_ms: i64,
+) -> Result<Vec<(Uuid, AutomationSpec)>, PluginError> {
     let agents = db
         .prepare("SELECT agent_id FROM host_agents ORDER BY agent_id")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -97,25 +161,29 @@ pub(crate) fn wanted(db: &Connection) -> Result<Vec<(Uuid, AutomationSpec)>, Plu
         if !state::enabled_in(db, agent, HostPluginId::Owner)? {
             continue;
         }
-        match spec(db, agent) {
-            Ok(Some(spec)) => {
-                wanted.push((triggers::automation_id(HostPluginId::Owner, agent), spec));
+        match steady_spec(db, agent) {
+            Ok(Some(spec)) => wanted.push((steady_id(agent), spec)),
+            Ok(None) => continue,
+            Err(PluginError::Invalid(error)) => {
+                renoa_telemetry::event(
+                    "renoa.host",
+                    "warn",
+                    "heartbeat_unschedulable",
+                    &serde_json::json!({ "agent_id": agent, "error": error }),
+                );
+                continue;
             }
-            Ok(None) => {}
-            Err(PluginError::Invalid(error)) => renoa_telemetry::event(
-                "renoa.host",
-                "warn",
-                "heartbeat_unschedulable",
-                &serde_json::json!({ "agent_id": agent, "error": error }),
-            ),
             Err(error) => return Err(error),
+        }
+        if let Some(spec) = idle_spec(db, agent, now_ms)? {
+            wanted.push((idle_id(agent), spec));
         }
     }
     Ok(wanted)
 }
 
-/// `agent`'s heartbeat, or `None` while it is off.
-fn spec(db: &Connection, agent: AgentId) -> Result<Option<AutomationSpec>, PluginError> {
+/// `agent`'s steady heartbeat, or `None` while it is off.
+fn steady_spec(db: &Connection, agent: AgentId) -> Result<Option<AutomationSpec>, PluginError> {
     let hours = hours(db, agent)?;
     if hours == 0 {
         return Ok(None);
@@ -124,7 +192,7 @@ fn spec(db: &Connection, agent: AgentId) -> Result<Option<AutomationSpec>, Plugi
     Ok(Some(AutomationSpec {
         agent_id: agent,
         name: NAME.to_owned(),
-        prompt: task(),
+        prompt: TASK.to_owned(),
         schedule: AutomationSchedule::Cron {
             expression: format!("0 {FIRST_HOUR}-{LAST_HOUR}/{hours} * * *"),
             timezone: zone.iana_name().unwrap_or("UTC").to_owned(),
@@ -133,15 +201,64 @@ fn spec(db: &Connection, agent: AgentId) -> Result<Option<AutomationSpec>, Plugi
     }))
 }
 
-/// The heartbeat's standing task.
-fn task() -> String {
-    format!(
-        "This is your heartbeat: a check-in nobody asked for, in a conversation nobody reads. Look at what happened since your last heartbeat: your automations' results, failed and skipped ones first, and the follow-ups you set. Then call {TODAY} with one sentence about the owner's day for their home screen. If something deserves the owner's attention, make one {NOTIFY} call, or {ASK} when you need their decision. Then end your turn without writing anything."
-    )
+/// `agent`'s one-shot idle check trigger if the owner was recently active and
+/// no heartbeat run has fired since that activity.
+fn idle_spec(
+    db: &Connection,
+    agent: AgentId,
+    now_ms: i64,
+) -> Result<Option<AutomationSpec>, PluginError> {
+    let minutes = idle_minutes(db, agent)?;
+    if minutes == 0 || crate::plugins::host::memory::nightly::driver(db)? != Some(agent) {
+        return Ok(None);
+    }
+    let Some(last_activity_ms) = db.query_row(
+        "SELECT max(last_activity_ms) FROM host_memory_conversations WHERE agent_id = ?1",
+        [agent.to_string()],
+        |row| row.get::<_, Option<i64>>(0),
+    )?
+    else {
+        return Ok(None);
+    };
+    let due_ms = last_activity_ms.saturating_add(i64::from(minutes) * 60_000);
+    if now_ms.saturating_sub(due_ms) > IDLE_STALE_MS {
+        return Ok(None);
+    }
+    // A skipped steady heartbeat (e.g. skipped by the active-chat guard or
+    // lateness) must not suppress the idle check.
+    let already_checked: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM host_automation_runs
+             WHERE due_ms >= ?3
+               AND (
+                   automation_id = ?2
+                   OR (automation_id = ?1 AND (status IS NULL OR status != 'skipped'))
+               )
+         )",
+        rusqlite::params![
+            steady_id(agent).to_string(),
+            idle_id(agent).to_string(),
+            last_activity_ms
+        ],
+        |row| row.get(0),
+    )?;
+    if already_checked {
+        return Ok(None);
+    }
+    let at = Timestamp::from_millisecond(due_ms)
+        .map_err(|error| PluginError::Invalid(format!("idle heartbeat time: {error}")))?;
+    Ok(Some(AutomationSpec {
+        agent_id: agent,
+        name: IDLE_NAME.to_owned(),
+        prompt: IDLE_TASK.to_owned(),
+        schedule: AutomationSchedule::Once { at: at.to_string() },
+        enabled: true,
+    }))
 }
 
-/// Whether `command` is a run of `agent`'s heartbeat: a run's command has
-/// the run's id, and the trigger's id is derived from the agent's.
+/// Whether `command` is an in-flight run of `agent`'s heartbeat (steady or
+/// idle check): a run's command has the run's id, and the trigger ids are
+/// derived from the agent's.
 pub(crate) fn is_run(
     db: &Connection,
     agent: AgentId,
@@ -149,10 +266,12 @@ pub(crate) fn is_run(
 ) -> rusqlite::Result<bool> {
     Ok(db
         .query_row(
-            "SELECT 1 FROM host_automation_runs WHERE id = ?1 AND automation_id = ?2",
+            "SELECT 1 FROM host_automation_runs
+             WHERE id = ?1 AND automation_id IN (?2, ?3) AND output IS NULL",
             [
                 command.to_string(),
-                triggers::automation_id(HostPluginId::Owner, agent).to_string(),
+                steady_id(agent).to_string(),
+                idle_id(agent).to_string(),
             ],
             |_| Ok(()),
         )

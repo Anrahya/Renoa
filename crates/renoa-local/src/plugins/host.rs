@@ -105,7 +105,9 @@ impl HostPluginId {
     pub(crate) const fn resident_tools(self, notebook: bool) -> &'static [&'static str] {
         match self {
             Self::Documents => &[crate::capabilities::AGENT_DOCUMENTS],
-            Self::Memory if notebook => &[memory::NOTE, memory::RECALL, memory::ZOOM],
+            Self::Memory if notebook => {
+                &[memory::NOTE, memory::RECALL, memory::ZOOM, memory::NUDGE]
+            }
             Self::Owner => &[
                 owner::ASK,
                 owner::NOTIFY,
@@ -126,7 +128,7 @@ impl HostPluginId {
             "agent_documents" => Some(Self::Documents),
             "skill_search" | "skill_load" => Some(Self::Skills),
             "git_changes" | "git_diff" | "git_show" => Some(Self::Git),
-            memory::NOTE | memory::RECALL | memory::ZOOM => Some(Self::Memory),
+            memory::NOTE | memory::RECALL | memory::ZOOM | memory::NUDGE => Some(Self::Memory),
             owner::ASK
             | owner::NOTIFY
             | owner::TODAY

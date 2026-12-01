@@ -49,6 +49,15 @@ if (process.env.RENOA_MODEL_ACTION === "catalog") {
     const last=results.at(-1);
     if (!last) complete([{type:"tool_call",id:"today",name:"set_today",arguments:{sentence:"Your 3pm call moved to 4."}}],"tool_use");
     else say((last.is_error?"error: ":"")+last.content[0].text);
+  } else if (prompt.startsWith("This is your background heartbeat")) {
+    const fs=await import("node:fs");
+    fs.writeFileSync(new URL("./last_heartbeat.json", import.meta.url), JSON.stringify(request));
+    const last=results.at(-1);
+    if (prompt.includes("gmtest") && !last) {
+      complete([{type:"tool_call",id:"hb-today",name:"set_today",arguments:{sentence:"Checked Gmail MCP; Illume demo still open."}}],"tool_use");
+    } else {
+      say("");
+    }
   } else if (prompt!=="Yes") say("Noted.");
   else say(request.messages.map(message=>message.role+": "+(
     message.role==="tool" ? message.result.content[0].text
@@ -491,8 +500,22 @@ async fn a_heartbeat_follows_its_agents_setting_and_switch() {
     let converge = || async { scheduler.next_run(now_ms(), false).await.expect("tick") };
 
     converge().await;
-    assert_eq!(host.heartbeat_hours(main).await.expect("read"), Some(0));
-    assert_eq!(heartbeat(&host, main), None, "off until set");
+    assert_eq!(
+        host.heartbeat_hours(main).await.expect("read"),
+        Some(3),
+        "main agent defaults to 3h heartbeat"
+    );
+    assert_eq!(
+        heartbeat(&host, main),
+        Some((every(3), true)),
+        "main agent heartbeat is on by default"
+    );
+    assert_eq!(
+        host.heartbeat_hours(other).await.expect("read other"),
+        Some(0),
+        "non-main agents default off"
+    );
+    assert_eq!(heartbeat(&host, other), None, "other off until set");
 
     let set = |agent, hours, operation| host.set_heartbeat_hours(agent, hours, operation);
     assert_eq!(set(main, 3, Uuid::new_v4()).await.expect("set"), Some(3));
@@ -602,11 +625,10 @@ async fn set_today_works_only_in_a_run_of_the_agents_heartbeat() {
             due.origin_session_id,
             due.origin_required
         ),
-        (id, None, true, None, false)
+        (id, Some("renoa.owner"), true, None, false)
     );
     assert!(
-        due.run.submission.contains("This is your heartbeat")
-            && due.run.submission.contains("set_today"),
+        due.run.submission.contains("heartbeat"),
         "{}",
         due.run.submission
     );
@@ -720,4 +742,398 @@ async fn schema_50_lets_the_owner_plugin_keep_settings_and_triggers() {
         .await
         .expect("converge");
     assert!(heartbeat(&host, agent).is_some_and(|(_, on)| on));
+}
+
+/// After 30 minutes of owner silence in the main chat, the one-shot idle
+/// heartbeat arms, runs receipted inside that live chat (hidden from visible
+/// chat history), receives live chat context + quiet/pending nudges + upcoming
+/// reminders + Home feed state, marks quiet nudges fired on clean completion,
+/// keeps deferred notify nudges live, and disarms until the owner chats again.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end idle heartbeat lifecycle: arm -> run receipted -> verify Mnem/feed/UI -> disarm -> re-arm"
+)]
+async fn idle_heartbeat_runs_receipted_in_main_chat_and_fires_quiet_nudges() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let host = host(root);
+    let (agent, session) = renoa(&host, root).await;
+    crate::plugins::host::settings::configure(
+        &host.config.database,
+        agent,
+        HostPluginId::Time,
+        json!({"timezone": "UTC"}),
+        "tz-utc",
+    )
+    .expect("utc zone");
+    let owner = Uuid::new_v4();
+    let speaker = Speaker::Principal(owner);
+
+    // Seed notebook with a quiet nudge (`gmtest`), a notify nudge (`illume-demo`),
+    // and an upcoming timed reminder 4 hours from now.
+    let chat_ms = now_ms();
+    let utc = jiff::tz::TimeZone::UTC;
+    let local = |ms: i64| {
+        jiff::Timestamp::from_millisecond(ms)
+            .expect("ts")
+            .to_zoned(utc.clone())
+            .datetime()
+    };
+    let reminder_at = local(chat_ms + 4 * 3_600_000)
+        .strftime("%Y-%m-%dT%H:%M")
+        .to_string();
+    let note_at = local(chat_ms - 2 * 3_600_000);
+    let dream_at = local(chat_ms - 3_600_000);
+    let notebook = crate::plugins::host::memory::fixtures::notebook(&root.join("data"), owner);
+    let memory = mnem::memory::Memory::create(&notebook).expect("notebook");
+    memory
+        .note("Renoa", "Self-hosted Gmail MCP live", note_at)
+        .expect("note 0");
+    memory
+        .note("Renoa", "Illume demo due soon", note_at)
+        .expect("note 1");
+    memory
+        .note(
+            "Renoa",
+            &format!("Call dentist [at {reminder_at}]"),
+            note_at,
+        )
+        .expect("note 2");
+    let job = memory
+        .dream_job(mnem::dream::Trigger::Compact, None, dream_at)
+        .expect("dream job")
+        .expect("due");
+    memory
+        .apply_dream(
+            &job.id,
+            mnem::model::Answer::Reply(
+                "<reflection>Queue nudges.</reflection>\n<mind>\n## Durable\n## Active\n\
+                    - Illume demo (#1)\n## Hunches\n## Nudges\n\
+                    - gmtest | next session | - | Quietly verify Gmail MCP | MCP live (#0) | quiet\n\
+                    - illume-demo | next session | - | Ask about demo | Demo due (#1) | notify\n</mind>\n"
+                    .to_owned(),
+            ),
+            dream_at,
+        )
+        .expect("apply dream");
+
+    // Owner chats now.
+    let outcome = session
+        .execute_turn_observed_with_cancellation(
+            Uuid::new_v4(),
+            vec![ContentBlock::text("Working on Illume backend right now")],
+            TurnObservation::from_unix_milliseconds(chat_ms).expect("observation"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            speaker,
+        )
+        .await
+        .expect("owner turn");
+    assert!(matches!(outcome, LocalTurnOutcome::Completed { .. }));
+
+    let last_activity_ms: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("catalog")
+        .query_row(
+            "SELECT max(last_activity_ms) FROM host_memory_conversations WHERE agent_id = ?1",
+            [agent.to_string()],
+            |row| row.get(0),
+        )
+        .expect("last_activity_ms");
+    let scheduler = host.automation_scheduler().expect("scheduler");
+    let idle_due_ms = last_activity_ms + 30 * 60_000;
+    scheduler
+        .next_run(last_activity_ms + 60_000, false)
+        .await
+        .expect("converge idle trigger");
+    let idle_id = crate::plugins::host::owner::heartbeat::idle_id(agent);
+    let stored_due: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("catalog")
+        .query_row(
+            "SELECT next_due_ms FROM host_automations WHERE id = ?1 AND enabled = 1",
+            [idle_id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("idle check trigger is armed");
+    assert_eq!(
+        stored_due, idle_due_ms,
+        "armed 30m after last owner message"
+    );
+
+    // Advance to idle_due_ms and drain until our idle heartbeat run is admitted.
+    let mut idle_run = None;
+    for _ in 0..5 {
+        let Some(due) = scheduler.next_run(idle_due_ms, false).await.expect("tick") else {
+            break;
+        };
+        if due.run.automation_id == idle_id {
+            idle_run = Some(due);
+            break;
+        }
+        let finished = scheduler
+            .run_for_plugin(&host, &due, idle_due_ms)
+            .await
+            .expect("run earlier plugin trigger");
+        scheduler
+            .finish_plugin_run(finished, idle_due_ms)
+            .await
+            .expect("finish earlier plugin trigger");
+    }
+    let due = idle_run.expect("idle heartbeat admitted at +30m");
+    assert_eq!(due.plugin, Some("renoa.owner"));
+
+    // Run the heartbeat on the Host itself.
+    let finished = scheduler
+        .run_for_plugin(&host, &due, idle_due_ms)
+        .await
+        .expect("run heartbeat");
+    assert_eq!(finished.status(), crate::RunStatus::Succeeded);
+    scheduler
+        .finish_plugin_run(finished, idle_due_ms)
+        .await
+        .expect("finish heartbeat");
+
+    // 1. Heartbeat saw the live conversation, quiet nudge, pending notify nudge,
+    //    upcoming reminder, and Home feed state.
+    let recorded = fs::read_to_string(root.join("last_heartbeat.json")).expect("heartbeat request");
+    assert!(
+        recorded.contains("Working on Illume backend right now"),
+        "heartbeat sees live main chat"
+    );
+    assert!(recorded.contains("<quiet_nudges>") && recorded.contains("gmtest"));
+    assert!(recorded.contains("<pending_next_session_nudges>") && recorded.contains("illume-demo"));
+    assert!(recorded.contains("<upcoming_timed_reminders>") && recorded.contains("Call dentist"));
+    assert!(recorded.contains("<owner_feed_state>"));
+
+    // 2. Heartbeat updated Home's Today line and stayed invisible in visible chat messages.
+    let today = HostFeed::open(&root.join("data"))
+        .expect("feed")
+        .list(None)
+        .await
+        .expect("list")
+        .today;
+    assert_eq!(today, "Checked Gmail MCP; Illume demo still open.");
+    let visible = session.history().expect("visible messages");
+    assert!(
+        !visible
+            .iter()
+            .any(|entry| format!("{:?}", entry.message).contains("background heartbeat")),
+        "heartbeat must remain invisible in chat UI"
+    );
+
+    // 3. `gmtest` (quiet) was marked fired in Mnem; `illume-demo` (notify) stays live.
+    let agenda = mnem::memory::Memory::open_read_only(&notebook)
+        .expect("open")
+        .agenda(local(idle_due_ms))
+        .expect("agenda");
+    assert!(
+        !agenda.next_session.iter().any(|item| item.id == "gmtest"),
+        "quiet nudge marked fired after clean heartbeat"
+    );
+    assert!(
+        agenda
+            .next_session
+            .iter()
+            .any(|item| item.id == "illume-demo"),
+        "deferred notify nudge remains live"
+    );
+
+    // 4. Idle trigger disarms after running until a new owner message arrives.
+    scheduler
+        .next_run(idle_due_ms + 60_000, false)
+        .await
+        .expect("re-converge");
+    let enabled: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("catalog")
+        .query_row(
+            "SELECT enabled FROM host_automations WHERE id = ?1",
+            [idle_id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("idle row");
+    assert_eq!(enabled, 0, "idle trigger disarms once checked");
+
+    // 5. Next owner message re-arms the idle trigger 30m later.
+    let next_chat_ms = idle_due_ms + 5 * 60_000;
+    session
+        .execute_turn_observed_with_cancellation(
+            Uuid::new_v4(),
+            vec![ContentBlock::text("Back at desk")],
+            TurnObservation::from_unix_milliseconds(next_chat_ms).expect("observation"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            speaker,
+        )
+        .await
+        .expect("second turn");
+    let next_activity_ms: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("catalog")
+        .query_row(
+            "SELECT max(last_activity_ms) FROM host_memory_conversations WHERE agent_id = ?1",
+            [agent.to_string()],
+            |row| row.get(0),
+        )
+        .expect("next_activity_ms");
+    scheduler
+        .next_run(next_activity_ms + 60_000, false)
+        .await
+        .expect("re-arm idle");
+    let rearmed: (i64, i64) = rusqlite::Connection::open(&host.config.database)
+        .expect("catalog")
+        .query_row(
+            "SELECT enabled, next_due_ms FROM host_automations WHERE id = ?1",
+            [idle_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("re-armed row");
+    assert_eq!(rearmed, (1, next_activity_ms + 30 * 60_000));
+
+    // 6. A skipped steady heartbeat after `next_activity_ms` does NOT suppress the idle check.
+    let steady_id = crate::plugins::host::owner::heartbeat::steady_id(agent);
+    rusqlite::Connection::open(&host.config.database)
+        .expect("catalog")
+        .execute(
+            "INSERT INTO host_automation_runs(id, automation_id, agent_id, due_ms, admitted_at_ms, submission, output, status, finished_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4, 'steady', 'Owner was active recently; skipped.', 'skipped', ?4)",
+            rusqlite::params![
+                Uuid::new_v4().to_string(),
+                steady_id.to_string(),
+                agent.to_string(),
+                next_activity_ms + 5 * 60_000,
+            ],
+        )
+        .expect("insert skipped steady run");
+    scheduler
+        .next_run(next_activity_ms + 6 * 60_000, false)
+        .await
+        .expect("re-converge after skipped steady");
+    let still_armed: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("catalog")
+        .query_row(
+            "SELECT enabled FROM host_automations WHERE id = ?1",
+            [idle_id.to_string()],
+            |row| row.get(0),
+        )
+        .expect("idle stays armed");
+    assert_eq!(
+        still_armed, 1,
+        "skipped steady heartbeat must not suppress idle check"
+    );
+
+    // 7. Changing heartbeat_hours via set_heartbeat_hours preserves custom idle_check_minutes.
+    crate::plugins::host::settings::configure(
+        &host.config.database,
+        agent,
+        HostPluginId::Owner,
+        json!({"heartbeat_hours": 3, "idle_check_minutes": 45}),
+        "custom-idle",
+    )
+    .expect("set custom idle");
+    host.set_heartbeat_hours(agent, 6, Uuid::new_v4())
+        .await
+        .expect("update hours");
+    let idle_after = crate::plugins::host::owner::heartbeat::idle_minutes(
+        &rusqlite::Connection::open(&host.config.database).expect("db"),
+        agent,
+    )
+    .expect("idle minutes");
+    assert_eq!(
+        idle_after, 45,
+        "set_heartbeat_hours preserves idle_check_minutes"
+    );
+}
+
+/// If a heartbeat froze its pin and was admitted before a simulated crash,
+/// `close_stale` settles it cleanly with the frozen prompt and principal so
+/// the owner's next message is never wedged by `CommandConflict` or
+/// `UnfinishedOperation`, and retrying the run replays honestly without
+/// re-running the model.
+#[tokio::test]
+async fn crashed_heartbeat_pin_closes_cleanly_before_next_user_turn_and_replays_on_retry() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let host = host(root);
+    let (agent, session) = renoa(&host, root).await;
+    let owner = Uuid::new_v4();
+    let speaker = Speaker::Principal(owner);
+
+    let chat_ms = now_ms();
+    session
+        .execute_turn_observed_with_cancellation(
+            Uuid::new_v4(),
+            vec![ContentBlock::text("Hello")],
+            TurnObservation::from_unix_milliseconds(chat_ms).expect("obs"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            speaker,
+        )
+        .await
+        .expect("initial turn");
+
+    // Simulate a heartbeat that froze its pin, ran to completion in the kernel,
+    // and crashed before `finish_plugin_run` / pin removal.
+    let run_id = Uuid::new_v4();
+    let steady_id = crate::plugins::host::owner::heartbeat::steady_id(agent);
+    let prompt = "This is your background heartbeat: simulated crash recovery test.";
+    let workspace = session.pass_ref().workspace;
+    let pin_dir = host.home().path().join("state").join("heartbeat-inflight");
+    fs::create_dir_all(&pin_dir).expect("pin dir");
+    fs::write(
+        pin_dir.join(format!("{run_id}.json")),
+        serde_json::to_vec(&json!({
+            "run_id": run_id,
+            "session_id": session.id(),
+            "workspace": workspace,
+            "principal": owner,
+            "prompt": prompt,
+            "local_now": "2026-11-28T12:00:00",
+            "quiet_session_ids": [],
+            "quiet_timed": [],
+        }))
+        .expect("encode pin"),
+    )
+    .expect("write pin");
+
+    // Admit and finish `run_id` directly in the session (as if before crash).
+    let outcome = session
+        .execute_heartbeat(run_id, prompt, Some(owner), CancellationToken::new())
+        .await
+        .expect("admit heartbeat");
+    assert!(matches!(outcome, LocalTurnOutcome::Completed { .. }));
+
+    // Owner sends a new message: `close_stale_background` runs with the frozen
+    // prompt + principal (no CommandConflict / RuntimeMismatch) and succeeds!
+    let next = session
+        .execute_turn_observed_with_cancellation(
+            Uuid::new_v4(),
+            vec![ContentBlock::text("Still here")],
+            TurnObservation::from_unix_milliseconds(chat_ms + 60_000).expect("obs"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            speaker,
+        )
+        .await
+        .expect("owner turn after simulated crash");
+    assert!(matches!(next, LocalTurnOutcome::Completed { .. }));
+
+    // Scheduler retries the run even though `now_ms` has moved on: resumes the
+    // frozen pin honestly without `CommandConflict` and removes the pin file.
+    let fake_run = crate::AutomationRun {
+        sequence: 1,
+        id: run_id,
+        automation_id: steady_id,
+        agent_id: agent,
+        due_ms: chat_ms,
+        admitted_at_ms: chat_ms,
+        submission: "steady".to_owned(),
+        result: None,
+    };
+    let ended = crate::plugins::host::owner::heartbeat::run(&host, &fake_run, chat_ms + 90_000)
+        .await
+        .expect("replay frozen heartbeat");
+    assert_eq!(ended.status, crate::RunStatus::Succeeded);
+    assert!(
+        !pin_dir.join(format!("{run_id}.json")).exists(),
+        "frozen pin is cleaned up after settlement"
+    );
 }

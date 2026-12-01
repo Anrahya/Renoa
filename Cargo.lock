@@ -1875,7 +1875,7 @@ dependencies = [
 [[package]]
 name = "mnem"
 version = "0.1.0"
-source = "git+https://github.com/Anrahya/mnem?rev=b0dde791190db111ee76346beb2e8a95c33e150f#b0dde791190db111ee76346beb2e8a95c33e150f"
+source = "git+https://github.com/Anrahya/mnem?rev=4b0f75d6f614d2d60ac0638d9fa705e99b111858#4b0f75d6f614d2d60ac0638d9fa705e99b111858"
 dependencies = [
  "jiff",
  "regex",

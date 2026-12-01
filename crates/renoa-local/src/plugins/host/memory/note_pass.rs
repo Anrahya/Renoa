@@ -47,10 +47,11 @@ mod schedule;
 mod settle;
 pub(crate) mod store;
 
+pub(crate) use super::tools::NOTE_DETAIL_KIND;
 pub(crate) use guard::guard;
 #[cfg(test)]
 pub(crate) use receipt::shown as shown_receipt;
-pub(crate) use receipt::{REVISION as RECEIPT_REVISION, ReceiptProjector};
+pub(crate) use receipt::{REVISION as RECEIPT_REVISION, ReceiptProjector, failed_calls};
 pub(crate) use runner::{run, sweep};
 pub(crate) use schedule::{timer_id, wanted};
 pub(crate) use settle::close_stale;

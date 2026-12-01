@@ -139,14 +139,17 @@ impl LocalHost {
     ) -> Result<Option<u8>, LocalHostError> {
         let database = self.config.database.clone();
         tokio::task::spawn_blocking(move || {
-            if !has_agent(&catalog::open_verified(&database)?, agent)? {
+            let db = catalog::open_verified(&database)?;
+            if !has_agent(&db, agent)? {
                 return Ok(None);
             }
+            let existing = settings::read_in(&db, agent, HostPluginId::Owner)?;
+            drop(db);
             settings::configure(
                 &database,
                 agent,
                 HostPluginId::Owner,
-                OwnerSettings::with_heartbeat(hours)?,
+                OwnerSettings::with_heartbeat_preserving(existing, hours)?,
                 &format!("heartbeat:{operation}"),
             )?;
             Ok(Some(heartbeat::hours(

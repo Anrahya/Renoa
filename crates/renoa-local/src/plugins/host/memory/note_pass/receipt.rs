@@ -9,9 +9,10 @@ use renoa_agent::{AssistantContent, Message};
 use renoa_agent_loop::{ContextProjector, ContextStrategyError};
 
 use super::super::tools::NOTE_DETAIL_KIND;
+use crate::plugins::host::owner::heartbeat::receipt as heartbeat_receipt;
 
 /// The receipt rendering's revision, part of the context binding's.
-pub(crate) const REVISION: &str = "renoa.memory.pass-receipt.v2";
+pub(crate) const REVISION: &str = "renoa.memory.pass-receipt.v3";
 
 /// The ids of the notes `messages` wrote, in order: each `memory_note` result
 /// that succeeded. The pass runs `memory_note` only when called directly (see
@@ -79,6 +80,15 @@ impl ReceiptProjector {
 
 impl ContextProjector for ReceiptProjector {
     fn project(&self, messages: Vec<Message>) -> Result<Vec<Message>, ContextStrategyError> {
+        let len = messages.len();
+        let messages: Vec<Message> = messages
+            .into_iter()
+            .enumerate()
+            .filter(|(index, message)| {
+                *index + 1 == len || !heartbeat_receipt::is_quiet_receipt(message)
+            })
+            .map(|(_, message)| message)
+            .collect();
         match &self.skills {
             Some(skills) => skills.project(messages),
             None => Ok(messages),
@@ -86,6 +96,9 @@ impl ContextProjector for ReceiptProjector {
     }
 
     fn receipt(&self, messages: &[Message]) -> Result<String, ContextStrategyError> {
+        if heartbeat_receipt::is_heartbeat(messages) {
+            return Ok(heartbeat_receipt::render(messages));
+        }
         Ok(receipt(messages))
     }
 }
@@ -124,7 +137,7 @@ mod tests {
         assert_eq!(
             (REVISION, shown("noted #1").as_str()),
             (
-                "renoa.memory.pass-receipt.v2",
+                "renoa.memory.pass-receipt.v3",
                 "<memory_pass>\nA background memory pass, not a message from the person: noted #1. Do not reply to it.\n</memory_pass>"
             ),
             "a change to the wording bumps REVISION"

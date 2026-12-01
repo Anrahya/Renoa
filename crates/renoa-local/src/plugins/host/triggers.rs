@@ -5,14 +5,13 @@
 //! and on what schedule ([`wanted`]); the Host's scheduler converges the
 //! automations to that before it admits due runs, and hands each run of one
 //! back to the plugin ([`run`]) instead of sending it to the agent as a
-//! message. Two kinds are sent to their agent instead. A `renoa.memory`
-//! reminder's run is delivered in the person's conversation, with the
-//! submission the plugin decides when it is admitted ([`delivery`]), and
-//! fails rather than run anywhere else. A `renoa.owner` heartbeat's run is
-//! its standing task, on a task of the trigger's own, and [`quiet`]: what it
-//! writes wakes no one. What a plugin reads or writes outside the catalog for
-//! this it does first, before the scheduler's write transaction opens
-//! ([`prepare`]). The
+//! message. Only a `renoa.memory` reminder's run is delivered to the person's
+//! conversation with the submission the plugin decides when it is admitted
+//! ([`delivery`]), and fails rather than run anywhere else. A `renoa.owner`
+//! heartbeat runs on the Host itself inside the agent's latest owner
+//! conversation as a receipted background turn. What a plugin reads or writes
+//! outside the catalog for this it does first, before the scheduler's write
+//! transaction opens ([`prepare`]). The
 //! scheduler's coalescing and lateness rules hold for it as for any
 //! automation, except that a trigger's one-time schedule may already be due
 //! when it is converged: its plugin, not an agent, set the time.
@@ -63,10 +62,9 @@ pub(crate) fn triggers_table() -> String {
 pub(crate) const PLUGIN_OWNED: &str = "SELECT automation_id FROM host_plugin_triggers";
 
 /// The ids of the automations plugins own whose runs the Host runs itself:
-/// every one but a reminder and a heartbeat, whose runs go to their agent.
+/// every one except a reminder, whose runs are delivered to its agent's chat.
 pub(crate) const HOST_RUN: &str = "SELECT automation_id FROM host_plugin_triggers
-    WHERE plugin_id != 'renoa.owner'
-      AND automation_id NOT IN (SELECT automation_id FROM host_memory_reminders)";
+    WHERE automation_id NOT IN (SELECT automation_id FROM host_memory_reminders)";
 
 /// What plugins read for their triggers beyond the catalog: the data
 /// directory the notebooks are in, and the agendas `renoa.memory` keeps
@@ -152,7 +150,7 @@ pub(crate) fn wanted(
                 }))
                 .collect())
         }
-        HostPluginId::Owner => Ok(heartbeat::wanted(db)?
+        HostPluginId::Owner => Ok(heartbeat::wanted(db, now_ms)?
             .into_iter()
             .map(|(id, spec)| Wanted {
                 id,
@@ -200,8 +198,7 @@ pub(crate) fn own(
 }
 
 /// Whether the runs of `automation`, a plugin's trigger, go only to their
-/// conversation with a person: a reminder's. A heartbeat's run goes to its
-/// agent too, but on a task of its own, and is never retired.
+/// conversation with a person: a reminder's.
 pub(crate) fn delivers(db: &Connection, automation: Uuid) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM host_memory_reminders WHERE automation_id = ?1)",
@@ -294,13 +291,13 @@ pub(crate) async fn run(
             memory::note_pass::run(host, run, now_ms).await
         }
         HostPluginId::Memory => memory::nightly::run(host, run, now_ms).await,
+        HostPluginId::Owner => heartbeat::run(host, run, now_ms).await,
         HostPluginId::Agents
         | HostPluginId::Automations
         | HostPluginId::Documents
         | HostPluginId::Skills
         | HostPluginId::Git
-        | HostPluginId::Time
-        | HostPluginId::Owner => Ok(Ended {
+        | HostPluginId::Time => Ok(Ended {
             status: RunStatus::Failed,
             output: format!("{} runs no trigger on the Host", plugin.id()),
             failed_tool_calls: None,
@@ -320,12 +317,13 @@ fn parse_plugin(value: &str) -> Result<HostPluginId, PluginError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOST_RUN, HostPluginId};
+    use super::HOST_RUN;
 
-    /// `HOST_RUN` names the heartbeat's plugin in SQL; a rename of its id
-    /// must move the query with it.
+    /// `HOST_RUN` runs every plugin trigger on the Host except reminders,
+    /// which deliver into the person's conversation.
     #[test]
-    fn the_host_runs_no_heartbeat() {
-        assert!(HOST_RUN.contains(&format!("plugin_id != '{}'", HostPluginId::Owner.id())));
+    fn host_run_excludes_only_memory_reminders() {
+        assert!(HOST_RUN.contains("host_memory_reminders"));
+        assert!(!HOST_RUN.contains("renoa.owner"));
     }
 }

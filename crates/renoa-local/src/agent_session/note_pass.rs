@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use renoa_agent::ContentBlock;
 use renoa_agent_loop::AgentCommand;
-use renoa_kernel::{CommandId, Runtime};
+use renoa_kernel::{CommandId, CommandStanding, Runtime};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -15,7 +15,10 @@ use crate::{
     LocalHostError, LocalTurnOutcome,
     plugins::{
         PluginError,
-        host::memory::note_pass::{self, SessionRef},
+        host::{
+            memory::note_pass::{self, SessionRef},
+            owner::heartbeat,
+        },
     },
     session::PromptAdmission,
 };
@@ -24,6 +27,12 @@ use crate::{
 pub(super) struct NotePass {
     pub(super) content: Vec<ContentBlock>,
     pub(super) principal: Uuid,
+}
+
+/// A receipted heartbeat turn with full agent tool access.
+pub(super) struct HeartbeatTurn {
+    pub(super) content: Vec<ContentBlock>,
+    pub(super) principal: Option<Uuid>,
 }
 
 impl AgentSession {
@@ -55,18 +64,47 @@ impl AgentSession {
         .await
     }
 
-    /// Admits a pass as a receipted prompt, with no time or context, or
-    /// resumes the command already admitted under `command_id`, and drives it.
-    pub(super) async fn admit_note_pass(
+    /// Runs a receipted heartbeat turn under `request_id` with full tool access.
+    pub(crate) async fn execute_heartbeat(
+        &self,
+        request_id: Uuid,
+        prompt: &str,
+        principal: Option<Uuid>,
+        cancellation: CancellationToken,
+    ) -> Result<LocalTurnOutcome, LocalHostError> {
+        self.execute(
+            request_id,
+            SessionCommand::Heartbeat(HeartbeatTurn {
+                content: vec![ContentBlock::text(prompt)],
+                principal,
+            }),
+            Arc::new(Unwatched),
+            cancellation,
+        )
+        .await
+    }
+
+    /// Reads whether `command` is already admitted and/or finished in this
+    /// session's kernel journal.
+    pub(crate) fn command_standing(
+        &self,
+        command: CommandId,
+    ) -> Result<CommandStanding, LocalHostError> {
+        Ok(self.kernel.command_standing(command)?)
+    }
+
+    /// Admits a receipted prompt, with no time or context, or resumes the
+    /// command already admitted under `command_id`, and drives it.
+    pub(super) async fn admit_receipted(
         &self,
         command_id: CommandId,
-        pass: NotePass,
+        content: Vec<ContentBlock>,
         runtime: &Runtime,
         cancellation: CancellationToken,
     ) -> Result<LocalTurnOutcome, LocalHostError> {
-        let command = match self.kernel.prompt_admission(command_id, &pass.content)? {
+        let command = match self.kernel.prompt_admission(command_id, &content)? {
             PromptAdmission::Admitted(command) => command,
-            PromptAdmission::New { .. } => AgentCommand::receipted(pass.content),
+            PromptAdmission::New { .. } => AgentCommand::receipted(content),
         };
         Ok(self
             .kernel
@@ -74,13 +112,26 @@ impl AgentSession {
             .await?)
     }
 
-    /// Closes a pass a stopped process left in this conversation, so the
-    /// kernel admits the next command. A failure is logged, never returned:
-    /// the person's message goes on, and the kernel refuses it only if the
-    /// pass's command is still unfinished.
-    pub(super) async fn close_stale_note_pass(&self) {
+    /// Closes any stale background command (note pass or heartbeat) in this
+    /// session, returning the first failure.
+    pub(crate) async fn close_stale_background_checked(&self) -> Result<(), PluginError> {
+        note_pass::close_stale(self).await?;
+        heartbeat::close_stale(self).await
+    }
+
+    /// Closes any stale background command (note pass or heartbeat) a stopped
+    /// process left in this conversation, so the kernel admits the next command.
+    pub(super) async fn close_stale_background(&self) {
         if let Err(error) = note_pass::close_stale(self).await {
             note_pass::unrecorded(self.id, &error);
+        }
+        if let Err(error) = heartbeat::close_stale(self).await {
+            renoa_telemetry::event(
+                "renoa.host",
+                "warn",
+                "heartbeat_stale_unclosed",
+                &serde_json::json!({ "session_id": self.id, "error": error.to_string() }),
+            );
         }
     }
 

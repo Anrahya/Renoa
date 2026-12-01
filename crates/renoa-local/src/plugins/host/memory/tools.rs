@@ -1,4 +1,5 @@
-//! The `renoa.memory` tools: `memory_note`, `memory_recall` and `memory_zoom`.
+//! The `renoa.memory` tools: `memory_note`, `memory_recall`, `memory_zoom`,
+//! and `memory_nudge`.
 //!
 //! Each call is bound to the person the turn talks to, chosen the way
 //! `agent_documents` chooses whose `USER.md` it edits. A turn with no person
@@ -19,18 +20,21 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{NOTE, RECALL, ZOOM};
+use super::{NOTE, NUDGE, RECALL, ZOOM};
 use crate::host::catalog;
 
-const BINDING_REVISION: &str = "renoa-memory-v3";
+const BINDING_REVISION: &str = "renoa-memory-v4";
 /// The `kind` of the details a written note's result carries, which the
 /// model never sees: how a note pass's receipt finds the ids it wrote.
 pub(crate) const NOTE_DETAIL_KIND: &str = "renoa.memory.note";
+/// The `kind` of the details a handled/dismissed nudge's result carries.
+pub(crate) const NUDGE_DETAIL_KIND: &str = "renoa.memory.nudge";
 const RECALL_DEFAULT: usize = 20;
 const RECALL_MAX: usize = 50;
 /// The longest recall pattern, in bytes; Mnem's bound on the compiled regex
 /// is a second one.
 const PATTERN_MAX: usize = 256;
+const NUDGE_ID_MAX: usize = 64;
 const NO_PERSON: &str = "No person is identified in this turn, so there is no notebook to read or write. Answer without the memory tools; if they asked you to remember something, tell them you cannot keep notes for them here.";
 
 /// What one turn's memory tools act on.
@@ -50,12 +54,13 @@ enum Kind {
     Note,
     Recall,
     Zoom,
+    Nudge,
 }
 
-/// The three tool bindings for one turn.
-pub(crate) fn bindings(turn: MemoryTurn) -> [AgentToolBinding; 3] {
+/// The four tool bindings for one turn.
+pub(crate) fn bindings(turn: MemoryTurn) -> [AgentToolBinding; 4] {
     let turn = Arc::new(turn);
-    [Kind::Note, Kind::Recall, Kind::Zoom].map(|kind| {
+    [Kind::Note, Kind::Recall, Kind::Zoom, Kind::Nudge].map(|kind| {
         AgentToolBinding::new(
             BINDING_REVISION,
             Arc::new(MemoryTool {
@@ -68,12 +73,13 @@ pub(crate) fn bindings(turn: MemoryTurn) -> [AgentToolBinding; 3] {
     })
 }
 
-/// A replayed note is a second note; a recall or a zoom only reads. The
-/// resident binding keeps this class, and `tool_execute` never replays.
+/// A replayed note is a second note; recall, zoom, and recording a handled
+/// nudge are idempotent. The resident binding keeps this class, and
+/// `tool_execute` never replays.
 const fn recovery(kind: Kind) -> EffectRecovery {
     match kind {
         Kind::Note => EffectRecovery::NeverReplay,
-        Kind::Recall | Kind::Zoom => EffectRecovery::SafeToReplay,
+        Kind::Recall | Kind::Zoom | Kind::Nudge => EffectRecovery::SafeToReplay,
     }
 }
 
@@ -115,6 +121,16 @@ fn spec(kind: Kind) -> ToolSpec {
                 "additionalProperties": false
             }),
         },
+        Kind::Nudge => ToolSpec {
+            name: NUDGE.to_owned(),
+            description: "Mark a next-session nudge from MIND.md as handled or dismissed so it does not come up again. Call this with the nudge's exact id once you have naturally brought it up, acted on it, or decided it is no longer relevant. Do not call it if you are deferring the nudge for a better moment.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"id": {"type": "string", "minLength": 1, "maxLength": NUDGE_ID_MAX}},
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        },
     }
 }
 
@@ -141,6 +157,12 @@ struct RecallInput {
 #[serde(deny_unknown_fields)]
 struct ZoomInput {
     block: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NudgeInput {
+    id: String,
 }
 
 impl Tool for MemoryTool {
@@ -170,12 +192,12 @@ impl Tool for MemoryTool {
                 return Err(ToolError::cancelled(format!("{name} was cancelled"), false));
             }
             let turn = Arc::clone(&self.turn);
-            let (text, noted) = tokio::task::spawn_blocking(move || work.run(&turn, principal))
+            let (text, details) = tokio::task::spawn_blocking(move || work.run(&turn, principal))
                 .await
                 .map_err(|error| ToolError::internal(format!("memory task failed: {error}")))??;
             Ok(ToolOutput {
                 content: vec![ContentBlock::text(text)],
-                details: noted.map(|id| json!({"kind": NOTE_DETAIL_KIND, "id": id})),
+                details,
                 is_error: false,
                 closing: None,
             })
@@ -188,6 +210,7 @@ enum Work {
     Note(String),
     Recall { pattern: String, limit: usize },
     Zoom(Span),
+    Nudge(String),
 }
 
 fn parse(kind: Kind, arguments: serde_json::Value) -> Result<Work, ToolError> {
@@ -231,28 +254,35 @@ fn parse(kind: Kind, arguments: serde_json::Value) -> Result<Work, ToolError> {
             })?;
             Ok(Work::Zoom(block))
         }
+        Kind::Nudge => {
+            let input: NudgeInput =
+                serde_json::from_value(arguments).map_err(|error| invalid(NUDGE, error))?;
+            let id = input.id.trim();
+            if id.is_empty() || id.len() > NUDGE_ID_MAX || id.chars().any(char::is_whitespace) {
+                return Err(ToolError::invalid_input(format!(
+                    "nudge id must be 1 to {NUDGE_ID_MAX} non-whitespace characters, matching the id in MIND.md"
+                )));
+            }
+            Ok(Work::Nudge(id.to_owned()))
+        }
     }
 }
 
 impl Work {
     /// Runs the call against the person's notebook and encodes its result,
-    /// with the id of the note it wrote, if it wrote one.
-    fn run(self, turn: &MemoryTurn, principal: Uuid) -> Result<(String, Option<u64>), ToolError> {
+    /// with invisible receipt details when the call records state.
+    fn run(
+        self,
+        turn: &MemoryTurn,
+        principal: Uuid,
+    ) -> Result<(String, Option<serde_json::Value>), ToolError> {
         let data = &turn.data_directory;
-        let mut written = None;
+        let mut details = None;
         let encoded = match self {
             Self::Note(text) => {
-                let zone = catalog::open_verified(&turn.database)
-                    .map_err(crate::plugins::PluginError::from)
-                    .and_then(|db| super::notebook_zone(&db))
-                    .map_err(|error| {
-                        ToolError::internal(format!(
-                            "the notebook's time zone is unreadable: {error}"
-                        ))
-                    })?;
-                let now = super::local_time(&zone, Timestamp::now());
+                let now = notebook_now(&turn.database)?;
                 let outcome = super::note(data, principal, &turn.author, &text, now)?;
-                written = Some(outcome.id);
+                details = Some(json!({"kind": NOTE_DETAIL_KIND, "id": outcome.id}));
                 serde_json::to_string(&NoteResult {
                     id: outcome.id,
                     warnings: outcome.warnings,
@@ -270,11 +300,32 @@ impl Work {
                     "entries": entries.iter().map(EntryJson::from).collect::<Vec<_>>()
                 }))
             }
+            Self::Nudge(id) => {
+                let now = notebook_now(&turn.database)?;
+                let recorded = super::dismiss_nudge(data, principal, &id, now)?;
+                if recorded {
+                    details = Some(json!({"kind": NUDGE_DETAIL_KIND, "id": id}));
+                }
+                serde_json::to_string(&json!({
+                    "id": id,
+                    "status": if recorded { "recorded" } else { "already_done" }
+                }))
+            }
         };
         encoded
-            .map(|text| (text, written))
+            .map(|text| (text, details))
             .map_err(|error| ToolError::internal(format!("memory result encoding failed: {error}")))
     }
+}
+
+fn notebook_now(database: &std::path::Path) -> Result<jiff::civil::DateTime, ToolError> {
+    let zone = catalog::open_verified(database)
+        .map_err(crate::plugins::PluginError::from)
+        .and_then(|db| super::notebook_zone(&db))
+        .map_err(|error| {
+            ToolError::internal(format!("the notebook's time zone is unreadable: {error}"))
+        })?;
+    Ok(super::local_time(&zone, Timestamp::now()))
 }
 
 #[derive(Serialize)]

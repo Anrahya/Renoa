@@ -17,9 +17,12 @@ use crate::{Speaker, host::catalog, plugins::PluginError};
 /// The context for a prompt from `speaker` admitted at `observed_at_ms`, after
 /// a previous prompt admitted at `previous_ms`, whose surface described where
 /// it was written as `surface`. Plugins contribute only when the speaker
-/// admits plugin context.
+/// admits plugin context. `data_directory` is `Some` for a new turn (so fresh
+/// returns can surface live `next_session` nudges) and `None` for a mid-turn
+/// steer.
 pub(crate) fn admit(
     database: &Path,
+    data_directory: Option<&Path>,
     agent: AgentId,
     speaker: Speaker,
     surface: Option<&str>,
@@ -50,6 +53,19 @@ pub(crate) fn admit(
     for plugin in HostPluginId::ALL {
         let added = contribution(&db, agent, speaker, plugin, observed_at_ms, previous_ms);
         add(&mut context, &mut skipped, plugin.id(), added);
+        if plugin == HostPluginId::Memory
+            && let (Some(data_directory), Some(principal)) = (data_directory, speaker.principal())
+        {
+            let nudges = memory::next_session_entry(
+                &db,
+                data_directory,
+                agent,
+                principal,
+                observed_at_ms,
+                previous_ms,
+            );
+            add(&mut context, &mut skipped, plugin.id(), nudges);
+        }
     }
     (context, skipped)
 }
