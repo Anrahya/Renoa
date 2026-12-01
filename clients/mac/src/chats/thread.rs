@@ -71,9 +71,12 @@ impl Chats {
             blinking: task_id.is_some_and(|task_id| self.blinking(task_id)),
         };
         let purpose = task_id.and_then(|task_id| self.purposes.get(&task_id).cloned());
-        let working = self.transcript().is_some_and(Transcript::working);
+        let transcript = self.transcript();
+        let working = transcript.is_some_and(Transcript::working);
+        let talking = transcript.is_some_and(Transcript::speaking);
         let empty = chosen.is_some() && self.rows() == 0 && !working;
-        let sendable = self.linked && !self.composer.read(cx).value().trim().is_empty();
+        let typing = !self.composer.read(cx).value().trim().is_empty();
+        let sendable = self.linked && typing;
         let failed = task_id.and_then(|task_id| {
             self.unsent
                 .contains(&task_id)
@@ -127,12 +130,26 @@ impl Chats {
                         this.open_profile(task_id, window, cx);
                     })
                 });
+                let toggle_stage = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+                    this.toggle_companion(window, cx);
+                });
+                let header_mood = if talking {
+                    Mood::Talking
+                } else if working {
+                    Mood::Working
+                } else if typing {
+                    Mood::Listening
+                } else {
+                    Mood::Resting
+                };
                 column.child(header(
                     &agent,
                     purpose,
-                    working,
+                    header_mood,
                     self.linked,
+                    self.companion.is_open(),
                     about,
+                    toggle_stage,
                     palette,
                 ))
             })
@@ -256,20 +273,19 @@ fn centred(content: impl IntoElement) -> gpui_kit::Div {
 }
 
 /// The agent's face, name and purpose in a pill over a fade the lines go
-/// under; clicking the pill opens `about`, the agent's page.
+/// under; clicking the pill opens `about`, the agent's page, and clicking
+/// Stage toggles the interactive Companion panel.
+#[allow(clippy::too_many_arguments)]
 fn header(
     agent: &Agent,
     purpose: Option<SharedString>,
-    working: bool,
+    mood: Mood,
     linked: bool,
+    stage_open: bool,
     about: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    toggle_stage: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     palette: Palette,
 ) -> impl IntoElement {
-    let mood = if working {
-        Mood::Working
-    } else {
-        Mood::Resting
-    };
     let mut clear = palette.background;
     clear.a = 0.;
     div()
@@ -294,7 +310,7 @@ fn header(
                 .flex()
                 .items_center()
                 .gap(u(8.))
-                .max_w(u(COLUMN * 0.82))
+                .max_w(u(COLUMN * 0.72))
                 .pl(u(6.))
                 .pr(u(14.))
                 .py(u(5.))
@@ -330,6 +346,41 @@ fn header(
                             .child(purpose),
                     )
                 }),
+        )
+        .child(
+            div()
+                .id("companion-toggle")
+                .test_support()
+                .px(u(11.))
+                .py(u(6.))
+                .rounded_full()
+                .bg(if stage_open {
+                    palette.selected
+                } else {
+                    palette.frosted
+                })
+                .border_1()
+                .border_color(if stage_open {
+                    palette.outline_strong
+                } else {
+                    palette.outline
+                })
+                .shadow_xs()
+                .text_size(u(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if stage_open {
+                    palette.text
+                } else {
+                    palette.secondary
+                })
+                .cursor_pointer()
+                .hover(|pill| {
+                    pill.bg(palette.selected)
+                        .border_color(palette.outline_strong)
+                        .text_color(palette.text)
+                })
+                .on_click(toggle_stage)
+                .child("Stage"),
         )
         .when(!linked, |header| {
             header.child(

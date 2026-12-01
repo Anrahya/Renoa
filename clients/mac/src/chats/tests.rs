@@ -1584,3 +1584,50 @@ fn yield_now_returns_pending_once_and_capped_burst_splits_cleanly(cx: &mut TestA
         );
     });
 }
+
+#[gpui_kit::test]
+fn companion_stage_toggles_pokes_and_previews_voice_moods(cx: &mut TestAppContext) {
+    let (window, chats, _asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    updates.send(Update::Linked(true)).unwrap();
+    updates
+        .send(Update::Agents(vec![agent(node_id, "Renoa")]))
+        .unwrap();
+    cx.run_until_parked();
+
+    // Closed by default.
+    chats.read_with(cx, |chats, _| assert!(!chats.companion.is_open()));
+
+    // Clicking "Stage" opens the Companion panel.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("companion-toggle", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    chats.read_with(cx, |chats, cx| {
+        assert!(chats.companion.is_open());
+        assert_eq!(chats.companion_mood(cx), crate::face::Mood::Resting);
+    });
+
+    // Clicking the avatar pokes the rig, and clicking Talk previews Talking.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("companion-avatar", cx);
+        window.click("stage-talk", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    chats.read_with(cx, |chats, cx| {
+        assert_eq!(chats.companion_mood(cx), crate::face::Mood::Talking);
+    });
+
+    // Clicking Close collapses the panel cleanly.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("companion-close", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    chats.read_with(cx, |chats, _| assert!(!chats.companion.is_open()));
+}

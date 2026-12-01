@@ -72,6 +72,8 @@ pub struct Transcript {
     active_command: Option<CommandId>,
     latest_command: Option<CommandId>,
     terminated: HashSet<CommandId>,
+    /// Until when the avatar should animate live talking lip-sync.
+    speaking_until: Option<Instant>,
 }
 
 impl Transcript {
@@ -92,6 +94,12 @@ impl Transcript {
     /// Plain-text one-line summary of what the agent is currently doing, if any.
     pub fn doing(&self) -> Option<&str> {
         self.doing.as_deref()
+    }
+
+    /// Whether the agent is actively streaming or just delivered a fresh reply.
+    pub fn speaking(&self) -> bool {
+        self.speaking_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// The command a stop would cancel: the active command, or else the latest
@@ -191,6 +199,10 @@ impl Transcript {
                     ExecutionEventKind::AssistantMessage { text } => {
                         self.active_command = Some(*command_id);
                         self.doing = None;
+                        if fresh && !text.trim().is_empty() {
+                            let ms = (1_800 + text.len() as u64 * 22).min(5_500);
+                            self.speaking_until = Some(Instant::now() + Duration::from_millis(ms));
+                        }
                         self.say(Speaker::Agent, text, false, at_ms, fresh);
                     }
                     ExecutionEventKind::ExecutionTerminated { terminal } => {
@@ -235,13 +247,17 @@ impl Transcript {
                 true
             }
             LiveActivity::TextReset => self.doing.take().is_some(),
-            LiveActivity::TextDelta { .. } => false,
+            LiveActivity::TextDelta { .. } => {
+                self.speaking_until = Some(Instant::now() + Duration::from_millis(1_400));
+                false
+            }
         }
     }
 
     /// Clears transient live activity after the coordinator link drops.
     pub fn clear_live(&mut self) {
         self.doing = None;
+        self.speaking_until = None;
     }
 
     /// Adds a line, unless it says nothing. Another agent's line always

@@ -107,6 +107,8 @@ pub struct Chats {
     recent: recent::Recent,
     /// Setup links waiting for the owner.
     setup_links: connect::SetupLinks,
+    /// Toggleable right-side interactive Companion / Live Stage panel.
+    companion: companion::Companion,
 }
 
 impl EventEmitter<SignedOut> for Chats {}
@@ -209,6 +211,7 @@ impl Chats {
             _home_events,
             recent: recent::Recent::default(),
             setup_links: connect::SetupLinks::default(),
+            companion: companion::Companion::default(),
         }
     }
 
@@ -374,7 +377,14 @@ impl Render for Chats {
                 pane.child(self.reopen_sidebar(palette, cx))
             });
         let overlay = self.overlay(palette, cx);
-        let root = div().size_full().relative().flex();
+        let companion = self.companion_pane(palette, cx);
+        let root = div()
+            .size_full()
+            .relative()
+            .flex()
+            .on_mouse_move(cx.listener(|this, event, _, _| {
+                this.companion.on_mouse_move(event);
+            }));
         self.answer_keys(root, cx)
             .capture_key_down(keys)
             .bg(palette.background)
@@ -382,6 +392,7 @@ impl Render for Chats {
             .text_size(u(13.))
             .child(sidebar)
             .child(main)
+            .children(companion)
             .children(overlay)
             .children(self.setup_link_card(palette, cx))
             .children(self.switcher(palette))
@@ -397,6 +408,7 @@ fn joined(first: String, then: &str) -> String {
     }
 }
 
+mod companion;
 mod composer;
 mod connect;
 mod home;
