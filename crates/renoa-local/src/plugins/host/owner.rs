@@ -38,10 +38,13 @@ mod today;
 use input::{Input, Kind};
 
 pub(crate) const PLUGIN_ID: &str = "renoa.owner";
-pub(crate) const DESCRIPTION: &str = "Ask the owner a question, tell them something on their phone, share a file from your workspace with them as a link, publish a static site folder with site_manage, or run a live web app with app_manage. When the owner asks you to check in on them, turn on your heartbeat, a check-in of your own every few hours, with configure_plugin settings {\"heartbeat_hours\": n}, 1 to 24 hours apart; 0 or settings {} turns it off.";
+pub(crate) const DESCRIPTION: &str = "Ask the owner a question, tell them something on their phone, share a file from your workspace with them as a link, publish a static site folder with site_manage, or run a live web app with app_manage. Your heartbeat checks in quietly in the background (default every 3 hours plus a 30-minute idle check for the main agent, off for others); adjust with configure_plugin settings {\"heartbeat_hours\": n, \"idle_check_minutes\": m}, or 0 to turn off.";
 pub(crate) const ASK: &str = "ask_owner";
 pub(crate) const NOTIFY: &str = "notify_owner";
 pub(crate) const TODAY: &str = "set_today";
+pub(crate) const ASK_DETAIL_KIND: &str = "renoa.owner.ask";
+pub(crate) const NOTIFY_DETAIL_KIND: &str = "renoa.owner.notify";
+pub(crate) const TODAY_DETAIL_KIND: &str = "renoa.owner.today";
 const BINDING_REVISION: &str = "renoa-owner-v1";
 const NOT_RUN: &str =
     "Not run: your turn ended when you asked the owner. Put everything you need into one question.";
@@ -270,7 +273,7 @@ fn save(turn: &OwnerTurn, call: &str, input: &Input) -> Result<ToolOutput, feed:
                 content: vec![ContentBlock::text(
                     "The owner has your question. Their answer comes as a new message.",
                 )],
-                details: None,
+                details: Some(json!({"kind": ASK_DETAIL_KIND, "text": text})),
                 is_error: false,
                 closing: Some(Closing {
                     message,
@@ -282,7 +285,7 @@ fn save(turn: &OwnerTurn, call: &str, input: &Input) -> Result<ToolOutput, feed:
             feed::owner_told(&tx, &item)?;
             ToolOutput {
                 content: vec![ContentBlock::text("The owner will see this in their feed.")],
-                details: None,
+                details: Some(json!({"kind": NOTIFY_DETAIL_KIND, "text": text})),
                 is_error: false,
                 closing: None,
             }

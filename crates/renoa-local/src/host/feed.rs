@@ -29,6 +29,7 @@ pub(crate) use produce::{
     Ability, ForOwner, ability_turned_on, owner_asked, owner_told, today_set,
 };
 pub(super) use produce::{RunEnded, run_ended};
+pub(crate) use read::today;
 pub use read::{FeedAgent, FeedItem, FeedPage, FeedSeen};
 pub use wakes::FeedWake;
 pub(super) use wakes::add_wakes;

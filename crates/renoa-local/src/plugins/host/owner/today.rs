@@ -104,7 +104,7 @@ fn save(turn: &OwnerTurn, sentence: &str) -> Result<ToolOutput, ToolError> {
     tx.commit().map_err(|error| unsaved(&error))?;
     Ok(ToolOutput {
         content: vec![ContentBlock::text("The owner's home shows this line now.")],
-        details: None,
+        details: Some(json!({"kind": super::TODAY_DETAIL_KIND, "sentence": sentence})),
         is_error: false,
         closing: None,
     })

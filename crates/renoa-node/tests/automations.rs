@@ -278,15 +278,17 @@ async fn a_heartbeat_reaches_the_owner_only_through_its_tools() {
         let before = wakes();
         let (shutdown, node_task) = start_node(Arc::clone(&host), &system).await;
         finished(&catalog, &heartbeat, 1).await;
-        let quiet: bool = coordinator
+        let coordinator_commands: i64 = coordinator
             .query_row(
-                "SELECT json_extract(command_json, '$.input.quiet') FROM commands
-                 WHERE task_id = ?1",
+                "SELECT count(*) FROM commands WHERE task_id = ?1",
                 [&heartbeat],
                 |row| row.get(0),
             )
-            .expect("the run's command, submitted quiet");
-        assert!(quiet);
+            .expect("coordinator commands");
+        assert_eq!(
+            coordinator_commands, 0,
+            "host-run receipted heartbeat submits no coordinator chat command"
+        );
         assert!(feed(&host).await.is_empty(), "nothing to report is no item");
         assert_eq!(wakes(), before, "and wakes no one");
 

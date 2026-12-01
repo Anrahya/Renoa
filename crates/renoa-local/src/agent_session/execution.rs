@@ -10,7 +10,7 @@ use super::{
     AgentSession,
     context::{MESSAGE_CONTEXT_TRACE, SESSION_CONTEXT_TRACE, record_skipped},
     memory_job::MemoryJob,
-    note_pass::NotePass,
+    note_pass::{HeartbeatTurn, NotePass},
 };
 use crate::{
     LocalHostError, LocalTurnOutcome, ModelChoice, Speaker, TurnObservation,
@@ -26,6 +26,7 @@ pub(super) enum SessionCommand {
     Compact,
     MemoryJob(MemoryJob),
     NotePass(NotePass),
+    Heartbeat(HeartbeatTurn),
 }
 
 /// One user message, with when and where it was received and who sent it.
@@ -46,6 +47,7 @@ impl SessionCommand {
             }
             Self::Compact => Some((None, ToolAccess::Granted)),
             Self::NotePass(pass) => Some((Some(pass.principal), ToolAccess::NotePass)),
+            Self::Heartbeat(turn) => Some((turn.principal, ToolAccess::Granted)),
             Self::MemoryJob(_) => None,
         }
     }
@@ -55,6 +57,7 @@ impl SessionCommand {
             Self::Prompt(prompt) => Some(&prompt.content),
             Self::MemoryJob(job) => Some(&job.content),
             Self::NotePass(pass) => Some(&pass.content),
+            Self::Heartbeat(turn) => Some(&turn.content),
             Self::Compact => None,
         }
     }
@@ -65,6 +68,7 @@ impl SessionCommand {
             Self::Compact => "compact",
             Self::MemoryJob(_) => "memory_job",
             Self::NotePass(_) => "note_pass",
+            Self::Heartbeat(_) => "heartbeat",
         }
     }
 }
@@ -146,7 +150,7 @@ impl AgentSession {
         let Some(_claim) = self.surface_claim(request_id, &cancellation).await? else {
             return Ok(LocalTurnOutcome::Cancelled);
         };
-        self.close_stale_note_pass().await;
+        self.close_stale_background().await;
         let person = speaker.principal();
         let said = (note_pass::chars(&content), observation.unix_milliseconds());
         let outcome = self
@@ -198,7 +202,7 @@ impl AgentSession {
         let Some(_claim) = self.surface_claim(request_id, &cancellation).await? else {
             return Ok(LocalTurnOutcome::Cancelled);
         };
-        self.close_stale_note_pass().await;
+        self.close_stale_background().await;
         self.execute(request_id, SessionCommand::Compact, events, cancellation)
             .await
     }
@@ -387,7 +391,11 @@ impl AgentSession {
                     .await
             }
             SessionCommand::NotePass(pass) => {
-                self.admit_note_pass(command_id, pass, &runtime, cancellation)
+                self.admit_receipted(command_id, pass.content, &runtime, cancellation)
+                    .await
+            }
+            SessionCommand::Heartbeat(turn) => {
+                self.admit_receipted(command_id, turn.content, &runtime, cancellation)
                     .await
             }
         }
@@ -419,6 +427,8 @@ impl AgentSession {
                 previous_observed_at,
             } => {
                 let database = self.host.database.clone();
+                let data_directory = self.host.home.path().to_path_buf();
+                let kernel = Arc::clone(&self.kernel);
                 let agent = self.agent;
                 let observed_at = observation.unix_milliseconds();
                 if speaker.principal().is_some() {
@@ -428,6 +438,11 @@ impl AgentSession {
                 let (entries, skipped) = tokio::task::spawn_blocking(move || {
                     message_context::admit(
                         &database,
+                        Some(message_context::TurnNudgeScope {
+                            data_directory: &data_directory,
+                            kernel: &kernel,
+                            command: command_id,
+                        }),
                         agent,
                         speaker,
                         observation.surface_context(),

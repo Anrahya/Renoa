@@ -98,12 +98,12 @@ impl LocalHost {
         }))
     }
 
-    /// Stops `renoa.memory`'s runs in this process, for a node that is
-    /// draining before it stops: every running note pass is cancelled and
-    /// settles as not run, its notes kept, no new pass starts, and a nightly
-    /// run stops before its next job, so no pass's command is left unfinished
-    /// under the runtime a deploy replaces. A run stopped part way is not to
-    /// be recorded: the next scheduler hands it on and it resumes.
+    /// Stops background plugin runs (`renoa.memory` passes/nightly and
+    /// `renoa.owner` heartbeats) in this process, for a node that is draining
+    /// before it stops: every running background turn is cancelled and settles
+    /// cleanly, no new background run starts, and a nightly run stops before
+    /// its next job. A run stopped part way is not to be recorded: the next
+    /// scheduler hands it on and it resumes.
     pub fn stop_memory_runs(&self) {
         self.config.claims.stop_passes();
     }

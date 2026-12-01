@@ -130,6 +130,15 @@ impl Fixture {
             "zone",
         )
         .expect("the main agent's zone");
+        // These tests drive the nightly memory trigger in isolation.
+        state::change(
+            &host.config.database,
+            main,
+            HostPluginId::Owner,
+            false,
+            "no-heartbeat",
+        )
+        .expect("turn heartbeat off for dream fixture");
         let scheduler = host.automation_scheduler().expect("scheduler");
         Self {
             _directory: directory,
@@ -893,6 +902,8 @@ async fn there_is_no_run_with_the_plugin_off_or_without_a_main_agent() {
 
     // A new main agent takes the trigger; the old one's stays, disabled.
     let other = agent(&fixture.host, "Scout").await;
+    state::change(&database, other, HostPluginId::Owner, false, "no-hb-other")
+        .expect("turn heartbeat off for scout");
     let connection = rusqlite::Connection::open(&database).expect("catalog");
     connection
         .execute(
@@ -977,6 +988,14 @@ async fn schema_44_adds_the_trigger_and_job_tables_to_a_schema_43_catalog() {
     drop(connection);
     crate::host::catalog::initialize(&database).expect("upgrade schema 43");
     crate::host::catalog::initialize(&database).expect("reopen the upgraded catalog");
+    state::change(
+        &database,
+        fixture.main,
+        HostPluginId::Owner,
+        false,
+        "no-hb-44",
+    )
+    .expect("turn heartbeat off after schema 43 upgrade");
     assert!(fixture.next(ms(NOON)).await.is_none());
     assert_eq!(fixture.trigger().await.next_due_ms, ms(FIRST_NIGHT));
     assert_eq!(

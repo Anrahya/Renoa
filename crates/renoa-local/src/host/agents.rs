@@ -8,11 +8,7 @@ use crate::{
     AgentDefinition,
     plugins::{
         PluginError,
-        host::{
-            HostPluginId,
-            owner::heartbeat::{self, OwnerSettings},
-            settings,
-        },
+        host::{owner::heartbeat, settings},
     },
 };
 
@@ -142,17 +138,13 @@ impl LocalHost {
             if !has_agent(&catalog::open_verified(&database)?, agent)? {
                 return Ok(None);
             }
-            settings::configure(
+            let updated = settings::update_heartbeat_hours(
                 &database,
                 agent,
-                HostPluginId::Owner,
-                OwnerSettings::with_heartbeat(hours)?,
+                hours,
                 &format!("heartbeat:{operation}"),
             )?;
-            Ok(Some(heartbeat::hours(
-                &catalog::open_verified(&database)?,
-                agent,
-            )?))
+            Ok(Some(updated))
         })
         .await?
     }

@@ -24,6 +24,7 @@ pub(crate) mod profiles;
 mod reset;
 mod runtime;
 mod sessions;
+pub(crate) use sessions::ClaimedSession;
 #[cfg(all(test, unix))]
 mod shared_capabilities_tests;
 #[cfg(test)]

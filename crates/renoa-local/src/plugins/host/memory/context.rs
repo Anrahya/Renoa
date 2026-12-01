@@ -9,24 +9,32 @@
 use std::path::Path;
 
 use jiff::{Timestamp, fmt::strtime, tz::TimeZone};
+use mnem::heartbeat::SessionNudgeInput;
 use renoa_agent_loop::ContextContribution;
-use renoa_kernel::AgentId;
+use renoa_kernel::{AgentId, CommandId};
 use uuid::Uuid;
 
-use super::{PLUGIN_ID, mind};
+use super::{NOTE, NUDGE, PLUGIN_ID, local_time, mind, read_only};
 use crate::{
     host::definition::main_agent,
     plugins::{
         PluginError,
         host::{HostPluginId, session_context::Contribution, state, time::TimeSettings},
     },
+    session::LocalSession,
 };
 
 /// The line the `MIND.md` block opens with.
 const MIND_HEADING: &str = "MIND.md: what the shared notebook of the person you are talking to adds up to. Use memory_recall for the notes behind it.";
 /// What the main agent, the only one shown the Nudges, is told about them.
-const NUDGES_HEADING: &str =
-    "Don't act on a nudge before it is handed to you, and one that was handed over is done.";
+const NUDGES_HEADING: &str = "Timed nudges are handed to you when due; next-session nudges are surfaced on fresh returns and heartbeats. Bring a next-session nudge up only when it fits, and mark it handled or dismissed with memory_nudge.";
+
+/// Quiet gap in a long-running conversation that counts as a fresh return for
+/// surfacing pending `next_session` nudges.
+pub(crate) const SESSION_GAP_MS: i64 = 3 * 3_600_000;
+
+/// Maximum byte budget for a single `TurnContext` contribution.
+const CONTEXT_ENTRY_MAX: usize = 256;
 
 /// The largest block this plugin adds, as the prompt carries it: the headings,
 /// then a view of `MIND.md` escaped. Mnem refuses a file over
@@ -78,6 +86,115 @@ pub(crate) fn message_entry(
         .map_err(|error| PluginError::Invalid(error.to_string()))
 }
 
+/// The `message_context` hint surfacing live `next_session` (`notify`) nudges
+/// for the main agent on a fresh human return (first message of a conversation,
+/// or after [`SESSION_GAP_MS`] since the owner's previous human message).
+/// Scheduled reminder and automation turns are excluded both as targets and
+/// from resetting the human-activity gap.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "needs command id and kernel session to exclude scheduled reminders/automations and measure human gaps"
+)]
+pub(crate) fn next_session_entry(
+    db: &rusqlite::Connection,
+    data_directory: &Path,
+    agent: AgentId,
+    kernel: &LocalSession,
+    command: CommandId,
+    principal: Uuid,
+    observed_at_ms: i64,
+    previous_ms: Option<i64>,
+) -> Result<Option<ContextContribution>, PluginError> {
+    if !state::enabled_in(db, agent, HostPluginId::Memory)? || main_agent(db)? != Some(agent) {
+        return Ok(None);
+    }
+    if is_automation_run(db, command)? {
+        return Ok(None);
+    }
+    if let Some(previous) = previous_ms
+        && observed_at_ms.saturating_sub(previous) < SESSION_GAP_MS
+    {
+        // Only walk back when the newest operation is within the gap: an
+        // intervening scheduled reminder or automation must not reset the
+        // owner's own silence gap.
+        let last_human_ms = kernel
+            .previous_observed_matching(|id| Ok::<_, PluginError>(!is_automation_run(db, id)?))
+            .map_err(|error| PluginError::Unavailable(error.to_string()))??;
+        if let Some(human_ms) = last_human_ms
+            && observed_at_ms.saturating_sub(human_ms) < SESSION_GAP_MS
+        {
+            return Ok(None);
+        }
+    }
+    let Some(memory) = read_only(data_directory, principal)
+        .map_err(|error| PluginError::Unavailable(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let at = Timestamp::from_millisecond(observed_at_ms)
+        .map_err(|error| PluginError::Invalid(error.to_string()))?;
+    let now = local_time(&notebook_zone(db)?, at);
+    let Some(run) = memory
+        .next_session_run(&SessionNudgeInput {
+            now,
+            notify: true,
+            note_tool: NOTE,
+        })
+        .map_err(|error| PluginError::Unavailable(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    if run.ids.is_empty() {
+        return Ok(None);
+    }
+    let text = format_next_session_hint(&run.ids);
+    ContextContribution::plugin(NUDGE_CONTEXT_SOURCE, text)
+        .map(Some)
+        .map_err(|error| PluginError::Invalid(error.to_string()))
+}
+
+fn is_automation_run(db: &rusqlite::Connection, command: CommandId) -> Result<bool, PluginError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_automation_runs WHERE id = ?1)",
+        [command.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Distinct plugin-namespaced source for `next_session` hints so they never
+/// collide with `renoa.memory`'s clock-zone entry when `renoa.time` is off.
+const NUDGE_CONTEXT_SOURCE: &str = "renoa.memory.nudges";
+
+/// Builds a bounded (<= 256 byte) `TurnContext` hint listing live
+/// `next_session` nudge ids.
+fn format_next_session_hint(ids: &[String]) -> String {
+    const PREFIX: &str = "Next-session nudges ready in MIND.md: ";
+    let suffix = format!(
+        ". Mention one only if it fits; skip if the user is busy. Mark done or dismissed with {NUDGE}."
+    );
+    let budget = CONTEXT_ENTRY_MAX.saturating_sub(PREFIX.len() + suffix.len());
+    let mut listed = String::new();
+    for (index, id) in ids.iter().enumerate() {
+        let separator = if index == 0 { "" } else { ", " };
+        let remaining = ids.len() - index - 1;
+        let more = if remaining > 0 { ", ..." } else { "" };
+        if listed.len() + separator.len() + id.len() + more.len() <= budget {
+            listed.push_str(separator);
+            listed.push_str(id);
+        } else {
+            if listed.is_empty() {
+                let end = id.floor_char_boundary(budget.saturating_sub(3));
+                listed.push_str(&id[..end]);
+                listed.push_str("...");
+            } else {
+                listed.push_str(", ...");
+            }
+            break;
+        }
+    }
+    format!("{PREFIX}{listed}{suffix}")
+}
+
 /// Whether two zones show the same wall time at `at`: the same IANA zone, or,
 /// for a zone without a name, the same offset.
 fn same_wall_time(left: &TimeZone, right: &TimeZone, at: Timestamp) -> bool {
@@ -118,7 +235,20 @@ pub(crate) fn session_block(
 mod tests {
     use jiff::{Timestamp, tz::TimeZone};
 
-    use super::same_wall_time;
+    use super::{CONTEXT_ENTRY_MAX, format_next_session_hint, same_wall_time};
+
+    #[test]
+    fn next_session_hint_stays_within_turn_context_cap() {
+        let short = format_next_session_hint(&["illume-demo".to_owned(), "adb-evening".to_owned()]);
+        assert!(short.len() <= CONTEXT_ENTRY_MAX, "{short}");
+        assert!(short.contains("illume-demo") && short.contains("adb-evening"));
+        assert!(short.contains("memory_nudge"));
+
+        let many: Vec<String> = (0..30).map(|i| format!("nudge-item-{i:02}")).collect();
+        let capped = format_next_session_hint(&many);
+        assert!(capped.len() <= CONTEXT_ENTRY_MAX, "len={}", capped.len());
+        assert!(capped.contains("..."), "{capped}");
+    }
 
     #[test]
     fn a_zone_without_a_name_shows_the_same_wall_time_by_offset() {

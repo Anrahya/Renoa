@@ -50,6 +50,10 @@ if (process.env.RENOA_MODEL_ACTION === "catalog") {
     const last=results.at(-1);
     if (!last) call("direct","memory_note",{text:prompt.slice(verb.length+2)});
     else say((last.is_error?"error: ":"")+last.content[0].text);
+  } else if (verb==="nudge") {
+    const last=results.at(-1);
+    if (!last) call("nudge","memory_nudge",{id:prompt.slice(verb.length+2)});
+    else say((last.is_error?"error: ":"")+last.content[0].text);
   } else if (prompt==="context") say(JSON.stringify(request.messages[index].content));
   else if (prompt==="show") {
     if (existsSync(new URL("./hang", import.meta.url))) {
@@ -287,7 +291,7 @@ async fn a_guest_or_unidentified_turn_has_no_notebook_and_no_mind() {
     );
 }
 
-const RESIDENT_TOOLS: &str = "agent_documents,ask_owner,follow_up,memory_note,memory_recall,memory_zoom,notify_owner,plugin_manage,plugin_search,set_today,share_file,stop_sharing,tool_execute";
+const RESIDENT_TOOLS: &str = "agent_documents,ask_owner,follow_up,memory_note,memory_nudge,memory_recall,memory_zoom,notify_owner,plugin_manage,plugin_search,set_today,share_file,stop_sharing,tool_execute";
 
 /// An app agent sees the memory tools and `agent_documents` in its own tool
 /// list, so it notes what a person says without searching first; the note
@@ -403,6 +407,7 @@ async fn resident_bindings_keep_their_recovery_and_ignore_the_plugin_switch() {
             ("memory_note", EffectRecovery::NeverReplay),
             ("memory_recall", EffectRecovery::SafeToReplay),
             ("memory_zoom", EffectRecovery::SafeToReplay),
+            ("memory_nudge", EffectRecovery::SafeToReplay),
             ("ask_owner", EffectRecovery::SafeToReplay),
             ("notify_owner", EffectRecovery::SafeToReplay),
             ("set_today", EffectRecovery::SafeToReplay),
@@ -866,7 +871,7 @@ async fn only_the_main_agent_sees_the_nudges() {
     let main = say(&arcee, person, "show").await;
     assert_eq!(block_revision(&main), full);
     assert!(main.contains("Ask how the long run went"), "{main}");
-    let handed = "before it is handed to you";
+    let handed = "mark it handled or dismissed with memory_nudge";
     assert!(
         main.contains(handed),
         "the main agent is told how nudges arrive"
@@ -965,4 +970,253 @@ async fn every_preset_starts_with_memory_and_schema_43_admits_it_for_existing_ag
         "memory-off",
     )
     .expect("the CHECK admits it");
+}
+
+/// Live `next_session` (`notify`) nudges surface in `message_context` on a
+/// fresh return (first message of a chat or after >= 3h quiet), stay quiet
+/// mid-conversation, remain live when deferred, and stop surfacing once the
+/// model marks them handled with `memory_nudge`. Quiet `next_session` nudges
+/// never surface in chat context.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end next_session nudge lifecycle: fresh return -> quiet mid-chat -> deferred resurface -> invalid id refusal -> idempotent memory_nudge -> time-off DuplicateSource check"
+)]
+async fn next_session_nudges_surface_on_fresh_return_and_stay_live_until_dismissed() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let host = host(root);
+    let owner = Uuid::new_v4();
+    let person = Speaker::Principal(owner);
+    let main = agent(&host, crate::presets::APP_PRESET_ID, "Renoa").await;
+    let chat = session(&host, root, main).await;
+
+    let notebook = fixtures::notebook(&data(root), owner);
+    let memory = mnem::memory::Memory::create(&notebook).expect("notebook");
+    let at = |s: &str| s.parse::<jiff::civil::DateTime>().expect("datetime");
+    memory
+        .note("Renoa", "Illume demo due soon", at("2026-11-28T10:00"))
+        .expect("note 0");
+    memory
+        .note(
+            "Renoa",
+            "Self-hosted Gmail MCP live",
+            at("2026-11-28T10:05"),
+        )
+        .expect("note 1");
+    let job = memory
+        .dream_job(mnem::dream::Trigger::Compact, None, at("2026-11-28T11:00"))
+        .expect("dream job")
+        .expect("due");
+    let mind_reply = mnem::model::Answer::Reply(
+        "<reflection>Keep nudges.</reflection>\n<mind>\n## Durable\n## Active\n\
+            - Illume demo (#0)\n## Hunches\n## Nudges\n\
+            - illume-demo | next session | - | Ask where the demo stands | Demo due (#0) | notify\n\
+            - gmtest | next session | - | Test Gmail MCP quietly | MCP live (#1) | quiet\n</mind>\n"
+            .to_owned(),
+    );
+    memory
+        .apply_dream(&job.id, mind_reply, at("2026-11-28T11:00"))
+        .expect("apply dream");
+
+    let say_at = |at_ms: i64, text: &str| {
+        let chat = Arc::clone(&chat);
+        let text = text.to_owned();
+        async move {
+            let outcome = chat
+                .execute_turn_observed_with_cancellation(
+                    Uuid::new_v4(),
+                    vec![ContentBlock::text(text)],
+                    TurnObservation::from_unix_milliseconds(at_ms).expect("observation"),
+                    Arc::new(Quiet),
+                    CancellationToken::new(),
+                    person,
+                )
+                .await
+                .expect("turn");
+            let LocalTurnOutcome::Completed { output, .. } = outcome else {
+                panic!("expected completion, got {outcome:?}");
+            };
+            output
+        }
+    };
+
+    let t0 = jiff::Timestamp::from_second(1_795_867_200)
+        .expect("ts")
+        .as_millisecond();
+    // 1. First message of the chat: surfaces `illume-demo` (notify), not `gmtest` (quiet).
+    let first = say_at(t0, "context").await;
+    assert!(
+        first.contains("illume-demo"),
+        "first message surfaces notify nudge: {first}"
+    );
+    assert!(
+        !first.contains("gmtest"),
+        "quiet nudge must not surface in chat context: {first}"
+    );
+
+    // 2. Follow-up 10 minutes later: does not nag mid-conversation.
+    let mid = say_at(t0 + 10 * 60_000, "context").await;
+    assert!(
+        !mid.contains("illume-demo"),
+        "mid-conversation message stays quiet: {mid}"
+    );
+
+    // 3. Return 4 hours later: `illume-demo` is STILL live because it was deferred, not burned.
+    let returned = say_at(t0 + 4 * 3_600_000, "context").await;
+    assert!(
+        returned.contains("illume-demo"),
+        "deferred nudge resurfaces on next fresh return: {returned}"
+    );
+
+    // 4. Invalid / unknown nudge ids are refused, while valid `memory_nudge`
+    //    records once and replays idempotently as `already_done`.
+    let invalid = say_at(t0 + 4 * 3_600_000 + 30_000, "nudge: unknown-id").await;
+    assert!(
+        invalid.starts_with("error: "),
+        "unknown nudge id must be refused: {invalid}"
+    );
+    let dismissed = say_at(t0 + 4 * 3_600_000 + 60_000, "nudge: illume-demo").await;
+    assert!(
+        dismissed.contains("\"status\":\"recorded\""),
+        "first dismissal records it: {dismissed}"
+    );
+    let replayed = say_at(t0 + 4 * 3_600_000 + 90_000, "nudge: illume-demo").await;
+    assert!(
+        replayed.contains("\"status\":\"already_done\""),
+        "second dismissal replays idempotently: {replayed}"
+    );
+
+    // 5. Return another 4 hours later: `illume-demo` no longer surfaces.
+    let after = say_at(t0 + 9 * 3_600_000, "context").await;
+    assert!(
+        !after.contains("illume-demo"),
+        "dismissed nudge no longer surfaces: {after}"
+    );
+
+    // 6. When `renoa.time` is disabled, both the notebook-zone entry AND a
+    //    fresh `next_session` nudge coexist in TurnContext without DuplicateSource.
+    state::change(
+        &host.config.database,
+        main,
+        HostPluginId::Time,
+        false,
+        "time-off",
+    )
+    .expect("disable renoa.time");
+    memory
+        .note("Renoa", "Check backup disk", at("2026-11-28T10:15"))
+        .expect("note 2");
+    let job2 = memory
+        .dream_job(mnem::dream::Trigger::Compact, None, at("2026-11-28T11:30"))
+        .expect("dream job 2")
+        .expect("due 2");
+    memory
+        .apply_dream(
+            &job2.id,
+            mnem::model::Answer::Reply(
+                "<reflection>New nudge.</reflection>\n<mind>\n## Durable\n## Active\n\
+                    - Disk (#2)\n## Hunches\n## Nudges\n\
+                    - disk-check | next session | - | Ask about backup disk | Disk (#2) | notify\n</mind>\n"
+                    .to_owned(),
+            ),
+            at("2026-11-28T11:30"),
+        )
+        .expect("apply dream 2");
+    let both = say_at(t0 + 14 * 3_600_000, "context").await;
+    assert!(
+        both.contains("Memory times are in ") && both.contains("disk-check"),
+        "zone hint and next_session nudge must both survive TurnContext: {both}"
+    );
+
+    // 7. A scheduled reminder run neither receives `next_session` nudges nor
+    //    resets the 3-hour human-activity gap for the owner's next return.
+    let reminder_auto = Uuid::new_v4();
+    let reminder_cmd = Uuid::new_v4();
+    let reminder_ms = t0 + 16 * 3_600_000 + 50 * 60_000;
+    {
+        let db = rusqlite::Connection::open(&host.config.database).expect("db");
+        db.execute(
+            "INSERT INTO host_automations
+             (id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms, origin_session_id)
+             VALUES (?1, ?2, 'Reminder', 'ping', '{\"kind\":\"once\",\"at\":\"2026-11-29T04:00:00Z\"}', 1, 1, ?3, ?4)",
+            rusqlite::params![
+                reminder_auto.to_string(),
+                main.to_string(),
+                reminder_ms,
+                chat.id().to_string(),
+            ],
+        )
+        .expect("insert automation");
+        db.execute(
+            "INSERT INTO host_plugin_triggers (automation_id, plugin_id) VALUES (?1, 'renoa.memory')",
+            [reminder_auto.to_string()],
+        )
+        .expect("insert plugin trigger");
+        db.execute(
+            "INSERT INTO host_memory_reminders
+             (automation_id, principal_id, item_id, due, attempt)
+             VALUES (?1, ?2, 'dentist', '2026-11-29T04:00', 0)",
+            rusqlite::params![reminder_auto.to_string(), owner.to_string()],
+        )
+        .expect("insert reminder");
+        db.execute(
+            "INSERT INTO host_automation_runs
+             (id, automation_id, agent_id, due_ms, admitted_at_ms, submission)
+             VALUES (?1, ?2, ?3, ?4, ?4, 'ping')",
+            rusqlite::params![
+                reminder_cmd.to_string(),
+                reminder_auto.to_string(),
+                main.to_string(),
+                reminder_ms,
+            ],
+        )
+        .expect("insert reminder run");
+    }
+    let activity_before_reminder: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("db")
+        .query_row(
+            "SELECT last_activity_ms FROM host_memory_conversations WHERE session_id = ?1",
+            [chat.id().to_string()],
+            |row| row.get(0),
+        )
+        .expect("activity before reminder");
+    let reminder_out = match chat
+        .execute_turn_observed_with_cancellation(
+            reminder_cmd,
+            vec![ContentBlock::text("context")],
+            TurnObservation::from_unix_milliseconds(reminder_ms).expect("observation"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            person,
+        )
+        .await
+        .expect("reminder turn")
+    {
+        LocalTurnOutcome::Completed { output, .. } => output,
+        other => panic!("expected completion, got {other:?}"),
+    };
+    assert!(
+        !reminder_out.contains("disk-check"),
+        "scheduled reminder turn must not receive next_session nudges: {reminder_out}"
+    );
+    let activity_after_reminder: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("db")
+        .query_row(
+            "SELECT last_activity_ms FROM host_memory_conversations WHERE session_id = ?1",
+            [chat.id().to_string()],
+            |row| row.get(0),
+        )
+        .expect("activity after reminder");
+    assert_eq!(
+        activity_after_reminder, activity_before_reminder,
+        "scheduled reminder must not bump last_activity_ms"
+    );
+    // Owner returns 20 minutes after the reminder (3h10m after their previous
+    // human message at t0 + 14h): `disk-check` must still surface!
+    let after_reminder = say_at(t0 + 17 * 3_600_000 + 10 * 60_000, "context").await;
+    assert!(
+        after_reminder.contains("disk-check"),
+        "intervening scheduled reminder must not reset 3h human return gap: {after_reminder}"
+    );
 }

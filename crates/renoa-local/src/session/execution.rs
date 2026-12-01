@@ -289,6 +289,27 @@ impl LocalSession {
         })
     }
 
+    /// Most recent observed prompt timestamp in this session whose command
+    /// satisfies `keep`, walking backwards from the newest operation.
+    pub(crate) fn previous_observed_matching<E>(
+        &self,
+        mut keep: impl FnMut(CommandId) -> Result<bool, E>,
+    ) -> Result<Result<Option<i64>, E>, LocalSessionError> {
+        let snapshot = self.kernel.inspect(self.session_id)?;
+        for operation in snapshot.operations.iter().rev() {
+            let command = decode_command(operation)?;
+            let Some(observed_at) = command.observed_at_unix_ms() else {
+                continue;
+            };
+            match keep(operation.command_id) {
+                Ok(true) => return Ok(Ok(Some(observed_at))),
+                Ok(false) => {}
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        Ok(Ok(None))
+    }
+
     /// Returns the newest durable provider usage or post-compaction estimate.
     ///
     /// # Errors

@@ -49,6 +49,7 @@ impl AgentSession {
         let (entries, _skipped) = tokio::task::spawn_blocking(move || {
             message_context::admit(
                 &database,
+                None,
                 agent,
                 speaker,
                 observation.surface_context(),

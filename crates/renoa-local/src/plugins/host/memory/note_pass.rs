@@ -47,10 +47,11 @@ mod schedule;
 mod settle;
 pub(crate) mod store;
 
+pub(crate) use super::tools::NOTE_DETAIL_KIND;
 pub(crate) use guard::guard;
 #[cfg(test)]
 pub(crate) use receipt::shown as shown_receipt;
-pub(crate) use receipt::{REVISION as RECEIPT_REVISION, ReceiptProjector};
+pub(crate) use receipt::{REVISION as RECEIPT_REVISION, ReceiptProjector, failed_calls};
 pub(crate) use runner::{run, sweep};
 pub(crate) use schedule::{timer_id, wanted};
 pub(crate) use settle::close_stale;
@@ -151,12 +152,14 @@ pub(crate) fn message(
     command: Uuid,
     (chars, at_ms): (usize, i64),
     earlier: bool,
-) -> Result<(), PluginError> {
+) -> Result<bool, PluginError> {
     let db = catalog::open_verified(&at.database)?;
     // A reminder's run is the Host's text in the person's conversation, not
     // theirs.
-    if driver(&db)? != Some(at.agent) || super::reminders::is_run(&db, command)? {
-        return Ok(());
+    if driver(&db)? != Some(at.agent)
+        || super::reminders::is_run(&db, renoa_kernel::CommandId::from_uuid(command))?
+    {
+        return Ok(false);
     }
     store::message(
         &db,
@@ -173,7 +176,7 @@ pub(crate) fn message(
         },
     )?;
     schedule::reschedule(&db, at.session, at_ms)?;
-    Ok(())
+    Ok(true)
 }
 
 /// The main agent's output in the conversation `at` as of now: its quiet

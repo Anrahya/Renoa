@@ -166,8 +166,9 @@ impl AutomationScheduler {
         now_ms: i64,
     ) -> Result<(), LocalHostError> {
         let database = self.database.clone();
+        let data_directory = self.triggers.data_directory().to_path_buf();
         let PluginRun { run, ended } = finished;
-        Ok(tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<(), LocalHostError> {
             runs::end(
                 &database,
                 run,
@@ -175,9 +176,12 @@ impl AutomationScheduler {
                 &ended.output,
                 ended.failed_tool_calls,
                 now_ms,
-            )
+            )?;
+            crate::plugins::host::owner::heartbeat::remove_pin(&data_directory, run);
+            Ok(())
         })
-        .await??)
+        .await??;
+        Ok(())
     }
 
     /// Records how an executed run ended, which ends it.

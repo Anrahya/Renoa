@@ -3,7 +3,7 @@
 //!
 //! The notebook of a principal lives at `<data directory>/users/<principal
 //! id>/mnem/`, beside their `USER.md`. Agents write and read it through the
-//! `memory_note`, `memory_recall` and `memory_zoom` tools, and the person's
+//! `memory_note`, `memory_recall`, `memory_zoom` and `memory_nudge` tools, and the person's
 //! `MIND.md` enters the system prompt through the session-context point. A
 //! turn with no person, a guest's or an unidentified speaker's, gets neither.
 //!
@@ -37,14 +37,17 @@ pub(crate) mod reminders;
 pub(crate) mod sessions;
 mod tools;
 
-pub(crate) use context::{SESSION_BLOCK_MAX, message_entry, notebook_zone, session_block};
-pub(crate) use tools::{MemoryTurn, bindings};
+pub(crate) use context::{
+    SESSION_BLOCK_MAX, message_entry, next_session_entry, notebook_zone, session_block,
+};
+pub(crate) use tools::{MemoryTurn, NUDGE_DETAIL_KIND, bindings};
 
 pub(crate) const PLUGIN_ID: &str = "renoa.memory";
 pub(crate) const DESCRIPTION: &str = "Keep notes about the person you are talking to in a notebook every agent that talks to them shares, read them back, and see what they add up to (MIND.md) in the system prompt.";
 pub(crate) const NOTE: &str = "memory_note";
 pub(crate) const RECALL: &str = "memory_recall";
 pub(crate) const ZOOM: &str = "memory_zoom";
+pub(crate) const NUDGE: &str = "memory_nudge";
 
 const NOTEBOOK_DIRECTORY: &str = "mnem";
 const FALLBACK_AUTHOR_PREFIX: &str = "agent-";
@@ -148,6 +151,46 @@ fn zoom(data_directory: &Path, principal: Uuid, block: Span) -> Result<Vec<Entry
     memory.zoom(block).map_err(|error| tool_error(error, false))
 }
 
+/// Records a live `next_session` nudge `id` as handled/dismissed in the
+/// person's notebook at `now`, returning `true` when freshly recorded and
+/// `false` on an idempotent replay of an already-recorded untimed nudge.
+/// Refuses unknown or timed reminder ids so `memory_nudge` can never pollute
+/// `fired.log` or silently cancel timed `[at ...]` reminders.
+fn dismiss_nudge(
+    data_directory: &Path,
+    principal: Uuid,
+    id: &str,
+    now: DateTime,
+) -> Result<bool, ToolError> {
+    let Some(memory) = for_jobs(data_directory, principal)? else {
+        return Err(ToolError::invalid_input(format!(
+            "no live next-session nudge has id `{id}` (this person has no notebook yet)"
+        )));
+    };
+    let live = memory
+        .agenda(now)
+        .map_err(|error| tool_error(error, false))?
+        .next_session
+        .iter()
+        .any(|item| item.id == id);
+    if live {
+        memory
+            .record_fired(id, None, now)
+            .map_err(|error| tool_error(error, false))?;
+        return Ok(true);
+    }
+    let already = mnem::fired::read(memory.dir())
+        .map_err(|error| ToolError::io(format!("could not read fired ledger: {error}"), false))?
+        .iter()
+        .any(|entry| entry.id == id && entry.due.is_none());
+    if already {
+        return Ok(false);
+    }
+    Err(ToolError::invalid_input(format!(
+        "no live next-session nudge has id `{id}`; pass an exact next-session nudge id from MIND.md"
+    )))
+}
+
 /// The person's `MIND.md`, when they have a notebook and Mnem's Dream wrote
 /// one. Nothing is created. Mnem refuses a file over `mnem::mind::FILE_MAX`
 /// without reading it whole.
@@ -218,6 +261,15 @@ fn is_tag(inside: &str) -> bool {
 /// when they have none.
 fn read_only(data_directory: &Path, principal: Uuid) -> Result<Option<Memory>, ToolError> {
     existing(data_directory, principal, Memory::open_read_only)
+}
+
+/// Read-only notebook access for sibling Host plugins (e.g. `renoa.owner`
+/// heartbeat). Creates nothing; `None` when the person has no notebook.
+pub(crate) fn read_only_for_host(
+    data_directory: &Path,
+    principal: Uuid,
+) -> Result<Option<Memory>, ToolError> {
+    read_only(data_directory, principal)
 }
 
 /// The person's notebook opened for its compaction and Dream jobs, which

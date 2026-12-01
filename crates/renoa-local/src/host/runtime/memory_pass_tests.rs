@@ -139,6 +139,15 @@ impl Fixture {
             "zone",
         )
         .expect("the main agent's zone");
+        // These tests drive note passes in isolation from the owner heartbeat.
+        state::change(
+            &host.config.database,
+            main,
+            HostPluginId::Owner,
+            false,
+            "no-heartbeat",
+        )
+        .expect("turn heartbeat off for note-pass fixture");
         let scheduler = host.automation_scheduler().expect("scheduler");
         Self {
             _directory: directory,
