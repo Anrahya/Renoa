@@ -1529,3 +1529,58 @@ fn replay_batch_and_coalesced_updates_notify_once_without_rebuilding_home(cx: &m
         assert_eq!(chats.preview(task_id), "Salad too.");
     });
 }
+
+#[gpui_kit::test]
+fn yield_now_returns_pending_once_and_capped_burst_splits_cleanly(cx: &mut TestAppContext) {
+    use std::{
+        pin::pin,
+        task::{Context as TaskContext, Poll, Waker},
+    };
+
+    let mut fut = pin!(super::updates::yield_now());
+    let waker = Waker::noop();
+    let mut task_cx = TaskContext::from_waker(waker);
+    assert!(matches!(fut.as_mut().poll(&mut task_cx), Poll::Pending));
+    assert!(matches!(fut.as_mut().poll(&mut task_cx), Poll::Ready(())));
+
+    let (_window, chats, mut asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    let cook = agent(node_id, "Cook");
+    let task_id = app_chat_task_id(node_id, "cook");
+    updates.send(Update::Agents(vec![cook])).unwrap();
+    cx.run_until_parked();
+    while chat_command(&mut asked).is_ok() {}
+
+    let chats_notifies = Rc::new(Cell::new(0_usize));
+    let chats_hits = Rc::clone(&chats_notifies);
+    cx.update(|cx| {
+        cx.observe(&chats, move |_, _| {
+            chats_hits.set(chats_hits.get() + 1);
+        })
+        .detach();
+    });
+
+    let total = u64::try_from(super::updates::MAX_UPDATES_PER_TICK + 2).expect("total");
+    for seq in 0..total {
+        updates
+            .send(Update::Events(vec![said(
+                task_id,
+                seq,
+                CommandInput::from_text("burst"),
+            )]))
+            .unwrap();
+    }
+    cx.run_until_parked();
+
+    assert_eq!(
+        chats_notifies.get(),
+        2,
+        "hitting MAX_UPDATES_PER_TICK must yield and split into two UI turns"
+    );
+    chats.read_with(cx, |chats, cx| {
+        assert_eq!(
+            chats.scroller.read(cx).item_count(),
+            super::updates::MAX_UPDATES_PER_TICK + 2
+        );
+    });
+}

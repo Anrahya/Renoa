@@ -18,6 +18,9 @@ use super::{
 pub(super) const REPLAY_CONTROL_CAPACITY: usize = 16;
 
 /// Caps buffered replay events for one chat before flushing an incremental chunk.
+/// Below this cap an interrupted replay delivers nothing and leaves `through`
+/// unchanged; at the cap a chunk is committed so memory stays bounded and a
+/// reconnect resumes after that chunk rather than repeating it.
 const MAX_REPLAY_BATCH: usize = 8_192;
 
 /// Caps buffered ephemeral live frames while a chat is still finishing replay.
@@ -45,16 +48,27 @@ enum ReplayBoundary {
     WaitingThrough { target: u64 },
 }
 
+enum BufferedItem {
+    Task(Box<TaskEvent>),
+    Live {
+        command_id: CommandId,
+        activity: LiveActivity,
+    },
+}
+
 struct PendingReplay {
     boundary: ReplayBoundary,
-    events: Vec<TaskEvent>,
-    trailing_live: Vec<(CommandId, LiveActivity)>,
+    /// Socket-ordered replay records and any live items that arrived before
+    /// `Attached` was processed so live frames never cross behind later records.
+    items: Vec<BufferedItem>,
+    task_count: usize,
+    live_count: usize,
     highest_seen: Option<u64>,
 }
 
-/// Passes events on as they arrive, buffering each task's replay suffix until
-/// its `Attached` boundary completes, notes the last sequence delivered per
-/// chat, and wakes notice reads whenever an agent turn ends.
+/// Passes events on as they arrive, buffering each task's replay suffix (up to
+/// `MAX_REPLAY_BATCH` per chunk) until its `Attached` boundary completes, notes
+/// each delivered chunk in `through`, and wakes notice reads on turn end.
 pub(super) async fn forward(
     mut events: Events,
     through: Through,
@@ -75,64 +89,92 @@ pub(super) async fn forward(
                 None => return,
             },
             item = events.next_event() => match item {
-                Some(Ok(SurfaceEvent::Task(event))) => {
-                    let task_id = event.task_id;
-                    let sequence = event.sequence;
-                    if let Some(entry) = pending.get_mut(&task_id) {
-                        entry.highest_seen = Some(
-                            entry
-                                .highest_seen
-                                .map_or(sequence, |seen| seen.max(sequence)),
-                        );
-                        entry.events.push(*event);
-                        let done = matches!(
-                            entry.boundary,
-                            ReplayBoundary::WaitingThrough { target } if sequence >= target
-                        );
-                        if done {
-                            if let Some(finished) = pending.remove(&task_id)
-                                && !flush_replay(
-                                    task_id,
-                                    finished,
-                                    &through,
-                                    &updates,
-                                    &refresh_notices,
-                                )
-                            {
-                                return;
-                            }
-                        } else if entry.events.len() >= MAX_REPLAY_BATCH {
-                            let chunk = std::mem::take(&mut entry.events);
-                            if !deliver_events(chunk, &through, &updates, &refresh_notices) {
-                                return;
-                            }
-                        }
-                    } else if !deliver_events(vec![*event], &through, &updates, &refresh_notices) {
-                        return;
-                    }
-                }
-                Some(Ok(SurfaceEvent::Live {
-                    task_id,
-                    command_id,
-                    activity,
-                })) => {
-                    if let Some(entry) = pending.get_mut(&task_id) {
-                        if entry.trailing_live.len() < MAX_TRAILING_LIVE {
-                            entry.trailing_live.push((command_id, activity));
-                        }
-                    } else if updates
-                        .send(Update::Live {
-                            task_id,
-                            command_id,
-                            activity,
-                        })
-                        .is_err()
-                    {
+                Some(Ok(item)) => {
+                    if !handle_surface_event(
+                        item,
+                        &mut pending,
+                        &through,
+                        &updates,
+                        &refresh_notices,
+                        MAX_REPLAY_BATCH,
+                    ) {
                         return;
                     }
                 }
                 Some(Err(_)) | None => return,
             },
+        }
+    }
+}
+
+fn handle_surface_event(
+    item: SurfaceEvent,
+    pending: &mut HashMap<TaskId, PendingReplay>,
+    through: &Through,
+    updates: &mpsc::UnboundedSender<Update>,
+    refresh_notices: &Notify,
+    max_replay_batch: usize,
+) -> bool {
+    match item {
+        SurfaceEvent::Task(event) => {
+            let task_id = event.task_id;
+            let sequence = event.sequence;
+            if let Some(entry) = pending.get_mut(&task_id) {
+                entry.highest_seen = Some(
+                    entry
+                        .highest_seen
+                        .map_or(sequence, |seen| seen.max(sequence)),
+                );
+                entry.items.push(BufferedItem::Task(event));
+                entry.task_count += 1;
+                let done = matches!(
+                    entry.boundary,
+                    ReplayBoundary::WaitingThrough { target } if sequence >= target
+                );
+                if done {
+                    if let Some(finished) = pending.remove(&task_id) {
+                        return flush_items(
+                            task_id,
+                            finished.items,
+                            through,
+                            updates,
+                            refresh_notices,
+                        );
+                    }
+                } else if entry.task_count >= max_replay_batch {
+                    let chunk = std::mem::take(&mut entry.items);
+                    entry.task_count = 0;
+                    entry.live_count = 0;
+                    return flush_items(task_id, chunk, through, updates, refresh_notices);
+                }
+                true
+            } else {
+                deliver_events(vec![*event], through, updates, refresh_notices)
+            }
+        }
+        SurfaceEvent::Live {
+            task_id,
+            command_id,
+            activity,
+        } => {
+            if let Some(entry) = pending.get_mut(&task_id) {
+                if entry.live_count < MAX_TRAILING_LIVE {
+                    entry.items.push(BufferedItem::Live {
+                        command_id,
+                        activity,
+                    });
+                    entry.live_count += 1;
+                }
+                true
+            } else {
+                updates
+                    .send(Update::Live {
+                        task_id,
+                        command_id,
+                        activity,
+                    })
+                    .is_ok()
+            }
         }
     }
 }
@@ -154,8 +196,9 @@ fn handle_control(
                 task_id,
                 PendingReplay {
                     boundary: ReplayBoundary::AwaitingAttached { after },
-                    events: Vec::new(),
-                    trailing_live: Vec::new(),
+                    items: Vec::new(),
+                    task_count: 0,
+                    live_count: 0,
                     highest_seen: None,
                 },
             );
@@ -182,7 +225,7 @@ fn handle_control(
             };
             if complete {
                 if let Some(finished) = pending.remove(&task_id) {
-                    return flush_replay(task_id, finished, through, updates, refresh_notices);
+                    return flush_items(task_id, finished.items, through, updates, refresh_notices);
                 }
             } else if let Some(target) = through_sequence {
                 entry.boundary = ReplayBoundary::WaitingThrough { target };
@@ -196,29 +239,43 @@ fn handle_control(
     }
 }
 
-fn flush_replay(
+fn flush_items(
     task_id: TaskId,
-    finished: PendingReplay,
+    items: Vec<BufferedItem>,
     through: &Through,
     updates: &mpsc::UnboundedSender<Update>,
     refresh_notices: &Notify,
 ) -> bool {
-    if !deliver_events(finished.events, through, updates, refresh_notices) {
-        return false;
-    }
-    for (command_id, activity) in finished.trailing_live {
-        if updates
-            .send(Update::Live {
-                task_id,
+    let mut events = Vec::new();
+    for item in items {
+        match item {
+            BufferedItem::Task(event) => events.push(*event),
+            BufferedItem::Live {
                 command_id,
                 activity,
-            })
-            .is_err()
-        {
-            return false;
+            } => {
+                if !deliver_events(
+                    std::mem::take(&mut events),
+                    through,
+                    updates,
+                    refresh_notices,
+                ) {
+                    return false;
+                }
+                if updates
+                    .send(Update::Live {
+                        task_id,
+                        command_id,
+                        activity,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
         }
     }
-    true
+    deliver_events(events, through, updates, refresh_notices)
 }
 
 fn deliver_events(
@@ -258,3 +315,7 @@ fn deliver_events(
     }
     true
 }
+
+#[cfg(test)]
+#[path = "replay_tests.rs"]
+mod tests;

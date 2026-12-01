@@ -1,6 +1,6 @@
 //! Update coalescing and batched transcript application for [`Chats`].
 
-use std::ops::Range;
+use std::{future::poll_fn, ops::Range, task::Poll};
 
 use gpui_kit::{Context, Window};
 use renoa_protocol::ExecutionEventKind;
@@ -11,6 +11,22 @@ use crate::{chat::app_chat_task_id, link::Update, notice::now_ms};
 
 /// Caps how many queued updates one frame drains before yielding to render.
 pub(super) const MAX_UPDATES_PER_TICK: usize = 256;
+
+/// Yields control back to the GPUI foreground executor so pending input and
+/// frame rendering can run between capped update batches.
+pub(super) async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
 
 impl Chats {
     /// Applies a burst of session updates together, rebuilding `Home` members

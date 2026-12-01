@@ -152,11 +152,15 @@ impl Chats {
                     };
                     batch.push(next);
                 }
+                let hit_cap = batch.len() == updates::MAX_UPDATES_PER_TICK;
                 let applied = this.update_in(cx, |this, window, cx| {
                     this.apply_batch(batch.drain(..), window, cx);
                 });
                 if applied.is_err() {
                     return;
+                }
+                if hit_cap {
+                    updates::yield_now().await;
                 }
             }
         });
