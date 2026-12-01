@@ -175,10 +175,18 @@ impl AgentSession {
             note_pass::message(&at, principal, request_id, said, earlier)
         })
         .await;
-        self.log_unrecorded(recorded);
-        let at = self.pass_ref();
-        let ended = tokio::task::spawn_blocking(move || note_pass::turn_ended(&at)).await;
-        self.log_unrecorded(ended);
+        let followed = match recorded {
+            Ok(Ok(followed)) => followed,
+            other => {
+                self.log_unrecorded(other.map(|inner| inner.map(drop)));
+                false
+            }
+        };
+        if followed {
+            let at = self.pass_ref();
+            let ended = tokio::task::spawn_blocking(move || note_pass::turn_ended(&at)).await;
+            self.log_unrecorded(ended);
+        }
     }
 
     /// The messages of `command`, a receipted pass's included, read off the

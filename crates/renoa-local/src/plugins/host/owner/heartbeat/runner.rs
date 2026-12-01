@@ -75,7 +75,6 @@ async fn resume_frozen(
     pin: FrozenHeartbeat,
 ) -> Result<Ended, LocalHostError> {
     if !host.has_session(pin.session_id)? {
-        pin::remove(host.home().path(), pin.run_id);
         return Ok(Ended {
             status: RunStatus::Skipped,
             output: "Target conversation no longer exists.".to_owned(),
@@ -98,9 +97,7 @@ async fn resume_frozen(
         .command_messages(pin.run_id)
         .await
         .unwrap_or_default();
-    let ended = settle_frozen(host, agent, &pin, outcome, &messages).await?;
-    pin::remove(host.home().path(), pin.run_id);
-    Ok(ended)
+    settle_frozen(host, agent, &pin, outcome, &messages).await
 }
 
 async fn run_fresh(
@@ -168,6 +165,7 @@ async fn run_fresh(
             .into_iter()
             .map(|(id, due)| (id, due.to_string()))
             .collect(),
+        closed: false,
     };
     let data_directory = host.home().path().to_path_buf();
     let pin_copy = frozen.clone();
@@ -179,9 +177,8 @@ async fn run_fresh(
         .execute_heartbeat(frozen.run_id, &frozen.prompt, frozen.principal, claim)
         .await?;
     let messages = session.command_messages(run.id).await.unwrap_or_default();
-    let ended = settle_frozen(host, agent, &frozen, outcome, &messages).await?;
-    pin::remove(host.home().path(), run.id);
-    Ok(ended)
+    // Keep the pin until `AutomationScheduler::finish_plugin_run` commits.
+    settle_frozen(host, agent, &frozen, outcome, &messages).await
 }
 
 enum ClaimResult {
@@ -259,9 +256,12 @@ async fn settle_frozen(
         LocalTurnOutcome::Completed {
             stop_reason: StopReason::Stop,
             ..
-        }
-        | LocalTurnOutcome::WaitingForInput { .. } => {
-            if let Some(principal) = pin.principal
+        } => {
+            // Only mark quiet nudges fired when the turn stopped cleanly with
+            // zero tool failures; if a tool failed (e.g. expired auth), keep
+            // the quiet nudges live so a later heartbeat retries once fixed.
+            if failed == 0
+                && let Some(principal) = pin.principal
                 && (!pin.quiet_session_ids.is_empty() || !pin.quiet_timed.is_empty())
             {
                 let data_directory = host.home().path().to_path_buf();
@@ -297,6 +297,11 @@ async fn settle_frozen(
                 failed_tool_calls: Some(failed),
             })
         }
+        LocalTurnOutcome::WaitingForInput { .. } => Ok(Ended {
+            status: RunStatus::Succeeded,
+            output: receipt::run_summary(messages),
+            failed_tool_calls: Some(failed),
+        }),
         LocalTurnOutcome::Cancelled => Ok(Ended {
             status: RunStatus::Skipped,
             output: "Preempted by owner activity.".to_owned(),
@@ -338,8 +343,33 @@ async fn close_stale_except(
         .await
         .map_err(|error| PluginError::Unavailable(error.to_string()))??;
 
-    for pin in pins {
+    for mut pin in pins {
         if skip_run == Some(pin.run_id) {
+            continue;
+        }
+        // Clean up any leftover pin whose automation run already finished in
+        // the catalog (e.g. a crash right after `runs::end` before unlink).
+        let database = at.database.clone();
+        let run_id = pin.run_id;
+        let run_finished: bool = tokio::task::spawn_blocking(move || -> Result<_, PluginError> {
+            let db = catalog::open_verified(&database)?;
+            let finished = db
+                .query_row(
+                    "SELECT output IS NOT NULL FROM host_automation_runs WHERE id = ?1",
+                    [run_id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            Ok(finished)
+        })
+        .await
+        .map_err(|error| PluginError::Unavailable(error.to_string()))??;
+        if run_finished {
+            pin::remove(&at.data_directory, pin.run_id);
+            continue;
+        }
+        if pin.closed {
             continue;
         }
         let standing = session
@@ -352,6 +382,11 @@ async fn close_stale_except(
                 .execute_heartbeat(pin.run_id, &pin.prompt, pin.principal, cancelled)
                 .await
                 .map_err(|error| PluginError::Unavailable(error.to_string()))?;
+            pin.closed = true;
+            let data_directory = at.data_directory.clone();
+            let updated = pin.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || pin::freeze(&data_directory, &updated)).await;
         }
     }
     Ok(())
@@ -373,6 +408,17 @@ fn latest_conversation(
     // `renoa.memory` driver so stale frozen rows are never used when memory is
     // off or main agent moved elsewhere.
     if memory::nightly::driver(db)? != Some(agent) {
+        return Ok(None);
+    }
+    // Only target `host_memory_conversations` when there is a single principal
+    // (the Host owner) so the owner's feed and heartbeat receipts can never
+    // leak into another contact's conversation.
+    let single_principal: bool = db.query_row(
+        "SELECT count(DISTINCT principal_id) = 1 FROM host_memory_conversations WHERE agent_id = ?1",
+        [agent.to_string()],
+        |row| row.get(0),
+    )?;
+    if !single_principal {
         return Ok(None);
     }
     let row: Option<(String, String, String, i64)> = db

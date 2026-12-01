@@ -81,6 +81,10 @@ impl TriggerContext {
             agendas: Agendas::default(),
         }
     }
+
+    pub(crate) fn data_directory(&self) -> &Path {
+        &self.data_directory
+    }
 }
 
 /// What plugins read and wrote outside the catalog for one convergence and

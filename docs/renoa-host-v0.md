@@ -541,27 +541,33 @@ holds at most 64 open WebSockets and, across all apps, 64 requests, each from it
 reconcile across `renoa-node` restarts without interrupting live processes: before serving, the node removes runtime directories no app names,
 then re-checks each app under its lock and stops units no app owns.
 
-An agent's heartbeat is `renoa.owner`'s trigger: a check-in of its own at
+An agent's heartbeat is `renoa.owner`'s trigger: a steady check-in at
 minute 0 every `heartbeat_hours` from 08:00 to 22:00 in the agent's
-`renoa.time` zone, or in UTC for a zone without an IANA name. The setting is
-`renoa.owner`'s, `{"heartbeat_hours": n}` with `n` from 0 to 24; it is absent,
-and the heartbeat off, until the owner sets it with
-`PUT /v1/host/agents/{id}/heartbeat` (`{operation_id, heartbeat_hours}`, which
-returns `{heartbeat_hours}`, as `GET` does), or the agent sets it with
-`plugin_manage` when the owner asks it to check in. No heartbeat runs while
-the plugin is off for the agent; the scheduler converges a change before it
-next admits a run, and keeps a heartbeat it no longer wants disabled. Unlike
-`renoa.memory`'s triggers, a heartbeat's run is sent to its agent: its standing
-task, owned by `renoa.owner`, on a task of the trigger's own, submitted
-quiet, so nothing its execution writes wakes the owner, nor what another agent
-it asks writes, nor that agent's answer (see `rcp-v0.md`, "Push wakes"). An
-agent whose settings cannot be read, such as a zone the Host no longer knows,
-has no heartbeat and is logged as `heartbeat_unschedulable`. It makes no feed item of its own, as no plugin's run does: only what
-its `notify_owner` and `ask_owner` calls write reaches the owner. `set_today`
-takes one `sentence`, one line of at most 140 characters, and refuses any turn
-that is not a run of the calling agent's heartbeat, which it knows by the
-run's id being the command's. The scheduler's liveness heartbeat is a
-different thing.
+`renoa.time` zone (or the notebook zone when `renoa.memory` is active), falling
+back to UTC for a zone without an IANA name, plus an optional one-shot idle
+check-in `idle_check_minutes` after the owner's last message in a single-principal
+conversation. The setting is `renoa.owner`'s,
+`{"heartbeat_hours": n, "idle_check_minutes": m}` with `n` from 0 to 24 and `m`
+0 or 5 to 240. For the main agent, when unset it defaults to every 3 hours with
+a 30-minute idle check-in; for other agents it defaults to off until the owner
+sets it with `PUT /v1/host/agents/{id}/heartbeat`
+(`{operation_id, heartbeat_hours}`, which returns `{heartbeat_hours}`, as `GET`
+does), or the agent sets it with `plugin_manage`. No heartbeat runs while the
+plugin is off for the agent; the scheduler converges a change before it next
+admits a run, and keeps a heartbeat it no longer wants disabled. Like
+`renoa.memory`'s triggers, a heartbeat runs inside the Host (`HOST_RUN`) as a
+background turn rather than through the coordinator, targeting the agent's
+latest single-principal `renoa.memory` conversation when one exists (and an
+isolated session otherwise). Its raw prompt and tool steps stay out of the chat
+surface and collapse in later LLM context to a compact receipt (or nothing on a
+no-op), and incoming owner activity preempts an in-flight heartbeat cleanly.
+An agent whose settings cannot be read, such as a zone the Host no longer knows,
+has no heartbeat and is logged as `heartbeat_unschedulable`. It makes no feed
+item of its own, as no plugin's run does: only what its `notify_owner` and
+`ask_owner` calls write reaches the owner. `set_today` takes one `sentence`, one
+line of at most 140 characters, and refuses any turn that is not a run of the
+calling agent's heartbeat, which it knows by the run's id being the command's.
+The scheduler's liveness heartbeat is a different thing.
 
 An open item whose urgency is `soon` or `now` is owed a wake of the owner's
 phone; `whenever` never wakes it, and an item answered or dismissed first is
@@ -2105,9 +2111,11 @@ plugin run is unfinished. A `renoa.memory` reminder, though its plugin owns
 it, runs as an agent's run: its submission is Mnem's message for the item,
 chosen when the run is admitted, and it goes to the conversation the plugin
 chose then; a node with no task for that conversation fails the run instead
-of opening the automation's own task. A `renoa.owner` heartbeat runs as an
-agent's run too, with its standing task on the automation's own task, and is
-submitted quiet. A draining node stops the Host's memory runs and
+of opening the automation's own task. A `renoa.owner` heartbeat runs in the Host (`HOST_RUN`) as a background turn
+inside the agent's latest single-principal conversation (or an isolated fallback
+session when none exists), preempting cleanly on incoming owner activity and
+collapsing in later model context to a compact receipt. A draining node stops
+the Host's memory runs and
 waits for the plugin run in flight, leaving one stopped part way unrecorded;
 shutdown drops it. Either way the next scheduler resumes it. A run the coordinator refuses, for
 example because its agent no longer exists, failed with the refusal as its

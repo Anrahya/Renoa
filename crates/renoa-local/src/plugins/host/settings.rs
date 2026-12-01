@@ -84,6 +84,70 @@ pub(crate) fn read(
     read_in(&catalog::open_verified(path)?, agent, plugin)
 }
 
+/// Updates `renoa.owner`'s `heartbeat_hours` once per `operation`, keying the
+/// idempotency receipt on `hours` alone while preserving any stored
+/// `idle_check_minutes` inside the same transaction.
+pub(crate) fn update_heartbeat_hours(
+    path: &Path,
+    agent: AgentId,
+    hours: u8,
+    operation: &str,
+) -> Result<u8, PluginError> {
+    // Validate `hours` up front before opening a write transaction.
+    let _ = super::owner::heartbeat::OwnerSettings::with_heartbeat_preserving(
+        Value::Object(serde_json::Map::new()),
+        hours,
+    )?;
+    let request = serde_json::to_string(&("set_heartbeat_hours", HostPluginId::Owner.id(), hours))?;
+    let mut db = catalog::open_verified(path)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let receipt: Option<(String, String)> = tx
+        .query_row(
+            "SELECT request_json, result_json FROM host_builtin_plugin_operations
+             WHERE agent_id=?1 AND operation_id=?2",
+            params![agent.to_string(), operation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((previous, stored)) = receipt {
+        if previous != request {
+            return Err(PluginError::Conflict(
+                "plugin operation identity was reused with different fields".to_owned(),
+            ));
+        }
+        let stored: u8 = serde_json::from_str(&stored)?;
+        if stored != hours {
+            return Err(PluginError::Invalid("invalid plugin receipt".to_owned()));
+        }
+        return Ok(stored);
+    }
+    let existing = read_in(&tx, agent, HostPluginId::Owner)?;
+    let merged =
+        super::owner::heartbeat::OwnerSettings::with_heartbeat_preserving(existing, hours)?;
+    tx.execute(
+        "INSERT INTO host_agent_plugin_settings(agent_id, plugin_id, settings_json)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(agent_id, plugin_id) DO UPDATE SET settings_json = excluded.settings_json",
+        params![
+            agent.to_string(),
+            HostPluginId::Owner.id(),
+            serde_json::to_string(&merged)?
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO host_builtin_plugin_operations(agent_id, operation_id, request_json, result_json)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            agent.to_string(),
+            operation,
+            request,
+            serde_json::to_string(&hours)?
+        ],
+    )?;
+    tx.commit()?;
+    Ok(hours)
+}
+
 /// Replaces one agent's settings for `plugin`, once per operation identity.
 pub(crate) fn configure(
     path: &Path,

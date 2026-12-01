@@ -11,7 +11,7 @@ use std::path::Path;
 use jiff::{Timestamp, fmt::strtime, tz::TimeZone};
 use mnem::heartbeat::SessionNudgeInput;
 use renoa_agent_loop::ContextContribution;
-use renoa_kernel::AgentId;
+use renoa_kernel::{AgentId, CommandId};
 use uuid::Uuid;
 
 use super::{NOTE, NUDGE, PLUGIN_ID, local_time, mind, read_only};
@@ -21,6 +21,7 @@ use crate::{
         PluginError,
         host::{HostPluginId, session_context::Contribution, state, time::TimeSettings},
     },
+    session::LocalSession,
 };
 
 /// The line the `MIND.md` block opens with.
@@ -86,14 +87,20 @@ pub(crate) fn message_entry(
 }
 
 /// The `message_context` hint surfacing live `next_session` (`notify`) nudges
-/// for the main agent on a fresh return (first message of a conversation, or
-/// after [`SESSION_GAP_MS`] quiet). The full text of each nudge is already in
-/// `MIND.md` in `<session_context>`; this names which ids are currently live
-/// and lets the model decide whether the moment fits.
+/// for the main agent on a fresh human return (first message of a conversation,
+/// or after [`SESSION_GAP_MS`] since the owner's previous human message).
+/// Scheduled reminder and automation turns are excluded both as targets and
+/// from resetting the human-activity gap.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "needs command id and kernel session to exclude scheduled reminders/automations and measure human gaps"
+)]
 pub(crate) fn next_session_entry(
     db: &rusqlite::Connection,
     data_directory: &Path,
     agent: AgentId,
+    kernel: &LocalSession,
+    command: CommandId,
     principal: Uuid,
     observed_at_ms: i64,
     previous_ms: Option<i64>,
@@ -101,10 +108,23 @@ pub(crate) fn next_session_entry(
     if !state::enabled_in(db, agent, HostPluginId::Memory)? || main_agent(db)? != Some(agent) {
         return Ok(None);
     }
+    if is_automation_run(db, command)? {
+        return Ok(None);
+    }
     if let Some(previous) = previous_ms
         && observed_at_ms.saturating_sub(previous) < SESSION_GAP_MS
     {
-        return Ok(None);
+        // Only walk back when the newest operation is within the gap: an
+        // intervening scheduled reminder or automation must not reset the
+        // owner's own silence gap.
+        let last_human_ms = kernel
+            .previous_observed_matching(|id| Ok::<_, PluginError>(!is_automation_run(db, id)?))
+            .map_err(|error| PluginError::Unavailable(error.to_string()))??;
+        if let Some(human_ms) = last_human_ms
+            && observed_at_ms.saturating_sub(human_ms) < SESSION_GAP_MS
+        {
+            return Ok(None);
+        }
     }
     let Some(memory) = read_only(data_directory, principal)
         .map_err(|error| PluginError::Unavailable(error.to_string()))?
@@ -131,6 +151,14 @@ pub(crate) fn next_session_entry(
     ContextContribution::plugin(NUDGE_CONTEXT_SOURCE, text)
         .map(Some)
         .map_err(|error| PluginError::Invalid(error.to_string()))
+}
+
+fn is_automation_run(db: &rusqlite::Connection, command: CommandId) -> Result<bool, PluginError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_automation_runs WHERE id = ?1)",
+        [command.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Distinct plugin-namespaced source for `next_session` hints so they never

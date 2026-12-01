@@ -190,7 +190,7 @@ fn read_state(db: &Connection) -> rusqlite::Result<(i64, u32)> {
 /// The Today line: the stored sentence while no open item that needs the
 /// owner is newer than it, and otherwise the Host's line from the count of
 /// open items that need the owner, so the card never says quiet above one.
-fn today(db: &Connection) -> rusqlite::Result<String> {
+pub(crate) fn today(db: &Connection) -> rusqlite::Result<String> {
     let needing = item::needing_owner();
     let sentence = db
         .query_row(

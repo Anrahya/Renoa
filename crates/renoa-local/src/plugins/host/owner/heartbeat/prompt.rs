@@ -11,7 +11,7 @@ use mnem::{
     mind::When,
 };
 use renoa_kernel::AgentId;
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 use uuid::Uuid;
 
 use super::super::{ASK, NOTIFY, TODAY};
@@ -72,7 +72,7 @@ pub(super) fn build(
         .map_err(|error| PluginError::Invalid(error.to_string()))?;
 
     let mut sections = Vec::new();
-    sections.push(opening(&now_label, idle_minutes));
+    sections.push(opening(&now_label, idle_minutes, principal.is_some()));
 
     let feed = feed_summary(db, agent, now_ms)?;
     if !feed.is_empty() {
@@ -102,36 +102,38 @@ pub(super) fn build(
     })
 }
 
-fn opening(now_label: &str, idle_minutes: Option<u16>) -> String {
-    match idle_minutes {
-        Some(minutes) => format!(
+fn opening(now_label: &str, idle_minutes: Option<u16>, in_conversation: bool) -> String {
+    if let Some(minutes) = idle_minutes {
+        format!(
             "{HEADER} ({minutes}-minute quiet check-in): the owner did not message you, and nothing you write here is shown in chat. It is now {now_label}.\n\
              The owner stopped messaging about {minutes} minutes ago. Read the end of this conversation carefully:\n\
              - If they wrapped up, said they were stepping away, sleeping, or going to work offline, or there is no unfinished thread, do NOT notify them.\n\
              - Only if they clearly trailed off mid-task and a light, non-preachy tap would genuinely help them not lose track, call {NOTIFY} once (or quietly prepare the next step first and share any artifact with share_file or site_manage).\n\
              - Handle any due quiet prep items listed below, check failed or finished automations with automation_results if relevant, and update {TODAY} only if the one-line summary of their day should change.\n\
+             - If a background tool fails because of a persistent problem the owner must fix (such as expired auth, missing login, or a broken MCP connection), let them know once via {NOTIFY} (or {ASK}); do not interrupt for transient errors.\n\
              - Never send external messages, spend money, book, or delete anything without asking first via {ASK}. Default to silence and end your turn without writing a chat reply."
-        ),
-        None => format!(
+        )
+    } else {
+        let scope = if in_conversation {
+            "Look at the live conversation and MIND.md (Active, Hunches) to decide if there is genuinely helpful background work you can do right now — verifying a status, researching, drafting, or preparing a durable artifact with share_file or site_manage — or scheduling a follow_up for something time-sensitive."
+        } else {
+            "Decide if there is genuinely helpful background work you can do right now — verifying a status, researching, drafting, or preparing a durable artifact with share_file or site_manage."
+        };
+        format!(
             "{HEADER}: the owner did not message you, and nothing you write here is shown in chat. It is now {now_label}.\n\
              Your job right now is NOT to reply — it is to act as a sharp chief of staff behind the scenes:\n\
              - Run any due quiet prep items listed below, and check automation_results (failed or skipped runs first) and any follow-ups you set.\n\
-             - Look at the live conversation and MIND.md (Active, Hunches) to decide if there is genuinely helpful background work you can do right now — verifying a status, researching, drafting, or preparing a durable artifact with share_file or site_manage — or scheduling a follow_up for something time-sensitive.\n\
+             - {scope}\n\
+             - If a background tool fails because of a persistent problem the owner must fix (such as expired auth, missing login, or a broken MCP connection), let them know once via {NOTIFY} (or {ASK}); do not interrupt for transient errors.\n\
              - Never send external messages, spend money, book, or delete anything without asking first via {ASK}.\n\
              - Update {TODAY} only if the one-line summary of the owner's day should change.\n\
              - Default to silence: only call {NOTIFY} or {ASK} when you have a real outcome or decision worth interrupting the owner for, and do not repeat something already sent recently or covered by an upcoming timed reminder. End your turn without writing a chat reply."
-        ),
+        )
     }
 }
 
 fn feed_summary(db: &Connection, agent: AgentId, now_ms: i64) -> Result<String, PluginError> {
-    let today: Option<String> = db
-        .query_row(
-            "SELECT sentence FROM host_today WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let today = crate::host::feed::today(db)?;
     let since_ms = now_ms.saturating_sub(FEED_WINDOW_MS);
     let mut query = db.prepare(
         "SELECT kind, body, created_at_ms, done_at_ms IS NOT NULL
@@ -157,13 +159,7 @@ fn feed_summary(db: &Connection, agent: AgentId, now_ms: i64) -> Result<String, 
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut lines = vec!["<owner_feed_state>".to_owned()];
-    match today {
-        Some(sentence) => lines.push(format!(
-            "Current Home Today line: {}",
-            escape_xml(&sentence)
-        )),
-        None => lines.push("Current Home Today line: (not set yet)".to_owned()),
-    }
+    lines.push(format!("Current Home Today line: {}", escape_xml(&today)));
     if rows.is_empty() {
         lines.push("Notifications/asks sent in the last 24h: none.".to_owned());
     } else {

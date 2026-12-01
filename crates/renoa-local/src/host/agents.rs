@@ -8,11 +8,7 @@ use crate::{
     AgentDefinition,
     plugins::{
         PluginError,
-        host::{
-            HostPluginId,
-            owner::heartbeat::{self, OwnerSettings},
-            settings,
-        },
+        host::{owner::heartbeat, settings},
     },
 };
 
@@ -139,23 +135,16 @@ impl LocalHost {
     ) -> Result<Option<u8>, LocalHostError> {
         let database = self.config.database.clone();
         tokio::task::spawn_blocking(move || {
-            let db = catalog::open_verified(&database)?;
-            if !has_agent(&db, agent)? {
+            if !has_agent(&catalog::open_verified(&database)?, agent)? {
                 return Ok(None);
             }
-            let existing = settings::read_in(&db, agent, HostPluginId::Owner)?;
-            drop(db);
-            settings::configure(
+            let updated = settings::update_heartbeat_hours(
                 &database,
                 agent,
-                HostPluginId::Owner,
-                OwnerSettings::with_heartbeat_preserving(existing, hours)?,
+                hours,
                 &format!("heartbeat:{operation}"),
             )?;
-            Ok(Some(heartbeat::hours(
-                &catalog::open_verified(&database)?,
-                agent,
-            )?))
+            Ok(Some(updated))
         })
         .await?
     }

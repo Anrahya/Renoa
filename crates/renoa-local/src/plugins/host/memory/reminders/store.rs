@@ -286,7 +286,10 @@ pub(super) fn kept(
 }
 
 /// Whether the command `request` is a reminder's run.
-pub(crate) fn is_run(db: &Connection, request: Uuid) -> Result<bool, PluginError> {
+pub(crate) fn is_run(
+    db: &Connection,
+    request: renoa_kernel::CommandId,
+) -> Result<bool, PluginError> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM host_automation_runs r
              JOIN host_memory_reminders m ON m.automation_id = r.automation_id

@@ -30,6 +30,11 @@ pub(super) struct FrozenHeartbeat {
     pub(super) local_now: String,
     pub(super) quiet_session_ids: Vec<String>,
     pub(super) quiet_timed: Vec<(String, String)>,
+    /// Set once `close_stale` has settled this pin in the kernel, so later
+    /// owner turns do not re-replay it while waiting for the scheduler to
+    /// finalize the automation run.
+    #[serde(default)]
+    pub(super) closed: bool,
 }
 
 impl FrozenHeartbeat {
@@ -60,9 +65,11 @@ fn path_for(data_directory: &Path, run_id: Uuid) -> PathBuf {
     dir(data_directory).join(format!("{run_id}.json"))
 }
 
-/// Atomically writes `pin` before kernel admission.
+/// Atomically writes `pin` before kernel admission, syncing both the file and
+/// its containing directories so power loss cannot strand an admitted command.
 pub(super) fn freeze(data_directory: &Path, pin: &FrozenHeartbeat) -> Result<(), PluginError> {
     let directory = dir(data_directory);
+    let created = !directory.exists();
     fs::create_dir_all(&directory).map_err(|source| PluginError::Io {
         action: "create",
         path: directory.clone(),
@@ -92,7 +99,24 @@ pub(super) fn freeze(data_directory: &Path, pin: &FrozenHeartbeat) -> Result<(),
         path: target,
         source,
     })?;
+    sync_dir(&directory)?;
+    if created && let Some(parent) = directory.parent() {
+        sync_dir(parent)?;
+    }
     Ok(())
+}
+
+fn sync_dir(path: &Path) -> Result<(), PluginError> {
+    let handle = fs::File::open(path).map_err(|source| PluginError::Io {
+        action: "open",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    handle.sync_all().map_err(|source| PluginError::Io {
+        action: "sync",
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Reads the frozen heartbeat pin for `run_id`, if one exists.
@@ -156,8 +180,9 @@ pub(super) fn for_session(
     Ok(matched)
 }
 
-/// Removes the frozen pin for `run_id` once settled; idempotent if absent.
-pub(super) fn remove(data_directory: &Path, run_id: Uuid) {
+/// Removes the frozen pin for `run_id` once the scheduler has committed its
+/// outcome; idempotent if absent.
+pub(crate) fn remove(data_directory: &Path, run_id: Uuid) {
     let path = path_for(data_directory, run_id);
     if let Err(error) = fs::remove_file(&path)
         && error.kind() != std::io::ErrorKind::NotFound

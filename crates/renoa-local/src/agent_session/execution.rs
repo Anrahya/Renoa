@@ -428,6 +428,7 @@ impl AgentSession {
             } => {
                 let database = self.host.database.clone();
                 let data_directory = self.host.home.path().to_path_buf();
+                let kernel = Arc::clone(&self.kernel);
                 let agent = self.agent;
                 let observed_at = observation.unix_milliseconds();
                 if speaker.principal().is_some() {
@@ -437,7 +438,11 @@ impl AgentSession {
                 let (entries, skipped) = tokio::task::spawn_blocking(move || {
                     message_context::admit(
                         &database,
-                        Some(&data_directory),
+                        Some(message_context::TurnNudgeScope {
+                            data_directory: &data_directory,
+                            kernel: &kernel,
+                            command: command_id,
+                        }),
                         agent,
                         speaker,
                         observation.surface_context(),

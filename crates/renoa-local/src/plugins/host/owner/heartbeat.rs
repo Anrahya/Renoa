@@ -31,6 +31,7 @@ mod prompt;
 pub(crate) mod receipt;
 mod runner;
 
+pub(crate) use pin::remove as remove_pin;
 pub(crate) use runner::{close_stale, run};
 
 const NAME: &str = "Heartbeat";
@@ -210,6 +211,17 @@ fn idle_spec(
 ) -> Result<Option<AutomationSpec>, PluginError> {
     let minutes = idle_minutes(db, agent)?;
     if minutes == 0 || crate::plugins::host::memory::nightly::driver(db)? != Some(agent) {
+        return Ok(None);
+    }
+    // Only target `host_memory_conversations` when there is a single principal
+    // (the Host owner) so another contact's chat never triggers the owner's
+    // idle heartbeat or sees the owner's feed.
+    let single_principal: bool = db.query_row(
+        "SELECT count(DISTINCT principal_id) = 1 FROM host_memory_conversations WHERE agent_id = ?1",
+        [agent.to_string()],
+        |row| row.get(0),
+    )?;
+    if !single_principal {
         return Ok(None);
     }
     let Some(last_activity_ms) = db.query_row(

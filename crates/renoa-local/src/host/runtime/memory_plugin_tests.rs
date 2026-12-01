@@ -1128,4 +1128,95 @@ async fn next_session_nudges_surface_on_fresh_return_and_stay_live_until_dismiss
         both.contains("Memory times are in ") && both.contains("disk-check"),
         "zone hint and next_session nudge must both survive TurnContext: {both}"
     );
+
+    // 7. A scheduled reminder run neither receives `next_session` nudges nor
+    //    resets the 3-hour human-activity gap for the owner's next return.
+    let reminder_auto = Uuid::new_v4();
+    let reminder_cmd = Uuid::new_v4();
+    let reminder_ms = t0 + 16 * 3_600_000 + 50 * 60_000;
+    {
+        let db = rusqlite::Connection::open(&host.config.database).expect("db");
+        db.execute(
+            "INSERT INTO host_automations
+             (id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms, origin_session_id)
+             VALUES (?1, ?2, 'Reminder', 'ping', '{\"kind\":\"once\",\"at\":\"2026-11-29T04:00:00Z\"}', 1, 1, ?3, ?4)",
+            rusqlite::params![
+                reminder_auto.to_string(),
+                main.to_string(),
+                reminder_ms,
+                chat.id().to_string(),
+            ],
+        )
+        .expect("insert automation");
+        db.execute(
+            "INSERT INTO host_plugin_triggers (automation_id, plugin_id) VALUES (?1, 'renoa.memory')",
+            [reminder_auto.to_string()],
+        )
+        .expect("insert plugin trigger");
+        db.execute(
+            "INSERT INTO host_memory_reminders
+             (automation_id, principal_id, item_id, due, attempt)
+             VALUES (?1, ?2, 'dentist', '2026-11-29T04:00', 0)",
+            rusqlite::params![reminder_auto.to_string(), owner.to_string()],
+        )
+        .expect("insert reminder");
+        db.execute(
+            "INSERT INTO host_automation_runs
+             (id, automation_id, agent_id, due_ms, admitted_at_ms, submission)
+             VALUES (?1, ?2, ?3, ?4, ?4, 'ping')",
+            rusqlite::params![
+                reminder_cmd.to_string(),
+                reminder_auto.to_string(),
+                main.to_string(),
+                reminder_ms,
+            ],
+        )
+        .expect("insert reminder run");
+    }
+    let activity_before_reminder: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("db")
+        .query_row(
+            "SELECT last_activity_ms FROM host_memory_conversations WHERE session_id = ?1",
+            [chat.id().to_string()],
+            |row| row.get(0),
+        )
+        .expect("activity before reminder");
+    let reminder_out = match chat
+        .execute_turn_observed_with_cancellation(
+            reminder_cmd,
+            vec![ContentBlock::text("context")],
+            TurnObservation::from_unix_milliseconds(reminder_ms).expect("observation"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            person,
+        )
+        .await
+        .expect("reminder turn")
+    {
+        LocalTurnOutcome::Completed { output, .. } => output,
+        other => panic!("expected completion, got {other:?}"),
+    };
+    assert!(
+        !reminder_out.contains("disk-check"),
+        "scheduled reminder turn must not receive next_session nudges: {reminder_out}"
+    );
+    let activity_after_reminder: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("db")
+        .query_row(
+            "SELECT last_activity_ms FROM host_memory_conversations WHERE session_id = ?1",
+            [chat.id().to_string()],
+            |row| row.get(0),
+        )
+        .expect("activity after reminder");
+    assert_eq!(
+        activity_after_reminder, activity_before_reminder,
+        "scheduled reminder must not bump last_activity_ms"
+    );
+    // Owner returns 20 minutes after the reminder (3h10m after their previous
+    // human message at t0 + 14h): `disk-check` must still surface!
+    let after_reminder = say_at(t0 + 17 * 3_600_000 + 10 * 60_000, "context").await;
+    assert!(
+        after_reminder.contains("disk-check"),
+        "intervening scheduled reminder must not reset 3h human return gap: {after_reminder}"
+    );
 }
