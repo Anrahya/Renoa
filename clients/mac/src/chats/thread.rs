@@ -122,7 +122,7 @@ impl Chats {
             .flex_col()
             .child(thread)
             .when(empty, |column| {
-                column.child(empty_chat(&agent, purpose.clone(), palette))
+                column.child(empty_chat(&agent, purpose, palette))
             })
             .when(chosen.is_some(), |column| {
                 let about = self.profile_task().map(|task_id| {
@@ -144,7 +144,6 @@ impl Chats {
                 };
                 column.child(header(
                     &agent,
-                    purpose,
                     header_mood,
                     self.linked,
                     self.companion.is_open(),
@@ -272,13 +271,11 @@ fn centred(content: impl IntoElement) -> gpui_kit::Div {
     )
 }
 
-/// The agent's face, name and purpose in a pill over a fade the lines go
-/// under; clicking the pill opens `about`, the agent's page, and clicking
-/// Stage toggles the interactive Companion panel.
-#[allow(clippy::too_many_arguments)]
+/// The agent's avatar button over a fade the lines go under; clicking it opens
+/// `about`, the agent's page, and clicking Stage toggles the interactive
+/// Companion panel.
 fn header(
     agent: &Agent,
-    purpose: Option<SharedString>,
     mood: Mood,
     linked: bool,
     stage_open: bool,
@@ -298,7 +295,6 @@ fn header(
         .flex()
         .items_start()
         .justify_center()
-        .gap(u(8.))
         .bg(linear_gradient(
             180.,
             linear_color_stop(palette.background, 0.5),
@@ -306,97 +302,83 @@ fn header(
         ))
         .child(
             div()
-                .id("about")
                 .flex()
                 .items_center()
                 .gap(u(8.))
-                .max_w(u(COLUMN * 0.72))
-                .pl(u(6.))
-                .pr(u(14.))
-                .py(u(5.))
-                .rounded_full()
-                .bg(palette.frosted)
-                .border_1()
-                .border_color(palette.outline)
-                .shadow_xs()
-                .when_some(about, |pill, about| {
-                    pill.cursor_pointer()
+                .child(
+                    div()
+                        .id("about")
+                        .p(u(4.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(palette.frosted)
+                        .border_1()
+                        .border_color(palette.outline)
+                        .shadow_xs()
+                        .when_some(about, |pill, about| {
+                            pill.cursor_pointer()
+                                .hover(|pill| {
+                                    pill.bg(palette.selected)
+                                        .border_color(palette.outline_strong)
+                                })
+                                .on_click(about)
+                        })
+                        .test_support()
+                        .child(agent.face(palette, 26.).mood(mood).alive("header-face")),
+                )
+                .child(
+                    div()
+                        .id("companion-toggle")
+                        .test_support()
+                        .px(u(11.))
+                        .py(u(6.))
+                        .rounded_full()
+                        .bg(if stage_open {
+                            palette.selected
+                        } else {
+                            palette.frosted
+                        })
+                        .border_1()
+                        .border_color(if stage_open {
+                            palette.outline_strong
+                        } else {
+                            palette.outline
+                        })
+                        .shadow_xs()
+                        .text_size(u(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if stage_open {
+                            palette.text
+                        } else {
+                            palette.secondary
+                        })
+                        .cursor_pointer()
                         .hover(|pill| {
                             pill.bg(palette.selected)
                                 .border_color(palette.outline_strong)
+                                .text_color(palette.text)
                         })
-                        .on_click(about)
-                })
-                .test_support()
-                .child(agent.face(palette, 24.).mood(mood).alive("header-face"))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(u(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(agent.name.clone()),
+                        .on_click(toggle_stage)
+                        .child("Stage"),
                 )
-                .when_some(purpose, |pill, purpose| {
-                    pill.child(
+                .when(!linked, |row| {
+                    row.child(
                         div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(u(12.5))
-                            .text_color(palette.secondary)
-                            .child(purpose),
+                            .px(u(10.))
+                            .py(u(5.))
+                            .rounded_full()
+                            .bg(palette.attention_wash)
+                            .border_1()
+                            .border_color(palette.attention_border)
+                            .text_color(palette.attention)
+                            .text_size(u(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Reconnecting…"),
                     )
                 }),
         )
-        .child(
-            div()
-                .id("companion-toggle")
-                .test_support()
-                .px(u(11.))
-                .py(u(6.))
-                .rounded_full()
-                .bg(if stage_open {
-                    palette.selected
-                } else {
-                    palette.frosted
-                })
-                .border_1()
-                .border_color(if stage_open {
-                    palette.outline_strong
-                } else {
-                    palette.outline
-                })
-                .shadow_xs()
-                .text_size(u(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if stage_open {
-                    palette.text
-                } else {
-                    palette.secondary
-                })
-                .cursor_pointer()
-                .hover(|pill| {
-                    pill.bg(palette.selected)
-                        .border_color(palette.outline_strong)
-                        .text_color(palette.text)
-                })
-                .on_click(toggle_stage)
-                .child("Stage"),
-        )
-        .when(!linked, |header| {
-            header.child(
-                div()
-                    .px(u(10.))
-                    .py(u(5.))
-                    .rounded_full()
-                    .bg(palette.attention_wash)
-                    .border_1()
-                    .border_color(palette.attention_border)
-                    .text_color(palette.attention)
-                    .text_size(u(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Reconnecting…"),
-            )
-        })
 }
 
 /// One row of the conversation: a line, with the time before it when one
