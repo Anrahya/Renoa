@@ -1,53 +1,50 @@
-//! An agent's face on its tile, drawn from the look the Host picked, as the
-//! Android app draws it (`badge/Face.kt`).
+//! An agent's interactive avatar: a local illustrated Portrait Pack when
+//! installed (e.g. for the main agent), or an organic Kuro liquid-ink blob
+//! with cursor pull, harmonic voice ripples, and luminous tracking eyes.
 
 pub mod blink;
+mod blob;
 pub mod look;
+pub mod pack;
+pub mod rig;
 mod shapes;
 
 pub use look::Look;
+pub use rig::{Mood, Pose, Rig};
 
 use std::{f32::consts::TAU, time::Duration};
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, ElementId, Hsla, IntoElement,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, ElementId, Hsla, IntoElement, ObjectFit,
     ParentElement as _, PathBuilder, PathStyle, Pixels, Rems, RenderOnce, Rgba, SharedString,
-    StrokeOptions, Styled as _, Transform, Window, canvas, div, rgb,
+    StrokeOptions, Styled as _, StyledImage as _, Transform, Window, canvas, div, img, rgb, rgba,
 };
-use look::{Cheeks, Eyes, HairBack, HairColour, HairFront, PLAIN, RENOA, Skin, Tile, Wear};
-use lyon_tessellation::{LineCap, LineJoin, geom::Angle, math::vector};
+use look::{PLAIN, RENOA, Tile};
+use lyon_tessellation::{LineCap, LineJoin, math::vector};
 
 use crate::theme::{Palette, u};
 
-/// What the face shows the agent doing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mood {
-    /// Looks ahead and smiles.
-    Resting,
-    /// Looks down at its work.
-    Working,
-}
-
-/// A face `size` across: the agent wearing its look, or Renoa's own on the
-/// main agent's paper tile with her star, or a plain one before the Host has
-/// said how it looks.
+/// A face `size` across: the agent wearing its look as a Stylized Bust, or
+/// Renoa's own on the main agent's paper tile with her star.
 #[derive(IntoElement)]
 pub struct Face {
     look: Option<Look>,
     primary: bool,
     mood: Mood,
     blinking: bool,
+    pose: Pose,
     palette: Palette,
     size: Rems,
 }
 
 impl Face {
-    pub const fn new(look: Option<Look>, primary: bool, palette: Palette, size: Rems) -> Self {
+    pub fn new(look: Option<Look>, primary: bool, palette: Palette, size: Rems) -> Self {
         Self {
             look,
             primary,
             mood: Mood::Resting,
             blinking: false,
+            pose: Pose::default(),
             palette,
             size,
         }
@@ -64,9 +61,14 @@ impl Face {
         self
     }
 
-    /// The face as it sits on screen, bobbing while it works. `id` names it
-    /// among its siblings. Its blinks come from [`blink`], through
-    /// [`Face::blinking`].
+    /// Supplies a live 2.5D pose (cursor look-at, hair sway, poke, voice viseme).
+    pub const fn pose(mut self, pose: Pose) -> Self {
+        self.pose = pose;
+        self
+    }
+
+    /// The face as it sits on screen, gently bobbing while working. `id` names
+    /// it among its siblings.
     pub fn alive(self, id: impl Into<SharedString>) -> AnyElement {
         let working = self.mood == Mood::Working;
         let size = self.size;
@@ -96,92 +98,83 @@ const BOB_LIFT: f32 = 0.06;
 impl RenderOnce for Face {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let size = self.size;
-        canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| self.paint(bounds, window),
-        )
-        .size(size)
+        let corner = size * 0.22;
+        if self.primary
+            && let Some(pack) = pack::primary_pack()
+        {
+            return self.render_pack(&pack, corner);
+        }
+        div()
+            .size(size)
+            .flex_none()
+            .rounded(corner)
+            .overflow_hidden()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| self.paint(bounds, window),
+                )
+                .size_full(),
+            )
     }
 }
-
-/// The ink every face is drawn in, on either theme.
-fn ink() -> Rgba {
-    rgb(0x141414)
-}
-
-/// The main agent's tile: paper, on either theme.
-fn paper() -> Rgba {
-    rgb(0xffffff)
-}
-
-/// What the main agent's rim and shoulders are shaded from, since paper has no shade of its own.
-fn paper_shade() -> Rgba {
-    rgb(0xd9d4c8)
-}
-
-/// What a face wears: a bow, a beanie, cat ears.
-fn wear() -> Rgba {
-    rgb(0xffffff)
-}
-
-fn blush() -> Rgba {
-    rgb(0xe9a493)
-}
-
-const fn skin(skin: Skin) -> u32 {
-    match skin {
-        Skin::Fair => 0xf6dcc6,
-        Skin::Light => 0xe8b892,
-        Skin::Medium => 0xc68b62,
-        Skin::Deep => 0x8d5a3c,
-    }
-}
-
-const fn hair(hair: HairColour) -> u32 {
-    match hair {
-        HairColour::Ink => 0x2b2420,
-        HairColour::Brown => 0x6b4228,
-        HairColour::Auburn => 0x9a4a2c,
-        HairColour::Blonde => 0xd9b26a,
-        HairColour::Grey => 0xb9b3ab,
-    }
-}
-
-/// `color` taken `by` of the way to black.
-fn darker(color: Rgba, by: f32) -> Rgba {
-    let keep = 1. - by;
-    Rgba {
-        r: color.r * keep,
-        g: color.g * keep,
-        b: color.b * keep,
-        a: color.a,
-    }
-}
-
-const CURLS: [(f32, f32, f32); 6] = [
-    (31., 45., 7.),
-    (36., 36., 8.),
-    (45., 31., 8.),
-    (55., 31., 8.),
-    (64., 36., 8.),
-    (69., 45., 7.),
-];
-
-const FRECKLES: [(f32, f32); 6] = [
-    (35.5, 60.5),
-    (38.5, 62.5),
-    (35., 64.),
-    (64.5, 60.5),
-    (61.5, 62.5),
-    (65., 64.),
-];
 
 impl Face {
+    /// Renders a local multi-frame illustrated Portrait Pack with smooth
+    /// breathing, subtle cursor-tracking parallax, talking nods, poke bounce,
+    /// and a pulsing crimson-gold voice aura + floating embers on larger views.
+    fn render_pack(self, pack: &pack::PortraitPack, corner: Rems) -> gpui_kit::Div {
+        let size = self.size;
+        let pose = self.pose;
+        let mood = self.mood;
+        let frame = pack.frame_for(mood, self.blinking, pose).clone();
+        let active_motion =
+            pose.breath_s > 0. || pose.poke > 0. || pose.head_x != 0. || pose.head_y != 0.;
+        let breath_y = if active_motion {
+            (pose.breath_s * 2.1).sin() * 0.012
+        } else {
+            0.
+        };
+        let talk_nod = if mood == Mood::Talking {
+            (pose.breath_s * 7.4).sin() * pose.voice.open * 0.014
+        } else {
+            0.
+        };
+        let bounce = rig::poke_bounce(pose.poke) * 0.012;
+        let shift_x = size * (pose.head_x * 0.028);
+        let shift_y = size * (pose.head_y * 0.020 + breath_y + talk_nod - bounce);
+        let overscan = if active_motion { 1.08 } else { 1.0 };
+        let offset = size * ((1.0 - overscan) * 0.5);
+
+        div()
+            .relative()
+            .size(size)
+            .flex_none()
+            .rounded(corner)
+            .overflow_hidden()
+            .child(
+                img(frame)
+                    .absolute()
+                    .left(offset + shift_x)
+                    .top(offset + shift_y)
+                    .size(size * overscan)
+                    .object_fit(ObjectFit::Cover),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| paint_pack_overlay(bounds, mood, pose, window),
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+    }
     /// The tile's colour: paper for the main agent, its own for any other, a
     /// quiet grey before the Host has said.
     fn tile(&self) -> Rgba {
         if self.primary {
-            return paper();
+            return rgb(0xf4f2eb);
         }
         let Some(look) = self.look else {
             return self.palette.chat_user.to_rgb();
@@ -195,151 +188,36 @@ impl Face {
     }
 
     fn paint(self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let unit = f32::from(bounds.size.width.min(bounds.size.height)) / 100.;
+        let side = f32::from(bounds.size.width.min(bounds.size.height));
+        let unit = side / 100.;
         let origin = vector(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+        let tile = self.tile();
+        let worn = if self.primary {
+            RENOA
+        } else {
+            self.look.unwrap_or(PLAIN)
+        };
         let mut pen = Pen {
             place: Transform::scale(unit, unit).then_translate(origin),
             unit,
             finest: 1. / window.scale_factor(),
             window,
         };
-        let worn = if self.primary {
-            RENOA
-        } else {
-            self.look.unwrap_or(PLAIN)
-        };
-        let tile = self.tile();
-        let skin = rgb(skin(worn.skin));
-        let hair = rgb(hair(worn.hair_colour));
-        // Hair and head carry a rim a shade darker than the tile, so neither melts into it.
-        let shade = if self.primary { paper_shade() } else { tile };
-        let rim = darker(shade, 0.35);
-        let shape = |pen: &mut Pen, d: &str, color: Rgba| {
-            pen.fill(color, |b| shapes::trace(b, d));
-            pen.stroke(1.2, rim, |b| shapes::trace(b, d));
-        };
-        let circle = |pen: &mut Pen, (x, y, r): (f32, f32, f32), color: Rgba| {
-            pen.fill(color, |b| shapes::ellipse(b, (x, y), (r, r)));
-        };
-
-        pen.fill(tile, |b| shapes::trace(b, shapes::TILE));
-        match worn.hair_back {
-            HairBack::Long => shape(&mut pen, shapes::LONG, hair),
-            HairBack::TwinTails => shape(&mut pen, shapes::TWIN_TAILS, hair),
-            HairBack::None | HairBack::Bun => {}
-        }
-        pen.fill(darker(shade, if self.primary { 0. } else { 0.28 }), |b| {
-            shapes::trace(b, shapes::SHOULDERS);
-        });
-        if worn.hair_back == HairBack::Bun {
-            circle(&mut pen, (50., 27., 9.), hair);
-            pen.stroke(1.2, rim, |b| shapes::ellipse(b, (50., 27.), (9., 9.)));
-        }
-        circle(&mut pen, (50., 54., 22.), skin);
-        pen.stroke(1.2, rim, |b| shapes::ellipse(b, (50., 54.), (22., 22.)));
-        match worn.hair_front {
-            HairFront::Short => shape(&mut pen, shapes::SHORT, hair),
-            HairFront::Fringe => shape(&mut pen, shapes::FRINGE, hair),
-            HairFront::SidePart => shape(&mut pen, shapes::SIDE_PART, hair),
-            HairFront::Princess => shape(&mut pen, shapes::PRINCESS, hair),
-            HairFront::Curls => {
-                for (x, y, r) in CURLS {
-                    pen.stroke(1.2, rim, |b| shapes::ellipse(b, (x, y), (r, r)));
-                }
-                for curl in CURLS {
-                    circle(&mut pen, curl, hair);
-                }
-            }
-        }
-        if worn.hair_back == HairBack::TwinTails {
-            for x in [28.5, 71.5] {
-                circle(&mut pen, (x, 42., 3.2), wear());
-                pen.stroke(0.9, ink(), |b| shapes::ellipse(b, (x, 42.), (3.2, 3.2)));
-            }
-        }
-        if worn.tuft {
-            shape(&mut pen, shapes::TUFT, hair);
-        }
-        match worn.cheeks {
-            Cheeks::Lines => pen.stroke(1.2, rgb(0xd9826e), |b| {
-                shapes::trace(b, shapes::BLUSH_LINES);
-            }),
-            Cheeks::Blush => {
-                for x in [37., 63.] {
-                    circle(&mut pen, (x, 62., 3.3), blush());
-                }
-            }
-            Cheeks::Freckles => {
-                for (x, y) in FRECKLES {
-                    circle(&mut pen, (x, y, 1.), darker(skin, 0.38));
-                }
-            }
-            Cheeks::None => {}
-        }
-        // What it wears goes under the face's lines, glasses over them.
-        if worn.wear != Wear::Glasses {
-            pen.wear(worn.wear);
-        }
-        self.expression(&mut pen, worn.eyes);
-        if worn.wear == Wear::Glasses {
-            pen.wear(worn.wear);
-        }
-        if self.primary {
-            let star = Transform::rotation(Angle::degrees(12.)).then_translate(vector(66., 34.));
-            pen.fill_at(star, wear(), |b| shapes::trace(b, shapes::STAR));
-            pen.stroke_at(star, 1., ink(), |b| shapes::trace(b, shapes::STAR));
-        }
-    }
-
-    /// The eyes and mouth.
-    fn expression(&self, pen: &mut Pen, eyes: Eyes) {
-        let pair = |pen: &mut Pen, (rx, ry): (f32, f32), cy: f32, dx: f32| {
-            for x in [42., 58.] {
-                pen.fill(ink(), |b| shapes::ellipse(b, (x + dx, cy), (rx, ry)));
-            }
-        };
-        match self.mood {
-            Mood::Resting => {
-                if self.blinking {
-                    pen.stroke(1.6, ink(), |b| shapes::trace(b, shapes::CLOSED));
-                } else {
-                    match eyes {
-                        Eyes::Round => pair(pen, (2.8, 2.8), 56., 0.),
-                        Eyes::Oval => pair(pen, (2.3, 3.4), 56., 0.),
-                        Eyes::Lashes => {
-                            pair(pen, (2.4, 3.2), 56., 0.);
-                            pen.stroke(1.3, ink(), |b| shapes::trace(b, shapes::LASHES));
-                        }
-                        Eyes::Sparkle => {
-                            pair(pen, (3.3, 4.4), 55.5, 0.);
-                            for (x, y, r) in [
-                                (43.2, 53.8, 1.4),
-                                (59.2, 53.8, 1.4),
-                                (41., 57.6, 0.7),
-                                (57., 57.6, 0.7),
-                            ] {
-                                pen.fill(paper(), |b| shapes::ellipse(b, (x, y), (r, r)));
-                            }
-                        }
-                        Eyes::Cat => pen.fill(ink(), |b| shapes::trace(b, shapes::CAT_EYES)),
-                    }
-                }
-                pen.stroke(1.8, ink(), |b| shapes::trace(b, shapes::SMILE));
-            }
-            Mood::Working => {
-                if self.blinking {
-                    pen.stroke(1.6, ink(), |b| shapes::trace(b, shapes::CLOSED));
-                } else {
-                    pair(pen, (2.4, 2.6), 58.5, -1.5);
-                }
-                pen.fill(ink(), |b| shapes::ellipse(b, (50., 65.), (1.6, 1.6)));
-            }
-        }
+        blob::paint(
+            &mut pen,
+            worn,
+            self.primary,
+            self.mood,
+            self.blinking,
+            self.pose,
+            tile,
+            side >= 44.,
+        );
     }
 }
 
 /// Paints shapes given in the board's units into the face's bounds.
-struct Pen<'a> {
+pub(super) struct Pen<'a> {
     window: &'a mut Window,
     /// From the board's units to the window's pixels.
     place: Transform,
@@ -350,11 +228,11 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
-    fn fill<R>(&mut self, color: Rgba, shape: impl FnOnce(&mut PathBuilder) -> R) {
+    pub(super) fn fill<R>(&mut self, color: Rgba, shape: impl FnOnce(&mut PathBuilder) -> R) {
         self.fill_at(Transform::identity(), color, shape);
     }
 
-    fn fill_at<R>(
+    pub(super) fn fill_at<R>(
         &mut self,
         at: Transform,
         color: Rgba,
@@ -364,11 +242,16 @@ impl Pen<'_> {
     }
 
     /// Strokes `shape` with a round-capped line `width` units wide.
-    fn stroke<R>(&mut self, width: f32, color: Rgba, shape: impl FnOnce(&mut PathBuilder) -> R) {
+    pub(super) fn stroke<R>(
+        &mut self,
+        width: f32,
+        color: Rgba,
+        shape: impl FnOnce(&mut PathBuilder) -> R,
+    ) {
         self.stroke_at(Transform::identity(), width, color, shape);
     }
 
-    fn stroke_at<R>(
+    pub(super) fn stroke_at<R>(
         &mut self,
         at: Transform,
         width: f32,
@@ -397,56 +280,53 @@ impl Pen<'_> {
     ) {
         shape(&mut builder);
         builder.transform(at.then(&self.place));
-        // Only `shapes`' own are drawn, and its test reads and builds each one.
         if let Ok(path) = builder.build() {
             self.window.paint_path(path, Hsla::from(color));
         }
     }
+}
 
-    fn wear(&mut self, wear: Wear) {
-        let line = ink();
-        match wear {
-            Wear::None => {}
-            Wear::Glasses => {
-                for x in [42., 58.] {
-                    self.stroke(1.6, line, |b| shapes::ellipse(b, (x, 56.), (6.2, 6.2)));
-                }
-                self.stroke(1.6, line, |b| shapes::trace(b, shapes::BRIDGE));
-            }
-            Wear::Bow => {
-                self.fill(self::wear(), |b| shapes::trace(b, shapes::BOW));
-                self.stroke(0.9, line, |b| shapes::trace(b, shapes::BOW));
-                self.fill(self::wear(), |b| shapes::ellipse(b, (64., 33.), (2.4, 2.4)));
-                self.stroke(0.9, line, |b| shapes::ellipse(b, (64., 33.), (2.4, 2.4)));
-            }
-            Wear::Clip => {
-                let turned = Transform::translation(-67.5, -39.2)
-                    .then_rotate(Angle::degrees(-24.))
-                    .then_translate(vector(67.5, 39.2));
-                let clip = |b: &mut PathBuilder| shapes::round_rect(b, (62., 37.), (11., 4.4), 2.2);
-                self.fill_at(turned, self::wear(), clip);
-                self.stroke_at(turned, 0.9, line, clip);
-            }
-            Wear::Beanie => {
-                self.fill(self::wear(), |b| shapes::trace(b, shapes::BEANIE));
-                self.fill(darker(self::wear(), 0.22), |b| {
-                    shapes::round_rect(b, (25.5, 43.), (49., 8.), 4.);
-                });
-                self.fill(self::wear(), |b| shapes::ellipse(b, (50., 21.), (4.5, 4.5)));
-            }
-            Wear::Headphones => {
-                self.stroke(3., line, |b| shapes::trace(b, shapes::BAND));
-                for x in [22., 70.] {
-                    let cup = |b: &mut PathBuilder| shapes::round_rect(b, (x, 50.), (8., 13.), 3.5);
-                    self.fill(self::wear(), cup);
-                    self.stroke(1.2, line, cup);
-                }
-            }
-            Wear::CatEars => {
-                self.fill(self::wear(), |b| shapes::trace(b, shapes::EARS));
-                self.stroke(1., line, |b| shapes::trace(b, shapes::EARS));
-                self.fill(blush(), |b| shapes::trace(b, shapes::INNER_EARS));
-            }
+/// Paints subtle crimson-gold voice aura and drifting lantern embers over an
+/// active Portrait Pack on medium/large views (skipped on tiny sidebar icons).
+fn paint_pack_overlay(bounds: Bounds<Pixels>, mood: Mood, pose: Pose, window: &mut Window) {
+    let side = f32::from(bounds.size.width.min(bounds.size.height));
+    if side < 72. {
+        return;
+    }
+    let unit = side / 100.;
+    let origin = vector(f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let mut pen = Pen {
+        place: Transform::scale(unit, unit).then_translate(origin),
+        unit,
+        finest: 1. / window.scale_factor(),
+        window,
+    };
+
+    let glow = match mood {
+        Mood::Talking => pose.voice.open,
+        Mood::Listening => 0.35 + pose.voice.open,
+        Mood::Resting | Mood::Working => pose.poke * 0.7,
+    };
+    if glow > 0.05 {
+        let ring_color = rgba(0xf2a84000 | ((glow.clamp(0., 1.) * 190.) as u32));
+        pen.stroke(1.6 + glow * 2.0, ring_color, |b| {
+            shapes::round_rect(b, (1.5, 1.5), (97., 97.), 21.);
+        });
+    }
+
+    if pose.breath_s > 0. {
+        let count = if mood == Mood::Talking { 7 } else { 4 };
+        for i in 0..count {
+            let fi = i as f32;
+            let speed = 6. + fi * 1.9 + pose.voice.open * 7.;
+            let x = (fi * 17. + (pose.breath_s * 1.4 + fi).sin() * 5.).rem_euclid(94.) + 3.;
+            let y = 100. - (pose.breath_s * speed + fi * 21.).rem_euclid(104.);
+            let alpha = ((0.18 + pose.voice.open * 0.34) * (y / 100.).clamp(0., 1.) * 255.) as u32;
+            let base = if i % 2 == 0 { 0xffc35500 } else { 0xef4b5a00 };
+            let r = 0.65 + (i % 3) as f32 * 0.28;
+            pen.fill(rgba(base | alpha.min(255)), |b| {
+                shapes::ellipse(b, (x, y), (r, r));
+            });
         }
     }
 }
