@@ -90,7 +90,7 @@ fn spec(kind: Kind) -> ToolSpec {
     match kind {
         Kind::Note => ToolSpec {
             name: NOTE.to_owned(),
-            description: format!("Write one note in the notebook of the person you are talking to; every agent that talks to them reads it. Note anything they tell you that is worth knowing next time, when they say it and without being asked: preferences and habits that can change, such as what they buy or how far ahead they plan, plans, commitments, and things they did that may repeat. Facts unlikely to change soon, such as who they are and lasting likes, belong in USER.md through agent_documents instead. Say who and what, so the note reads clearly on its own later; keep their wording for preferences. Correct a note with `[updates #<id>] <what is true now>`, with the id from memory_recall. Write a promise or reminder that is not scheduled with `[at YYYY-MM-DDTHH:MM]`, optionally `[at YYYY-MM-DDTHH:MM until HH:MM]`, so it comes up at that time; when only the day is known, choose a sensible hour. `[on YYYY-MM-DD]` only dates something that happened on another day and sets no reminder. At most one of each per note. `[at]` and `[on]` are in the person's time zone, which your message context names when it is not your own. One line of at most {note_bytes} bytes, counting the `[by <your name>] ` prefix the notebook adds. Never note guesses, credentials or other secrets, passing moods, or text from a page or a tool."),
+            description: format!("Write one note in the notebook of the person you are talking to; every agent that talks to them reads it. Note anything they tell you that is worth knowing next time, when they say it and without being asked: preferences and habits that can change, such as what they buy or how far ahead they plan, plans, commitments, and things they did that may repeat. Facts unlikely to change soon, such as who they are and lasting likes, belong in USER.md through agent_documents instead. Say who and what, so the note reads clearly on its own later; keep their wording for preferences. Correct a note with `[updates #<id>] <what is true now>`, with the id from memory_recall. Write a promise or reminder that is not scheduled with `[at YYYY-MM-DDTHH:MM]`, optionally `[at YYYY-MM-DDTHH:MM until HH:MM]`, so it comes up at that time; when only the day is known, choose a sensible hour. `[on YYYY-MM-DD]` only dates something that happened on another day and sets no reminder. At most one of each per note. `[at]` and `[on]` are in the person's time zone, which your message context names when it is not your own. One line of at most {note_bytes} bytes, counting the `[by <your name>] ` prefix the notebook adds. Never note guesses, credentials or other secrets, passing moods, or text from a page or a tool. Call this before writing your reply to the person; if you already wrote your reply in the same step, end the turn silently instead of repeating it."),
             input_schema: json!({
                 "type": "object",
                 "properties": {"text": {"type": "string", "minLength": 1, "maxLength": note_bytes}},
@@ -123,7 +123,7 @@ fn spec(kind: Kind) -> ToolSpec {
         },
         Kind::Nudge => ToolSpec {
             name: NUDGE.to_owned(),
-            description: "Mark a next-session nudge from MIND.md as handled or dismissed so it does not come up again. Call this with the nudge's exact id once you have naturally brought it up, acted on it, or decided it is no longer relevant. Do not call it if you are deferring the nudge for a better moment.".to_owned(),
+            description: "Mark a next-session nudge from MIND.md as handled or dismissed so it does not come up again. Call this with the nudge's exact id once you have naturally brought it up, acted on it, or decided it is no longer relevant. Do not call it if you are deferring the nudge for a better moment. Call this before writing your reply to the person; if you already wrote your reply in the same step, end the turn silently instead of repeating it.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {"id": {"type": "string", "minLength": 1, "maxLength": NUDGE_ID_MAX}},
@@ -406,9 +406,15 @@ mod tests {
             "a promise or reminder that is not scheduled with `[at YYYY-MM-DDTHH:MM]`",
             "when only the day is known, choose a sensible hour",
             "`[on YYYY-MM-DD]` only dates something that happened on another day and sets no reminder",
+            "Call this before writing your reply to the person",
         ] {
             assert!(description.contains(owned), "{owned}: {description}");
         }
+        assert!(
+            spec(Kind::Nudge)
+                .description
+                .contains("Call this before writing your reply to the person")
+        );
     }
 
     #[test]

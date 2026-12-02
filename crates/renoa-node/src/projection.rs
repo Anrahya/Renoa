@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use renoa_agent::{AssistantContent, ContentBlock, Message, ToolCall, ToolResult};
 use renoa_local::LocalTurnOutcome;
@@ -6,19 +6,49 @@ use renoa_protocol::{ExecutionEventKind, ExecutionTerminal};
 
 use crate::NodeError;
 
+/// Minimum trimmed byte length and word count before near-duplicate reply
+/// suppression runs; shorter replies are suppressed only on exact trimmed equality.
+const FUZZY_MIN_BYTES: usize = 40;
+const FUZZY_MIN_WORDS: usize = 8;
+
 pub(crate) fn project_history(
     messages: impl IntoIterator<Item = Message>,
     synthetic_activity_tools: &HashSet<String>,
 ) -> Result<Vec<ExecutionEventKind>, NodeError> {
     let mut events = Vec::new();
+    let mut last_assistant_index: Option<usize> = None;
     for message in messages {
         match message {
-            Message::User { .. } => {}
+            Message::User { .. } => {
+                // A mid-turn steer opens a new user prompt; never suppress a
+                // reply that answers it.
+                last_assistant_index = None;
+            }
             Message::Assistant { content, .. } => {
+                let has_tool_call = content
+                    .iter()
+                    .any(|block| matches!(block, AssistantContent::ToolCall { .. }));
+                let prior_assistant = last_assistant_index;
                 for block in content {
                     match block {
                         AssistantContent::Text { text, .. } => {
+                            if !has_tool_call
+                                && prior_assistant
+                                    .and_then(|index| events.get(index))
+                                    .is_some_and(|event| match event {
+                                        ExecutionEventKind::AssistantMessage { text: prev } => {
+                                            is_duplicate_reply(prev, &text)
+                                        }
+                                        _ => false,
+                                    })
+                            {
+                                continue;
+                            }
+                            let non_empty = !text.trim().is_empty();
                             events.push(ExecutionEventKind::AssistantMessage { text });
+                            if non_empty {
+                                last_assistant_index = Some(events.len() - 1);
+                            }
                         }
                         AssistantContent::Reasoning { .. } => {}
                         AssistantContent::ToolCall { call } => {
@@ -32,6 +62,68 @@ pub(crate) fn project_history(
         }
     }
     Ok(events)
+}
+
+/// Returns whether `next` (a final no-tool-call assistant message) merely
+/// repeats `prev` (an assistant message already emitted in an earlier step of
+/// the same command, e.g. written alongside `memory_note` and then echoed after
+/// the tool result).
+fn is_duplicate_reply(prev: &str, next: &str) -> bool {
+    let a = prev.trim();
+    let b = next.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    if a.len() < FUZZY_MIN_BYTES || b.len() < FUZZY_MIN_BYTES {
+        return false;
+    }
+    let (shorter, longer) = if a.len() <= b.len() {
+        (a.len(), b.len())
+    } else {
+        (b.len(), a.len())
+    };
+    if shorter.saturating_mul(4) < longer.saturating_mul(3) {
+        return false;
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut total_a = 0usize;
+    for word in normalized_words(a) {
+        *counts.entry(word).or_insert(0) += 1;
+        total_a += 1;
+    }
+    if total_a < FUZZY_MIN_WORDS {
+        return false;
+    }
+    let mut total_b = 0usize;
+    let mut shared = 0usize;
+    for word in normalized_words(b) {
+        total_b += 1;
+        if let Some(count) = counts.get_mut(&word)
+            && *count > 0
+        {
+            *count -= 1;
+            shared += 1;
+        }
+    }
+    if total_b < FUZZY_MIN_WORDS {
+        return false;
+    }
+    let total = total_a.saturating_add(total_b);
+    shared.saturating_mul(200) >= total.saturating_mul(85)
+}
+
+fn normalized_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split_whitespace().filter_map(|token| {
+        let cleaned: String = token
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        (!cleaned.is_empty()).then_some(cleaned)
+    })
 }
 
 pub(crate) fn project_tool_start(call: &ToolCall, synthetic_activity: bool) -> ExecutionEventKind {
@@ -199,5 +291,144 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn note_tool_turn(first_reply: &str, final_reply: &str) -> Vec<Message> {
+        vec![
+            Message::Assistant {
+                content: vec![
+                    AssistantContent::text(first_reply),
+                    AssistantContent::tool_call(ToolCall {
+                        id: "c-note".to_owned(),
+                        name: "memory_note".to_owned(),
+                        arguments: json!({ "text": "Cart parked" }),
+                        thought_signature: None,
+                        namespace: None,
+                    }),
+                ],
+                stop_reason: StopReason::ToolUse,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+            Message::Tool {
+                result: renoa_agent::ToolResult {
+                    call_id: "c-note".to_owned(),
+                    name: "memory_note".to_owned(),
+                    content: vec![renoa_agent::ContentBlock::text("{\"id\":165}")],
+                    details: None,
+                    is_error: false,
+                    closing: None,
+                },
+            },
+            Message::Assistant {
+                content: vec![AssistantContent::text(final_reply)],
+                stop_reason: StopReason::Stop,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+        ]
+    }
+
+    #[test]
+    fn duplicate_and_near_duplicate_final_reply_after_tool_is_suppressed() {
+        let first = "Done for tonight. Cart's parked at **5 items, ₹3,336**, nothing bought, it'll all be there tomorrow. Remaining list: light soy, dark soy, sesame oil, black vinegar, cornstarch, white pepper.\n\nGood haul for 3 AM. Go sleep, the noodles aren't going anywhere.";
+        let near_dup = "Done for tonight. Cart's parked at **5 items, ₹3,336**, nothing bought, it'll all be there tomorrow. Remaining: light soy, dark soy, sesame oil, black vinegar, cornstarch, white pepper.\n\nGood haul for 3 AM. Go sleep, the noodles aren't going anywhere.";
+
+        for repeated in [first, near_dup] {
+            let events =
+                project_history(note_tool_turn(first, repeated), &HashSet::new()).expect("project");
+            let replies: Vec<&str> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ExecutionEventKind::AssistantMessage { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(replies, vec![first]);
+        }
+    }
+
+    #[test]
+    fn distinct_intermediate_and_final_replies_both_survive() {
+        let events = project_history(
+            note_tool_turn(
+                "Fair, let me widen it and check a few other seasoning options first.",
+                "Three genuinely different styles, all clear your bar: Maggi, Knorr, and Lee Kum Kee.",
+            ),
+            &HashSet::new(),
+        )
+        .expect("project");
+        let replies: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEventKind::AssistantMessage { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies.len(), 2);
+    }
+
+    #[test]
+    fn identical_reply_after_intervening_user_steer_is_kept() {
+        let mut messages = note_tool_turn("Done.", "Done.");
+        messages.insert(
+            2,
+            Message::User {
+                content: vec![renoa_agent::ContentBlock::text("Confirm?")],
+            },
+        );
+        let events = project_history(messages, &HashSet::new()).expect("project");
+        let replies: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEventKind::AssistantMessage { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, vec!["Done.", "Done."]);
+    }
+
+    #[test]
+    fn short_or_few_word_distinct_replies_and_same_message_blocks_are_not_suppressed() {
+        // Short replies with high overlap but non-identical wording survive.
+        let short = project_history(
+            note_tool_turn("Item A added to cart.", "Item B added to cart."),
+            &HashSet::new(),
+        )
+        .expect("project");
+        let short_replies: Vec<&str> = short
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEventKind::AssistantMessage { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            short_replies,
+            vec!["Item A added to cart.", "Item B added to cart."]
+        );
+
+        // Multiple text blocks within the same final Assistant message never suppress each other.
+        let same_msg = project_history(
+            [Message::Assistant {
+                content: vec![
+                    AssistantContent::text("Repeated block"),
+                    AssistantContent::text("Repeated block"),
+                ],
+                stop_reason: StopReason::Stop,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            }],
+            &HashSet::new(),
+        )
+        .expect("project");
+        let block_replies: Vec<&str> = same_msg
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEventKind::AssistantMessage { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(block_replies, vec!["Repeated block", "Repeated block"]);
     }
 }
