@@ -11,14 +11,42 @@ pub(crate) fn project_history(
     synthetic_activity_tools: &HashSet<String>,
 ) -> Result<Vec<ExecutionEventKind>, NodeError> {
     let mut events = Vec::new();
+    let mut prior_assistant_blocks: Vec<usize> = Vec::new();
     for message in messages {
         match message {
-            Message::User { .. } => {}
+            Message::User { .. } => {
+                // A mid-turn steer opens a new user prompt; never suppress a
+                // reply that answers it.
+                prior_assistant_blocks.clear();
+            }
             Message::Assistant { content, .. } => {
+                let has_tool_call = content
+                    .iter()
+                    .any(|block| matches!(block, AssistantContent::ToolCall { .. }));
+                let mut next_prior = Vec::new();
+                let mut prior_cursor = 0;
                 for block in content {
                     match block {
                         AssistantContent::Text { text, .. } => {
+                            if !has_tool_call
+                                && let Some(offset) = prior_assistant_blocks[prior_cursor..]
+                                    .iter()
+                                    .position(|&index| {
+                                        matches!(
+                                            events.get(index),
+                                            Some(ExecutionEventKind::AssistantMessage { text: prev })
+                                                if is_duplicate_reply(prev, &text)
+                                        )
+                                    })
+                            {
+                                prior_cursor += offset + 1;
+                                continue;
+                            }
+                            let non_empty = !text.trim().is_empty();
                             events.push(ExecutionEventKind::AssistantMessage { text });
+                            if has_tool_call && non_empty {
+                                next_prior.push(events.len() - 1);
+                            }
                         }
                         AssistantContent::Reasoning { .. } => {}
                         AssistantContent::ToolCall { call } => {
@@ -27,11 +55,61 @@ pub(crate) fn project_history(
                         }
                     }
                 }
+                if has_tool_call {
+                    if !next_prior.is_empty() {
+                        prior_assistant_blocks = next_prior;
+                    }
+                } else {
+                    prior_assistant_blocks.clear();
+                }
             }
-            Message::Tool { result } => events.push(project_tool_result(result)?),
+            Message::Tool { result } => {
+                // If any tool call failed or was refused, the model must be
+                // free to correct an optimistic earlier reply even with near-
+                // identical wording.
+                if result.is_error {
+                    prior_assistant_blocks.clear();
+                }
+                events.push(project_tool_result(result)?);
+            }
         }
     }
     Ok(events)
+}
+
+/// Returns whether `next` (a final no-tool-call assistant message) merely
+/// repeats `prev` (an assistant text block already emitted alongside a
+/// succeeding tool call in the same user turn).
+///
+/// Matches exact trimmed equality or exact ordered-token equality (ignoring
+/// only whitespace, case, and punctuation/markdown decoration) so any added,
+/// removed, reordered, or altered word or value — such as a negation or
+/// correction — is never suppressed.
+fn is_duplicate_reply(prev: &str, next: &str) -> bool {
+    let a = prev.trim();
+    let b = next.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let mut words_a = normalized_words(a).peekable();
+    if words_a.peek().is_none() {
+        return false;
+    }
+    words_a.eq(normalized_words(b))
+}
+
+fn normalized_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split_whitespace().filter_map(|token| {
+        let cleaned: String = token
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        (!cleaned.is_empty()).then_some(cleaned)
+    })
 }
 
 pub(crate) fn project_tool_start(call: &ToolCall, synthetic_activity: bool) -> ExecutionEventKind {
@@ -121,83 +199,4 @@ fn terminal_event(outcome: LocalTurnOutcome) -> ExecutionEventKind {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use renoa_agent::{AssistantContent, AssistantMetadata, Message, StopReason, ToolCall};
-    use renoa_protocol::ExecutionEventKind;
-    use serde_json::json;
-
-    use super::{project_history, project_tool_result};
-
-    #[test]
-    fn a_tool_image_is_named_but_its_data_is_not_recorded() {
-        let ExecutionEventKind::ToolFinished { output, .. } =
-            project_tool_result(renoa_agent::ToolResult {
-                call_id: "c1".to_owned(),
-                name: "read_file".to_owned(),
-                content: vec![
-                    renoa_agent::ContentBlock::text("frame.jpg is an image, shown here."),
-                    renoa_agent::ContentBlock::Image {
-                        data: "QUJD".repeat(1000),
-                        mime_type: "image/jpeg".to_owned(),
-                    },
-                ],
-                details: None,
-                is_error: false,
-                closing: None,
-            })
-            .expect("project tool result")
-        else {
-            panic!("a tool result projects as tool_finished");
-        };
-        assert!(!output.contains("QUJD"), "{output}");
-        assert!(output.contains("frame.jpg is an image"));
-        assert!(output.contains("an image (image/jpeg) is not recorded here"));
-    }
-
-    #[test]
-    fn project_history_only_extracts_and_strips_synthetic_activity() {
-        let messages = [Message::Assistant {
-            content: vec![
-                AssistantContent::tool_call(ToolCall {
-                    id: "c1".to_owned(),
-                    name: "read_file".to_owned(),
-                    arguments: json!({ "path": "Cargo.toml", "activity": "Reading manifest" }),
-                    thought_signature: None,
-                    namespace: None,
-                }),
-                AssistantContent::tool_call(ToolCall {
-                    id: "c2".to_owned(),
-                    name: "log_workout".to_owned(),
-                    arguments: json!({ "activity": "Morning run" }),
-                    thought_signature: None,
-                    namespace: None,
-                }),
-            ],
-            stop_reason: StopReason::ToolUse,
-            usage: None,
-            metadata: AssistantMetadata::default(),
-        }];
-
-        let synthetic = HashSet::from(["read_file".to_owned()]);
-        let events = project_history(messages, &synthetic).expect("project history");
-        assert_eq!(
-            events,
-            vec![
-                ExecutionEventKind::ToolStarted {
-                    call_id: "c1".to_owned(),
-                    name: "read_file".to_owned(),
-                    activity: Some("Reading manifest".to_owned()),
-                    arguments: json!({ "path": "Cargo.toml" }),
-                },
-                ExecutionEventKind::ToolStarted {
-                    call_id: "c2".to_owned(),
-                    name: "log_workout".to_owned(),
-                    activity: None,
-                    arguments: json!({ "activity": "Morning run" }),
-                },
-            ]
-        );
-    }
-}
+mod tests;
