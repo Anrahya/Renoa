@@ -15,8 +15,15 @@ const GUEST_REFUSAL: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Speaker {
     /// A person the Host knows: the turn reads and may edit their `USER.md`
-    /// and their notebook.
+    /// and their notebook, answers their open asks, records their human
+    /// activity, and may surface fresh-return nudges.
     Principal(Uuid),
+    /// Another agent of `principal` delivering a request, reply, or failure
+    /// inside `principal`'s conversation: shares `principal`'s `USER.md`,
+    /// `MIND.md`, notebook, and tool list (preserving the prompt cache), while
+    /// remaining distinct from direct human input (answers no asks, records no
+    /// human activity, surfaces no fresh-return nudges).
+    PeerAgent { principal: Uuid },
     /// Someone on a surface whose chat identities are not Host principals: the
     /// turn has no `USER.md` or notebook, but keeps plugin context and every tool.
     Unidentified,
@@ -30,8 +37,18 @@ impl Speaker {
     #[must_use]
     pub(crate) const fn principal(self) -> Option<Uuid> {
         match self {
-            Self::Principal(principal) => Some(principal),
+            Self::Principal(principal) | Self::PeerAgent { principal } => Some(principal),
             Self::Unidentified | Self::Guest => None,
+        }
+    }
+
+    /// The person directly authoring this message, when it came from a known
+    /// human rather than a peer agent, guest, or unidentified surface.
+    #[must_use]
+    pub(crate) const fn direct_principal(self) -> Option<Uuid> {
+        match self {
+            Self::Principal(principal) => Some(principal),
+            Self::PeerAgent { .. } | Self::Unidentified | Self::Guest => None,
         }
     }
 
@@ -40,7 +57,7 @@ impl Speaker {
     #[must_use]
     pub(crate) const fn admits_plugin_context(self) -> bool {
         match self {
-            Self::Principal(_) | Self::Unidentified => true,
+            Self::Principal(_) | Self::PeerAgent { .. } | Self::Unidentified => true,
             Self::Guest => false,
         }
     }
@@ -48,7 +65,7 @@ impl Speaker {
     #[must_use]
     pub(crate) const fn tool_access(self) -> ToolAccess {
         match self {
-            Self::Principal(_) | Self::Unidentified => ToolAccess::Granted,
+            Self::Principal(_) | Self::PeerAgent { .. } | Self::Unidentified => ToolAccess::Granted,
             Self::Guest => ToolAccess::Refused,
         }
     }

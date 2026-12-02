@@ -54,3 +54,45 @@ fn every_card_the_constructor_makes_is_a_valid_label() {
         assert!(TargetCard::label_is_valid(card.target.as_str()), "{name:?}");
     }
 }
+
+#[test]
+fn purpose_is_cleaned_truncated_and_dropped_when_blank() {
+    let card = TargetCard::new(target(), "Media")
+        .with_purpose(Some("  Tracks\nfilms\u{7}and shows.\t "))
+        .with_primary(true);
+    assert_eq!(card.purpose.as_deref(), Some("Tracks films and shows."));
+    assert!(card.primary);
+    assert!(TargetCard::purpose_is_valid(
+        card.purpose.as_deref().expect("purpose")
+    ));
+
+    // Overlong multibyte purpose truncates at a character boundary within MAX_PURPOSE_BYTES.
+    let overlong = format!("{}é", "p".repeat(TargetCard::MAX_PURPOSE_BYTES - 1));
+    let cut = TargetCard::new(target(), "Media").with_purpose(Some(&overlong));
+    assert_eq!(
+        cut.purpose.as_deref(),
+        Some("p".repeat(TargetCard::MAX_PURPOSE_BYTES - 1).as_str())
+    );
+    assert!(TargetCard::purpose_is_valid(
+        cut.purpose.as_deref().expect("cut")
+    ));
+
+    for blank in [None, Some(""), Some("   "), Some("\n\t"), Some("\u{0}")] {
+        let none = TargetCard::new(target(), "Media").with_purpose(blank);
+        assert_eq!(none.purpose, None, "{blank:?}");
+    }
+
+    // Leading spaces do not consume the byte budget, and Unicode line/paragraph
+    // separators are replaced with spaces.
+    let padded = format!("{}Keep\u{2028}this\u{2029}line", " ".repeat(300));
+    let sanitized = TargetCard::new(target(), "Media").with_purpose(Some(&padded));
+    assert_eq!(sanitized.purpose.as_deref(), Some("Keep this line"));
+    assert!(TargetCard::purpose_is_valid(
+        sanitized.purpose.as_deref().expect("sanitized")
+    ));
+
+    assert!(!TargetCard::purpose_is_valid(""));
+    assert!(!TargetCard::purpose_is_valid("   "));
+    assert!(!TargetCard::purpose_is_valid("a\u{2028}b"));
+    assert!(!TargetCard::purpose_is_valid("a\u{2029}b"));
+}

@@ -88,6 +88,20 @@ impl LocalHost {
         Ok(agents)
     }
 
+    /// The Host's current main (primary) agent, or `None` while the Host has no
+    /// agent yet.
+    ///
+    /// # Errors
+    /// Returns catalog storage or corruption errors.
+    pub async fn main_agent(&self) -> Result<Option<AgentId>, LocalHostError> {
+        let database = self.config.database.clone();
+        tokio::task::spawn_blocking(move || {
+            let connection = catalog::open_verified(&database)?;
+            Ok(super::definition::main_agent(&connection)?)
+        })
+        .await?
+    }
+
     /// Opens one agent's Host-owned workspace, separate from a surface's own
     /// workspace. Scheduled runs and headless surfaces use it so one agent's
     /// files never mix with another's.

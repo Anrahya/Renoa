@@ -71,6 +71,7 @@ fn validate_targets(targets: Vec<TargetCard>) -> Result<Vec<TargetCard>, Control
         )));
     }
     let mut seen = BTreeSet::new();
+    let mut saw_primary = false;
     for card in &targets {
         let target = card.target.as_str();
         if !TargetCard::label_is_valid(target) {
@@ -84,6 +85,22 @@ fn validate_targets(targets: Vec<TargetCard>) -> Result<Vec<TargetCard>, Control
                 "the name of target `{target}` must be 1 to {} bytes without control characters",
                 TargetCard::MAX_LABEL_BYTES
             )));
+        }
+        if let Some(purpose) = &card.purpose
+            && !TargetCard::purpose_is_valid(purpose)
+        {
+            return Err(ControlError::invalid(format!(
+                "the purpose of target `{target}` must be non-blank, at most {} bytes, and single-line without control characters",
+                TargetCard::MAX_PURPOSE_BYTES
+            )));
+        }
+        if card.primary {
+            if saw_primary {
+                return Err(ControlError::invalid(
+                    "a node may advertise at most one primary target",
+                ));
+            }
+            saw_primary = true;
         }
         if !seen.insert(target) {
             return Err(ControlError::invalid(format!(
@@ -163,6 +180,8 @@ pub(crate) async fn list_targets(
                 node_id,
                 target: card.target,
                 name: card.name,
+                purpose: card.purpose,
+                primary: card.primary,
             })
         })
         .collect::<Vec<_>>();

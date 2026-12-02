@@ -94,7 +94,7 @@ impl RunningTasks {
 fn may_steer(running: &CommandEnvelope, steer: &CommandEnvelope) -> bool {
     let person = |command: &CommandEnvelope| match origin::speaker(command) {
         Speaker::Principal(person) => Some(person),
-        Speaker::Unidentified | Speaker::Guest => None,
+        Speaker::PeerAgent { .. } | Speaker::Unidentified | Speaker::Guest => None,
     };
     steer.input.steer()
         && person(steer).is_some()
@@ -298,6 +298,7 @@ mod tests {
             from_command: CommandId::new(),
             from: TargetRef::new("agent:other"),
             name: "Other".to_owned(),
+            primary: false,
             depth: 1,
             kind: AgentMessageKind::Request,
         });

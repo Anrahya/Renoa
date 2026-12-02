@@ -192,15 +192,20 @@ These decisions define RCP and are not ordinary implementation details:
     passkey origin in deployment configuration.
 27. An agent may message another agent of the same owner through RCP. The
     sending node names the command its agent is executing; the coordinator
-    derives who is speaking from that command, never from the request, and
-    only for a command bound to the requesting node. The message becomes an
+    derives who is speaking (including its name and whether it is its Host's
+    primary agent from its advertised `TargetCard`) from that command, never
+    from the request, and only for a command bound to the requesting node.
+    `TargetCard` and `TargetSummary` may also carry a short single-line
+    `purpose` summary alongside `name` and `primary`. The message becomes an
     ordinary command, carrying its origin, in the owner's conversation with the
     receiving agent: the task every app of the owner opens for that agent,
     which the coordinator opens in the same transaction when no app has yet.
-    The receiving agent answers with that conversation in context, so its
-    answer can draw on what the owner said there; only agents of the same
-    owner can message it. The owner sees the message there under the sender's
-    name. The answer is
+    The receiving agent answers with that conversation and the owner's shared
+    context in scope (preserving prompt-cache stability while keeping the
+    sender's `AgentOrigin` distinct from direct human input), so its answer can
+    draw on what the owner said there; only agents of the same owner can
+    message it. The owner sees the message there under the sender's name. The
+    answer is
     admitted in the asker's task by the transaction that records the end of the
     message's execution, so a retried batch cannot answer twice and a lost
     connection cannot lose it. Only a message continues an exchange; an answer

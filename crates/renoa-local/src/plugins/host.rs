@@ -116,7 +116,11 @@ impl HostPluginId {
                 owner::share::STOP,
             ],
             Self::Automations => &[crate::capabilities::FOLLOW_UP],
-            Self::Memory | Self::Agents | Self::Skills | Self::Git | Self::Time => &[],
+            Self::Agents => &[
+                crate::capabilities::AGENT_ROSTER,
+                crate::capabilities::MESSAGE_AGENT,
+            ],
+            Self::Memory | Self::Skills | Self::Git | Self::Time => &[],
         }
     }
     pub(crate) fn owner(tool: &str) -> Option<Self> {

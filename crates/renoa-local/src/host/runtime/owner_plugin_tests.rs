@@ -242,7 +242,8 @@ async fn an_ask_ends_the_turn_and_the_owners_next_message_answers_it() {
     let root = directory.path();
     let host = host(root);
     let (_, session) = renoa(&host, root).await;
-    let owner = Speaker::Principal(Uuid::new_v4());
+    let owner_id = Uuid::new_v4();
+    let owner = Speaker::Principal(owner_id);
 
     assert_eq!(
         turn(&session, owner, "ask").await,
@@ -259,7 +260,15 @@ async fn an_ask_ends_the_turn_and_the_owners_next_message_answers_it() {
     assert_eq!(asked.subject_id, session.id().to_string());
 
     say(&session, Speaker::Guest, "Maybe later").await;
-    say(&session, Speaker::Unidentified, "From another agent").await;
+    say(&session, Speaker::Unidentified, "From unidentified surface").await;
+    say(
+        &session,
+        Speaker::PeerAgent {
+            principal: owner_id,
+        },
+        "Reply from another agent",
+    )
+    .await;
     assert!(
         !items(root).await[0].done,
         "a guest's or another agent's message is no answer"

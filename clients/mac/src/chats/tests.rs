@@ -75,6 +75,8 @@ fn agent(node_id: NodeId, name: &str) -> TargetSummary {
         node_id,
         target: TargetRef::new(name.to_lowercase()),
         name: name.to_owned(),
+        purpose: None,
+        primary: false,
     }
 }
 
@@ -91,6 +93,8 @@ fn the_chats_follow_the_first_agent_show_its_turn_and_send_what_the_owner_types(
             node_id,
             target: TargetRef::new("renoa"),
             name: "Renoa".to_owned(),
+            purpose: None,
+            primary: false,
         }]))
         .unwrap();
     cx.run_until_parked();
@@ -356,6 +360,8 @@ fn each_agent_wears_its_look_and_the_main_agent_is_marked(cx: &mut TestAppContex
         node_id,
         target: TargetRef::new(format!("agent:{id}")),
         name: name.to_owned(),
+        purpose: None,
+        primary: false,
     };
     let (ada, bo) = (listed(ADA, "Ada"), listed(BO, "Bo"));
     updates
@@ -500,6 +506,8 @@ fn an_agents_page_opens_from_its_chat_and_leads_to_its_chat_and_the_apps(cx: &mu
                 node_id,
                 target: TargetRef::new(chef.clone()),
                 name: "Chef".to_owned(),
+                purpose: None,
+                primary: false,
             },
         ]))
         .unwrap();
@@ -621,6 +629,8 @@ fn each_key_settings_lists_does_what_it_says(cx: &mut TestAppContext) {
                 node_id,
                 target: TargetRef::new(chef.clone()),
                 name: "Chef".to_owned(),
+                purpose: None,
+                primary: false,
             },
             agent(node_id, "Cook"),
         ]))
@@ -907,6 +917,8 @@ fn the_main_agent_is_pinned_first_even_when_listed_last(cx: &mut TestAppContext)
         node_id,
         target: TargetRef::new(format!("agent:{id}")),
         name: name.to_owned(),
+        purpose: None,
+        primary: false,
     };
     updates
         .send(Update::Agents(vec![

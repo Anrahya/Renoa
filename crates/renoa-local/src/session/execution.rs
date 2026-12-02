@@ -293,7 +293,7 @@ impl LocalSession {
     /// satisfies `keep`, walking backwards from the newest operation.
     pub(crate) fn previous_observed_matching<E>(
         &self,
-        mut keep: impl FnMut(CommandId) -> Result<bool, E>,
+        mut keep: impl FnMut(CommandId, &AgentCommand) -> Result<bool, E>,
     ) -> Result<Result<Option<i64>, E>, LocalSessionError> {
         let snapshot = self.kernel.inspect(self.session_id)?;
         for operation in snapshot.operations.iter().rev() {
@@ -301,7 +301,7 @@ impl LocalSession {
             let Some(observed_at) = command.observed_at_unix_ms() else {
                 continue;
             };
-            match keep(operation.command_id) {
+            match keep(operation.command_id, &command) {
                 Ok(true) => return Ok(Ok(Some(observed_at))),
                 Ok(false) => {}
                 Err(error) => return Ok(Err(error)),

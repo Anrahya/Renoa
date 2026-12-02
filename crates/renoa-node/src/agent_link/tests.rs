@@ -14,6 +14,8 @@ fn summary(node: u128, target: &TargetRef, name: &str) -> TargetSummary {
         node_id: NodeId::from_uuid(Uuid::from_u128(node)),
         target: target.clone(),
         name: name.to_owned(),
+        purpose: None,
+        primary: false,
     }
 }
 
@@ -23,6 +25,8 @@ fn message(route: &str) -> PeerMessage {
         message_id: Uuid::from_u128(8),
         to: PeerAgent {
             name: "Research".to_owned(),
+            purpose: None,
+            primary: false,
             route: route.to_owned(),
         },
         text: "Summarise.".to_owned(),
@@ -64,7 +68,7 @@ async fn a_request_with_no_session_fails_at_once_and_nothing_waits_for_the_next(
 }
 
 #[tokio::test]
-async fn the_roster_leaves_out_the_asking_agent_and_is_ordered_by_name() {
+async fn the_roster_leaves_out_the_asking_agent_and_carries_metadata() {
     let link = Arc::new(AgentLink::default());
     let mut session = link.open();
     let own = AgentId::new();
@@ -81,6 +85,11 @@ async fn the_roster_leaves_out_the_asking_agent_and_is_ordered_by_name() {
             Answer::Targets(vec![
                 summary(1, &agent_targets::target(own), "Desk"),
                 summary(2, &TargetRef::new("agent:research"), "Research"),
+                TargetSummary {
+                    purpose: Some("Primary helper.".to_owned()),
+                    primary: true,
+                    ..summary(4, &TargetRef::new("agent:renoa"), "Renoa")
+                },
                 summary(3, &TargetRef::new("agent:archive"), "Archive"),
             ]),
         )
@@ -89,11 +98,15 @@ async fn the_roster_leaves_out_the_asking_agent_and_is_ordered_by_name() {
     assert_eq!(
         roster
             .iter()
-            .map(|agent| agent.name.as_str())
+            .map(|agent| (agent.name.as_str(), agent.primary, agent.purpose.as_deref()))
             .collect::<Vec<_>>(),
-        ["Archive", "Research"]
+        [
+            ("Research", false, None),
+            ("Renoa", true, Some("Primary helper.")),
+            ("Archive", false, None),
+        ]
     );
-    assert_eq!(roster[1].route, research_route());
+    assert_eq!(roster[0].route, research_route());
 }
 
 #[tokio::test]

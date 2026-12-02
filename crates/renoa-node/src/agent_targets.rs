@@ -20,15 +20,24 @@ fn agent(target: &str) -> Option<Uuid> {
 }
 
 /// The targets this node currently offers, in agent identity order, each
-/// with the name its owner gave the agent.
+/// with the name its owner gave the agent, its optional purpose summary, and
+/// whether it is this Host's primary (main) agent.
 pub(crate) async fn advertised(host: &LocalHost) -> Result<Vec<TargetCard>, NodeError> {
     let agents = host
         .list_agents()
         .await
         .map_err(|error| NodeError::Store(error.to_string()))?;
+    let main = host
+        .main_agent()
+        .await
+        .map_err(|error| NodeError::Store(error.to_string()))?;
     Ok(agents
         .into_iter()
-        .map(|agent| TargetCard::new(target(agent.id), &agent.name))
+        .map(|agent| {
+            TargetCard::new(target(agent.id), &agent.name)
+                .with_purpose(agent.operational.purpose.as_deref())
+                .with_primary(main == Some(agent.id))
+        })
         .collect())
 }
 

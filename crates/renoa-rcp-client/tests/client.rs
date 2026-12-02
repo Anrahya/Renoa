@@ -487,10 +487,10 @@ impl System {
         send(
             &mut node,
             &ClientMessage::AdvertiseTargets {
-                targets: vec![renoa_protocol::TargetCard {
-                    target: TargetRef::new(TARGET),
-                    name: "Desk".to_owned(),
-                }],
+                targets: vec![renoa_protocol::TargetCard::new(
+                    TargetRef::new(TARGET),
+                    "Desk",
+                )],
             },
         )
         .await;

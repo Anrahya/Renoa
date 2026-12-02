@@ -426,6 +426,8 @@ async fn the_main_agent_and_each_agents_purpose_and_look_are_read_until_the_host
                     node_id,
                     target: TargetRef::new(target),
                     name: "Agent".to_owned(),
+                    purpose: None,
+                    primary: false,
                 })
                 .collect(),
         })],
@@ -569,6 +571,8 @@ async fn a_host_that_never_answers_holds_up_no_message() {
                 node_id: NodeId::new(),
                 target: TargetRef::new("agent:1b4e28ba-2fa1-11d2-883f-0016d3cca427"),
                 name: "Chef".to_owned(),
+                purpose: None,
+                primary: false,
             }],
         })],
         ClientMessage::CallHost { .. } => Vec::new(),

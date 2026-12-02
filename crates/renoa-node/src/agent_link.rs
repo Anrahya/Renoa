@@ -301,21 +301,16 @@ impl AgentPeers for Peers {
         Box::pin(async move {
             let own = agent_targets::target(agent);
             match self.0.call(Call::ListTargets).await? {
-                Answer::Targets(targets) => {
-                    let mut roster = targets
-                        .into_iter()
-                        .filter(|summary| summary.target != own)
-                        .map(|summary| PeerAgent {
-                            name: summary.name,
-                            route: format!("{}/{}", summary.node_id, summary.target.as_str()),
-                        })
-                        .collect::<Vec<_>>();
-                    roster.sort_by(|left, right| {
-                        (left.name.as_str(), left.route.as_str())
-                            .cmp(&(right.name.as_str(), right.route.as_str()))
-                    });
-                    Ok(roster)
-                }
+                Answer::Targets(targets) => Ok(targets
+                    .into_iter()
+                    .filter(|summary| summary.target != own)
+                    .map(|summary| PeerAgent {
+                        name: summary.name,
+                        purpose: summary.purpose,
+                        primary: summary.primary,
+                        route: format!("{}/{}", summary.node_id, summary.target.as_str()),
+                    })
+                    .collect()),
                 Answer::Accepted | Answer::NoticeKeys(_) => Err(PeerError::Unavailable(
                     "Renoa gave an answer that was not the list of agents.".to_owned(),
                 )),

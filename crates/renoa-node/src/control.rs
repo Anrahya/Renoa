@@ -35,7 +35,7 @@ pub(crate) fn request(command: &CommandEnvelope) -> Result<Request, Refusal> {
                 "/compact takes no extra words. Send /compact on its own to summarize this conversation.",
             )),
         },
-        _ => Ok(Request::Turn),
+        Speaker::PeerAgent { .. } | Speaker::Unidentified | Speaker::Guest => Ok(Request::Turn),
     }
 }
 
@@ -106,6 +106,7 @@ mod tests {
             from_command: CommandId::new(),
             from: TargetRef::new("agent:sender"),
             name: "Sender".to_owned(),
+            primary: false,
             depth: 1,
             kind: AgentMessageKind::Request,
         });

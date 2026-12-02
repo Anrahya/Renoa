@@ -10,14 +10,15 @@ use renoa_protocol::{AgentMessageKind, AgentOrigin, Author, CommandEnvelope};
 /// The longest sender name shown; the context entry holds 256 bytes in all.
 const MAX_NAME_BYTES: usize = 100;
 
-/// Who the Host treats as speaking `command`. Another agent's message talks to
-/// no person, so it runs with every tool and no `USER.md`, never with the
-/// owner's. It runs in the owner's conversation with this agent, so the
-/// history it reads, and the answer the sender gets, can hold what the owner
-/// said there.
+/// Who the Host treats as speaking `command`. Another agent's message runs in
+/// the owner's conversation with this agent, so it shares the owner's `USER.md`,
+/// `MIND.md`, notebook, and tool list (keeping the prompt cache intact) while
+/// staying distinct from direct human input via [`Speaker::PeerAgent`].
 pub(crate) fn speaker(command: &CommandEnvelope) -> Speaker {
     match (&command.origin, command.input.author()) {
-        (Some(_), _) => Speaker::Unidentified,
+        (Some(_), _) => Speaker::PeerAgent {
+            principal: command.principal_id.as_uuid(),
+        },
         (None, Author::Principal) => Speaker::Principal(command.principal_id.as_uuid()),
         (None, Author::Guest) => Speaker::Guest,
     }
@@ -36,13 +37,22 @@ pub(crate) fn observed(command: &CommandEnvelope, observation: TurnObservation) 
 /// The `surface` context entry for a command with `origin`.
 fn surface_context(origin: &AgentOrigin) -> String {
     let name = shown(&origin.name);
+    let sender = if origin.primary {
+        format!("your owner's main agent {name}")
+    } else {
+        format!("the agent {name}")
+    };
     match origin.kind {
-        AgentMessageKind::Request => format!(
-            "Message from the agent {name}. Your answer is sent back to them automatically."
-        ),
-        AgentMessageKind::Reply => format!("Reply from the agent {name} to a message you sent."),
+        AgentMessageKind::Request => {
+            format!("Message from {sender}. Your answer is sent back to them automatically.")
+        }
+        AgentMessageKind::Reply => format!("Reply from {sender} to a message you sent."),
         AgentMessageKind::Failure => {
-            format!("The agent {name} could not answer a message you sent.")
+            if origin.primary {
+                format!("Your owner's main agent {name} could not answer a message you sent.")
+            } else {
+                format!("The agent {name} could not answer a message you sent.")
+            }
         }
     }
 }
@@ -83,11 +93,12 @@ mod tests {
 
     use super::{prompt_text, speaker, surface_context};
 
-    fn origin(kind: AgentMessageKind, name: &str) -> AgentOrigin {
+    fn origin(kind: AgentMessageKind, name: &str, primary: bool) -> AgentOrigin {
         AgentOrigin {
             from_command: CommandId::new(),
             from: TargetRef::new("agent:sender"),
             name: name.to_owned(),
+            primary,
             depth: 3,
             kind,
         }
@@ -106,18 +117,40 @@ mod tests {
 
     #[test]
     fn each_kind_names_the_sender_and_none_shows_the_depth() {
-        for (kind, expected) in [
+        for (kind, primary, expected) in [
             (
                 AgentMessageKind::Request,
+                false,
                 "Message from the agent Research.",
             ),
-            (AgentMessageKind::Reply, "Reply from the agent Research"),
+            (
+                AgentMessageKind::Reply,
+                false,
+                "Reply from the agent Research",
+            ),
             (
                 AgentMessageKind::Failure,
+                false,
                 "The agent Research could not answer",
             ),
+            (
+                AgentMessageKind::Request,
+                true,
+                "Message from your owner's main agent Renoa.",
+            ),
+            (
+                AgentMessageKind::Reply,
+                true,
+                "Reply from your owner's main agent Renoa",
+            ),
+            (
+                AgentMessageKind::Failure,
+                true,
+                "Your owner's main agent Renoa could not answer",
+            ),
         ] {
-            let shown = surface_context(&origin(kind, "Research"));
+            let sender = if primary { "Renoa" } else { "Research" };
+            let shown = surface_context(&origin(kind, sender, primary));
             assert!(shown.starts_with(expected), "{shown}");
             assert!(!shown.contains('3'), "the depth is not shown: {shown}");
         }
@@ -125,12 +158,18 @@ mod tests {
 
     #[test]
     fn a_long_name_still_fits_the_context_entry() {
-        let shown = surface_context(&origin(AgentMessageKind::Request, &"é".repeat(300)));
-        assert!(shown.len() <= 256, "{} bytes", shown.len());
+        for primary in [false, true] {
+            let shown = surface_context(&origin(
+                AgentMessageKind::Request,
+                &"é".repeat(300),
+                primary,
+            ));
+            assert!(shown.len() <= 256, "{} bytes", shown.len());
+        }
     }
 
     #[test]
-    fn an_agents_message_never_speaks_as_the_owner_or_a_guest() {
+    fn an_agents_message_keeps_principal_context_without_speaking_as_owner_or_guest() {
         let principal = PrincipalId::new();
         let mut person = command("Hello", None);
         person.principal_id = principal;
@@ -152,19 +191,28 @@ mod tests {
             AgentMessageKind::Failure,
         ] {
             let mut message = person.clone();
-            message.origin = Some(origin(kind, "Research"));
-            assert_eq!(speaker(&message), Speaker::Unidentified, "{kind:?}");
+            message.origin = Some(origin(kind, "Research", false));
+            assert_eq!(
+                speaker(&message),
+                Speaker::PeerAgent {
+                    principal: principal.as_uuid()
+                },
+                "{kind:?}"
+            );
         }
     }
 
     #[test]
     fn an_empty_answer_reads_as_one() {
-        let reply = command("", Some(origin(AgentMessageKind::Reply, "Research")));
+        let reply = command("", Some(origin(AgentMessageKind::Reply, "Research", false)));
         assert_eq!(
             prompt_text(&reply),
             "Research finished without a written answer."
         );
-        let failure = command(" ", Some(origin(AgentMessageKind::Failure, "Research")));
+        let failure = command(
+            " ",
+            Some(origin(AgentMessageKind::Failure, "Research", false)),
+        );
         assert_eq!(prompt_text(&failure), "Research gave no reason.");
         assert_eq!(prompt_text(&command("Hello", None)), "Hello");
     }

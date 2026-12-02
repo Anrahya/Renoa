@@ -238,6 +238,143 @@ impl crate::AgentPeers for NoOneElse {
 
 #[tokio::test]
 async fn messaging_tools_are_offered_only_once_a_node_attaches_peers_and_follow_the_switch() {
+    let (directory, host, agent) = peer_test_host().await;
+    let _keep = directory;
+    let offered = |host: &LocalHost| {
+        super::peer_bindings(&host.config, agent, None)
+            .iter()
+            .map(|binding| binding.tool_name().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    assert!(
+        offered(&host).is_empty(),
+        "a Host with no node offers no messaging tool"
+    );
+    let unattached = std::sync::Arc::new(
+        crate::plugins::host::HostPlugins::new(
+            host.config.database.clone(),
+            agent,
+            super::peer_bindings(&host.config, agent, None),
+        )
+        .expect("unattached Host plugins"),
+    );
+    assert!(
+        crate::plugins::host::resident::bindings(&unattached, false)
+            .iter()
+            .all(|binding| !matches!(binding.tool_name(), "agent_roster" | "message_agent")),
+        "a standalone Host without AgentPeers offers neither resident peer tool"
+    );
+
+    host.attach_agent_peers(std::sync::Arc::new(NoOneElse));
+    assert_eq!(offered(&host), ["agent_roster", "message_agent"]);
+    host.attach_agent_peers(std::sync::Arc::new(NoOneElse));
+    assert_eq!(
+        offered(&host).len(),
+        2,
+        "a later node replaces the attachment instead of adding to it"
+    );
+
+    // The owner's switch for `renoa.agents` governs both tools.
+    let plugins = crate::plugins::host::HostPlugins::new(
+        host.config.database.clone(),
+        agent,
+        super::peer_bindings(&host.config, agent, None),
+    )
+    .expect("Host plugins");
+    let found = |plugins: &crate::plugins::host::HostPlugins| {
+        plugins
+            .matches(None, "agent", false)
+            .expect("search")
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(found(&plugins), ["agent_roster", "message_agent"]);
+    crate::plugins::host::state::change(
+        &host.config.database,
+        agent,
+        crate::plugins::host::HostPluginId::Agents,
+        false,
+        "switch-off",
+    )
+    .expect("turn the Agents plugin off");
+    assert!(found(&plugins).is_empty());
+}
+
+#[tokio::test]
+async fn resident_messaging_tools_run_when_enabled_and_refuse_when_turned_off() {
+    let (_directory, host, agent) = peer_test_host().await;
+    host.attach_agent_peers(std::sync::Arc::new(NoOneElse));
+    let plugins = std::sync::Arc::new(
+        crate::plugins::host::HostPlugins::new(
+            host.config.database.clone(),
+            agent,
+            super::peer_bindings(&host.config, agent, None),
+        )
+        .expect("Host plugins"),
+    );
+    let resident = crate::plugins::host::resident::bindings(&plugins, false);
+    assert_eq!(
+        resident
+            .iter()
+            .map(renoa_agent_loop::AgentToolBinding::tool_name)
+            .collect::<Vec<_>>(),
+        ["agent_roster", "message_agent"]
+    );
+    let roster = resident
+        .into_iter()
+        .find(|binding| binding.tool_name() == "agent_roster")
+        .expect("resident agent_roster");
+    let call = || renoa_agent::ToolCall {
+        id: "direct-roster".to_owned(),
+        name: "agent_roster".to_owned(),
+        arguments: serde_json::json!({}),
+        thought_signature: None,
+        namespace: None,
+    };
+    let ok = renoa_agent::invoke_tool(
+        Some(roster.tool().as_ref()),
+        call(),
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .expect("resident agent_roster runs while renoa.agents is enabled");
+    assert!(!ok.is_error, "{ok:?}");
+
+    crate::plugins::host::state::change(
+        &host.config.database,
+        agent,
+        crate::plugins::host::HostPluginId::Agents,
+        false,
+        "switch-off",
+    )
+    .expect("turn the Agents plugin off");
+    let refused = renoa_agent::invoke_tool(
+        Some(roster.tool().as_ref()),
+        call(),
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .expect("invoke_tool returns error result when renoa.agents is turned off");
+    assert!(refused.is_error, "{refused:?}");
+    let text = refused
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            renoa_agent::ContentBlock::Text { text } => Some(text.as_str()),
+            renoa_agent::ContentBlock::Image { .. } => None,
+        })
+        .collect::<String>();
+    assert!(
+        text.contains("renoa.agents"),
+        "refusal names the disabled plugin: {text}"
+    );
+}
+
+async fn peer_test_host() -> (tempfile::TempDir, LocalHost, renoa_kernel::AgentId) {
     let directory = tempfile::tempdir().expect("fixture");
     let root = directory.path();
     fs::write(root.join("model.mjs"), "// fixture\n").expect("model");
@@ -275,49 +412,5 @@ async fn messaging_tools_are_offered_only_once_a_node_attaches_peers_and_follow_
         .await
         .expect("agent")
         .id;
-    let offered = |host: &LocalHost| {
-        super::peer_bindings(&host.config, agent, None)
-            .iter()
-            .map(|binding| binding.tool_name().to_owned())
-            .collect::<Vec<_>>()
-    };
-
-    assert!(
-        offered(&host).is_empty(),
-        "a Host with no node offers no messaging tool"
-    );
-    host.attach_agent_peers(std::sync::Arc::new(NoOneElse));
-    assert_eq!(offered(&host), ["agent_roster", "message_agent"]);
-    host.attach_agent_peers(std::sync::Arc::new(NoOneElse));
-    assert_eq!(
-        offered(&host).len(),
-        2,
-        "a later node replaces the attachment instead of adding to it"
-    );
-
-    // The owner's switch for `renoa.agents` governs both tools.
-    let plugins = crate::plugins::host::HostPlugins::new(
-        host.config.database.clone(),
-        agent,
-        super::peer_bindings(&host.config, agent, None),
-    )
-    .expect("Host plugins");
-    let found = |plugins: &crate::plugins::host::HostPlugins| {
-        plugins
-            .matches(None, "agent", false)
-            .expect("search")
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(found(&plugins), ["agent_roster", "message_agent"]);
-    crate::plugins::host::state::change(
-        &host.config.database,
-        agent,
-        crate::plugins::host::HostPluginId::Agents,
-        false,
-        "switch-off",
-    )
-    .expect("turn the Agents plugin off");
-    assert!(found(&plugins).is_empty());
+    (directory, host, agent)
 }

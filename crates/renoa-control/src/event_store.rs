@@ -29,13 +29,13 @@ pub(crate) struct ExecutionEventAdmission {
 
 impl ControlStore {
     /// Appends a batch of execution events. `replier` is the executing
-    /// agent's name, which an answer to an agent's request carries.
+    /// agent's advertised identity, which an answer to an agent's request carries.
     pub(crate) async fn append_execution_events(
         &self,
         task_id: TaskId,
         command_id: CommandId,
         events: Vec<ExecutionEvent>,
-        replier: String,
+        replier: crate::agent_replies::Replier,
     ) -> Result<ExecutionEventAdmission, ControlError> {
         let path = Arc::clone(&self.path);
         blocking(move || {

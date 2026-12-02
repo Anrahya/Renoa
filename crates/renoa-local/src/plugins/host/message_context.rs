@@ -62,7 +62,8 @@ pub(crate) fn admit(
         let added = contribution(&db, agent, speaker, plugin, observed_at_ms, previous_ms);
         add(&mut context, &mut skipped, plugin.id(), added);
         if plugin == HostPluginId::Memory
-            && let (Some(scope), Some(principal)) = (nudge_scope.as_ref(), speaker.principal())
+            && let (Some(scope), Some(principal)) =
+                (nudge_scope.as_ref(), speaker.direct_principal())
         {
             let nudges = memory::next_session_entry(
                 &db,

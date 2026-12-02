@@ -115,10 +115,12 @@ pub(crate) fn next_session_entry(
         && observed_at_ms.saturating_sub(previous) < SESSION_GAP_MS
     {
         // Only walk back when the newest operation is within the gap: an
-        // intervening scheduled reminder or automation must not reset the
-        // owner's own silence gap.
+        // intervening scheduled reminder, automation, or non-direct turn (such
+        // as a peer-agent message) must not reset the owner's own silence gap.
         let last_human_ms = kernel
-            .previous_observed_matching(|id| Ok::<_, PluginError>(!is_automation_run(db, id)?))
+            .previous_observed_matching(|id, cmd| {
+                Ok::<_, PluginError>(!cmd.is_indirect() && !is_automation_run(db, id)?)
+            })
             .map_err(|error| PluginError::Unavailable(error.to_string()))??;
         if let Some(human_ms) = last_human_ms
             && observed_at_ms.saturating_sub(human_ms) < SESSION_GAP_MS

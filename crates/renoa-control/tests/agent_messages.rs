@@ -1342,6 +1342,215 @@ async fn a_chain_is_stopped_at_the_backstop_and_the_last_answer_still_returns() 
     system.stop().await;
 }
 
+#[tokio::test]
+async fn advertised_purpose_and_primary_propagate_validate_and_replay_across_main_agent_change() {
+    let mut world = World::start().await;
+
+    // Invalid purpose (control character, whitespace-only, Unicode line separator)
+    // and multiple primary targets on one node are all refused cleanly.
+    let invalid_batches = [
+        vec![TargetCard {
+            target: TargetRef::new(DESK),
+            name: "Desk".to_owned(),
+            purpose: Some("Bad\npurpose".to_owned()),
+            primary: true,
+        }],
+        vec![TargetCard {
+            target: TargetRef::new(DESK),
+            name: "Desk".to_owned(),
+            purpose: Some("   ".to_owned()),
+            primary: false,
+        }],
+        vec![TargetCard {
+            target: TargetRef::new(DESK),
+            name: "Desk".to_owned(),
+            purpose: Some("Line\u{2028}break".to_owned()),
+            primary: false,
+        }],
+        vec![
+            TargetCard::new(TargetRef::new(DESK), "Desk").with_primary(true),
+            TargetCard::new(TargetRef::new("agent:extra"), "Extra").with_primary(true),
+        ],
+    ];
+    for targets in invalid_batches {
+        send(
+            &mut world.desk,
+            &ClientMessage::AdvertiseTargets { targets },
+        )
+        .await;
+        let ServerMessage::Error { code, .. } = receive(&mut world.desk).await else {
+            panic!("invalid advertisement must be refused");
+        };
+        assert_eq!(code, ErrorCode::InvalidMessage);
+    }
+
+    // Valid primary + purpose advertises cleanly and appears in ListTargets.
+    advertise_and_wait(
+        &mut world.desk,
+        &mut world.surface,
+        vec![
+            TargetCard::new(TargetRef::new(DESK), "Desk")
+                .with_purpose(Some("Main assistant."))
+                .with_primary(true),
+        ],
+        |summary| {
+            summary.target == TargetRef::new(DESK)
+                && summary.primary
+                && summary.purpose.as_deref() == Some("Main assistant.")
+        },
+    )
+    .await;
+
+    // Sending from Desk stamps `origin.primary = true` on the request.
+    let message_id = CommandId::new();
+    assert_eq!(
+        world
+            .message_research(world.asked, message_id, "Check status.")
+            .await,
+        ServerMessage::CommandAccepted {
+            request_id: 7,
+            command_id: message_id,
+        }
+    );
+    let ServerMessage::Execute { command, .. } = receive(&mut world.research).await else {
+        panic!("Research should receive the message");
+    };
+    assert!(
+        command.origin.as_ref().is_some_and(|origin| origin.primary),
+        "origin.primary derives from sender TargetCard"
+    );
+
+    // Changing Desk's primary flag later still allows an exact retry of `message_id` to converge.
+    advertise_and_wait(
+        &mut world.desk,
+        &mut world.surface,
+        vec![
+            TargetCard::new(TargetRef::new(DESK), "Desk")
+                .with_purpose(Some("Main assistant."))
+                .with_primary(false),
+        ],
+        |summary| summary.target == TargetRef::new(DESK) && !summary.primary,
+    )
+    .await;
+    assert_eq!(
+        world
+            .message_research(world.asked, message_id, "Check status.")
+            .await,
+        ServerMessage::CommandAccepted {
+            request_id: 7,
+            command_id: message_id,
+        },
+        "retrying the same message_id after primary changes must converge"
+    );
+
+    world.system.stop().await;
+}
+
+#[tokio::test]
+async fn primary_replier_stamps_reply_origin_and_replays_cleanly_after_primary_flip() {
+    let mut world = World::start().await;
+
+    // Mark Research as primary on its own node before it answers Desk's request.
+    advertise_and_wait(
+        &mut world.research,
+        &mut world.surface,
+        vec![TargetCard::new(TargetRef::new(RESEARCH), "Research").with_primary(true)],
+        |summary| summary.target == TargetRef::new(RESEARCH) && summary.primary,
+    )
+    .await;
+
+    let message_id = CommandId::new();
+    assert_eq!(
+        world
+            .message_research(world.asked, message_id, "Check status.")
+            .await,
+        ServerMessage::CommandAccepted {
+            request_id: 7,
+            command_id: message_id,
+        }
+    );
+    let ServerMessage::Execute { .. } = receive(&mut world.research).await else {
+        panic!("Research should receive the message");
+    };
+
+    let research_task = world.task_of(message_id);
+    acknowledge(&mut world.research, research_task, message_id).await;
+    let reply_events = transcript(
+        vec![ExecutionEventKind::AssistantMessage {
+            text: "All green.".to_owned(),
+        }],
+        ExecutionTerminal::Completed,
+    );
+    publish(
+        &mut world.research,
+        research_task,
+        message_id,
+        reply_events.clone(),
+    )
+    .await;
+    let ServerMessage::Execute { command: reply, .. } = receive(&mut world.desk).await else {
+        panic!("Desk should receive Research's reply");
+    };
+    let reply_origin = reply.origin.expect("reply origin");
+    assert_eq!(reply_origin.kind, AgentMessageKind::Reply);
+    assert_eq!(reply_origin.name, "Research");
+    assert!(
+        reply_origin.primary,
+        "reply from a primary replier stamps origin.primary = true"
+    );
+
+    // Flip Research's primary flag off and replay the exact same terminal batch.
+    advertise_and_wait(
+        &mut world.research,
+        &mut world.surface,
+        vec![TargetCard::new(TargetRef::new(RESEARCH), "Research").with_primary(false)],
+        |summary| summary.target == TargetRef::new(RESEARCH) && !summary.primary,
+    )
+    .await;
+    let desk_task = world.task_of(world.asked);
+    publish(&mut world.research, research_task, message_id, reply_events).await;
+    let desk_journal = attach_all(&mut world.surface, desk_task).await;
+    let replies: Vec<_> = desk_journal
+        .iter()
+        .filter_map(|event| match &event.kind {
+            TaskEventKind::CommandSubmitted { command } if command.origin.is_some() => {
+                Some(command)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replies.len(),
+        1,
+        "replaying terminal batch after primary flip admits no duplicate reply"
+    );
+    assert!(
+        replies[0]
+            .origin
+            .as_ref()
+            .is_some_and(|origin| origin.primary),
+        "replayed reply keeps original origin.primary = true"
+    );
+
+    world.system.stop().await;
+}
+
+async fn advertise_and_wait(
+    node: &mut Socket,
+    surface: &mut Socket,
+    targets: Vec<TargetCard>,
+    predicate: impl Fn(&TargetSummary) -> bool,
+) {
+    send(node, &ClientMessage::AdvertiseTargets { targets }).await;
+    for _ in 0..100 {
+        if list_targets(surface).await.iter().any(&predicate) {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("advertised target update did not become visible");
+}
+
 impl World {
     /// The task that holds `request`.
     fn task_of(&self, request: CommandId) -> TaskId {
@@ -1372,6 +1581,8 @@ fn card(target: &str, name: &str) -> TargetCard {
     TargetCard {
         target: TargetRef::new(target),
         name: name.to_owned(),
+        purpose: None,
+        primary: false,
     }
 }
 
