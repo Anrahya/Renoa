@@ -19,12 +19,22 @@ pub(crate) struct RuntimeRequest<'a> {
     pub(crate) definition: &'a ResolvedAgentDefinition,
     pub(crate) session_id: SessionId,
     pub(crate) command_id: Option<CommandId>,
+    /// Coordinator-backed command identity for outbound `message_agent` sends.
+    /// `None` for Host-local runs (such as heartbeat or note pass) that have no
+    /// coordinator `from_command`.
+    pub(crate) peer_command_id: Option<CommandId>,
     pub(crate) model: &'a ModelChoice,
     pub(crate) reasoning: ReasoningLevel,
     pub(crate) workspace: &'a LocalWorkspace,
     pub(crate) events: Option<Arc<dyn AgentEventSink>>,
     /// Whether the turn's tool calls run; see [`ToolAccess`].
     pub(crate) tools: ToolAccess,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TurnCommands {
+    command_id: Option<CommandId>,
+    peer_command_id: Option<CommandId>,
 }
 
 /// Resolves one agent's runtime from its stored definition.
@@ -40,6 +50,7 @@ pub(crate) async fn resolve_runtime(
         definition,
         session_id,
         command_id,
+        peer_command_id,
         model,
         reasoning,
         workspace,
@@ -47,7 +58,15 @@ pub(crate) async fn resolve_runtime(
         tools,
     } = request;
     let offered = tools.apply(offered_tool_bindings(
-        host, definition, workspace, session_id, command_id, tools,
+        host,
+        definition,
+        workspace,
+        session_id,
+        TurnCommands {
+            command_id,
+            peer_command_id,
+        },
+        tools,
     )?);
     let (extension_tools, code_mode) = bind_code_mode(host, offered)?;
     let skills = host.skill_store.clone();
@@ -86,7 +105,7 @@ pub(crate) fn synthetic_activity_tools_for_definition(
         definition,
         workspace,
         session_id,
-        None,
+        TurnCommands::default(),
         ToolAccess::Refused,
     )?;
     let (extension_tools, _) = bind_code_mode(host, offered)?;
@@ -160,15 +179,15 @@ fn offered_tool_bindings(
     definition: &ResolvedAgentDefinition,
     workspace: &LocalWorkspace,
     session_id: SessionId,
-    command_id: Option<CommandId>,
+    commands: TurnCommands,
     access: ToolAccess,
 ) -> Result<Vec<AgentToolBinding>, LocalHostError> {
-    protocol_bindings(
+    protocol_bindings_with_commands(
         host,
         definition,
         workspace.root(),
         session_id,
-        command_id,
+        commands,
         access,
         workspace
             .kernel_tool_bindings()
@@ -195,6 +214,7 @@ fn peer_bindings(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn protocol_bindings(
     host: &Arc<HostConfig>,
     definition: &ResolvedAgentDefinition,
@@ -204,6 +224,30 @@ pub(crate) fn protocol_bindings(
     access: ToolAccess,
     git: Vec<AgentToolBinding>,
 ) -> Result<Vec<AgentToolBinding>, LocalHostError> {
+    protocol_bindings_with_commands(
+        host,
+        definition,
+        workspace,
+        session_id,
+        TurnCommands {
+            command_id,
+            peer_command_id: command_id,
+        },
+        access,
+        git,
+    )
+}
+
+fn protocol_bindings_with_commands(
+    host: &Arc<HostConfig>,
+    definition: &ResolvedAgentDefinition,
+    workspace: &std::path::Path,
+    session_id: SessionId,
+    commands: TurnCommands,
+    access: ToolAccess,
+    git: Vec<AgentToolBinding>,
+) -> Result<Vec<AgentToolBinding>, LocalHostError> {
+    let command_id = commands.command_id;
     let agent = definition.agent_id();
     let mut controls = Vec::new();
     if let Some(binding) = definition.document_binding() {
@@ -218,7 +262,7 @@ pub(crate) fn protocol_bindings(
     controls.extend(super::automations::bindings(
         host, agent, session_id, command_id,
     ));
-    controls.extend(peer_bindings(host, agent, command_id));
+    controls.extend(peer_bindings(host, agent, commands.peer_command_id));
     controls.extend(crate::plugins::host::owner::bindings(
         crate::plugins::host::owner::OwnerTurn {
             database: host.database.clone(),

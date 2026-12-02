@@ -20,6 +20,14 @@ use crate::{
     trace::TraceRun,
 };
 
+/// Conversation-scoped command identity and access resolved into a runtime.
+pub(super) struct ConversationTurn {
+    pub(super) command_id: CommandId,
+    pub(super) peer_command_id: Option<CommandId>,
+    pub(super) principal: Option<Uuid>,
+    pub(super) tools: ToolAccess,
+}
+
 impl AgentSession {
     /// The session context `command_id` resolves with when its turn talks to
     /// `principal`; a turn with no person has none.
@@ -56,32 +64,32 @@ impl AgentSession {
     /// the tools `tools` grants.
     pub(super) async fn conversation_runtime(
         &self,
-        command_id: CommandId,
-        principal: Option<Uuid>,
-        tools: ToolAccess,
+        turn: ConversationTurn,
         model: &ModelChoice,
         reasoning: crate::ReasoningLevel,
         events: Arc<dyn AgentEventSink>,
     ) -> Result<(Runtime, Vec<Skipped>), LocalHostError> {
         let workspace = LocalWorkspace::open(&self.workspace)?;
-        let (session_context, context_skipped) =
-            self.session_context(command_id, principal).await?;
+        let (session_context, context_skipped) = self
+            .session_context(turn.command_id, turn.principal)
+            .await?;
         let definition = self
             .definition()
             .await?
-            .with_principal(principal)
+            .with_principal(turn.principal)
             .with_session_context(session_context);
         let runtime = resolve_runtime(
             &self.host,
             RuntimeRequest {
                 definition: &definition,
                 session_id: renoa_kernel::SessionId::from_uuid(self.id),
-                command_id: Some(command_id),
+                command_id: Some(turn.command_id),
+                peer_command_id: turn.peer_command_id,
                 model,
                 reasoning,
                 workspace: &workspace,
                 events: Some(events),
-                tools,
+                tools: turn.tools,
             },
         )
         .await?;

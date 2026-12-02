@@ -335,7 +335,7 @@ private fun Messages(
                 items(shown.asReversed(), key = { it.id }) { message ->
                     val fresh = message.id !in old && message.id !in risen
                     SideEffect { risen += message.id }
-                    Rise(fresh) { MessageRow(message, streaming = message.id == arriving?.id, parses, onRetry, onDiscard) }
+                    Rise(fresh) { MessageRow(message, agentName = agent?.name.orEmpty(), streaming = message.id == arriving?.id, parses, onRetry, onDiscard) }
                 }
             }
         }

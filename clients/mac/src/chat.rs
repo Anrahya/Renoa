@@ -1,7 +1,7 @@
 //! The one chat the app keeps with each agent, and the lines it shows.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     time::{Duration, Instant},
 };
@@ -13,30 +13,82 @@ use renoa_protocol::{
 pub use renoa_rcp_wire::app_chat_task_id;
 use renoa_rcp_wire::{TaskEvent, TaskEventKind};
 
+/// What kind of agent-to-agent exchange a compact pill represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeKind {
+    /// This chat's agent sent a message to `peer` via `message_agent`.
+    Sent,
+    /// `peer` sent a request to this chat's agent; responses on that command
+    /// fold into [`AgentExchange::replies`] so the main chat stays quiet.
+    Received,
+    /// `peer` replied to an earlier message from this chat's agent.
+    Replied,
+    /// `peer` could not answer an earlier message from this chat's agent.
+    Failed,
+}
+
+/// One folded reply turn inside an [`AgentExchange`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExchangeTurn {
+    pub text: String,
+    pub failed: bool,
+}
+
+/// Compact summary and expandable thread of an agent-to-agent exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentExchange {
+    pub peer: String,
+    pub kind: ExchangeKind,
+    pub replies: Vec<ExchangeTurn>,
+}
+
+impl AgentExchange {
+    /// Short one-line label for the collapsed pill.
+    pub fn pill_label(&self, self_name: &str) -> String {
+        let self_name = self_name.trim();
+        match self.kind {
+            ExchangeKind::Sent => {
+                if self_name.is_empty() {
+                    format!("Messaged {}", self.peer)
+                } else {
+                    format!("{self_name} messaged {}", self.peer)
+                }
+            }
+            ExchangeKind::Received => {
+                if self_name.is_empty() {
+                    format!("{} messaged", self.peer)
+                } else {
+                    format!("{} messaged {self_name}", self.peer)
+                }
+            }
+            ExchangeKind::Replied => format!("{} replied", self.peer),
+            ExchangeKind::Failed => format!("{} couldn't answer", self.peer),
+        }
+    }
+}
+
 /// Who said a line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Speaker {
     Owner,
     /// The agent of this chat.
     Agent,
-    /// Another of the owner's agents, messaging the agent of this chat or
-    /// answering it.
-    OtherAgent {
-        name: String,
-        kind: AgentMessageKind,
-    },
+    /// A compact, expandable agent-to-agent exchange pill.
+    AgentExchange(AgentExchange),
 }
 
 impl Speaker {
-    /// The line over what another agent said, naming it.
+    /// Short heading for an agent exchange (without knowing the local chat's agent name).
+    #[cfg(test)]
     pub fn heading(&self) -> Option<String> {
-        let Self::OtherAgent { name, kind } = self else {
+        let Self::AgentExchange(exchange) = self else {
             return None;
         };
-        Some(match kind {
-            AgentMessageKind::Request => format!("Message from {name}"),
-            AgentMessageKind::Reply => format!("{name} replied"),
-            AgentMessageKind::Failure => format!("{name} couldn't answer"),
+        Some(match exchange.kind {
+            ExchangeKind::Sent => format!("Messaged {}", exchange.peer),
+            ExchangeKind::Received => format!("Message from {}", exchange.peer),
+            ExchangeKind::Replied => format!("{} replied", exchange.peer),
+            ExchangeKind::Failed => format!("{} couldn't answer", exchange.peer),
         })
     }
 }
@@ -72,6 +124,10 @@ pub struct Transcript {
     active_command: Option<CommandId>,
     latest_command: Option<CommandId>,
     terminated: HashSet<CommandId>,
+    /// Incoming `Request` commands whose replies fold into their exchange pill.
+    request_lines: HashMap<CommandId, usize>,
+    /// In-flight `message_agent` tool calls awaiting a non-error `ToolFinished`.
+    pending_sends: HashMap<(CommandId, String), (String, String)>,
     /// Until when the avatar should animate live talking lip-sync.
     speaking_until: Option<Instant>,
 }
@@ -159,12 +215,21 @@ impl Transcript {
                 }
                 // Each is new until its time says otherwise.
                 if let Some(origin) = &command.origin {
-                    // Shown even when quiet, so the agent's answer reads as one.
-                    let speaker = Speaker::OtherAgent {
-                        name: origin.name.clone(),
-                        kind: origin.kind,
+                    let kind = match origin.kind {
+                        AgentMessageKind::Request => ExchangeKind::Received,
+                        AgentMessageKind::Reply => ExchangeKind::Replied,
+                        AgentMessageKind::Failure => ExchangeKind::Failed,
                     };
+                    let speaker = Speaker::AgentExchange(AgentExchange {
+                        peer: origin.name.clone(),
+                        kind,
+                        replies: Vec::new(),
+                    });
                     self.say(speaker, text, false, None, true);
+                    if kind == ExchangeKind::Received {
+                        self.request_lines
+                            .insert(command.command_id, self.lines.len() - 1);
+                    }
                 } else if !quiet && author.is_principal() {
                     // A quiet command is not the owner speaking.
                     self.say(Speaker::Owner, text, false, None, true);
@@ -180,14 +245,20 @@ impl Transcript {
                     .rev()
                     .take_while(|line| line.at_ms.is_none())
                     .count();
-                let took = self.lines.len() - untimed..self.lines.len();
-                for (line, arrived) in self.lines[took.clone()]
-                    .iter_mut()
-                    .zip(&mut self.arrived[took.clone()])
-                {
-                    line.at_ms = at_ms;
-                    if !fresh {
-                        *arrived = None;
+                let mut changed = if untimed > 0 {
+                    Some(self.lines.len() - untimed..self.lines.len())
+                } else {
+                    None
+                };
+                if let Some(took) = changed.clone() {
+                    for (line, arrived) in self.lines[took.clone()]
+                        .iter_mut()
+                        .zip(&mut self.arrived[took])
+                    {
+                        line.at_ms = at_ms;
+                        if !fresh {
+                            *arrived = None;
+                        }
                     }
                 }
                 match &event.kind {
@@ -199,31 +270,94 @@ impl Transcript {
                     ExecutionEventKind::AssistantMessage { text } => {
                         self.active_command = Some(*command_id);
                         self.doing = None;
-                        if fresh && !text.trim().is_empty() {
-                            let ms = (1_800 + text.len() as u64 * 22).min(5_500);
-                            self.speaking_until = Some(Instant::now() + Duration::from_millis(ms));
+                        if let Some(&line_idx) = self.request_lines.get(command_id) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty()
+                                && let Some(Line {
+                                    speaker: Speaker::AgentExchange(exchange),
+                                    ..
+                                }) = self.lines.get_mut(line_idx)
+                            {
+                                exchange.replies.push(ExchangeTurn {
+                                    text: trimmed.to_owned(),
+                                    failed: false,
+                                });
+                                changed = merge_range(changed, line_idx..line_idx + 1);
+                            }
+                        } else {
+                            if fresh && !text.trim().is_empty() {
+                                let ms = (1_800 + text.len() as u64 * 22).min(5_500);
+                                self.speaking_until =
+                                    Some(Instant::now() + Duration::from_millis(ms));
+                            }
+                            self.say(Speaker::Agent, text, false, at_ms, fresh);
                         }
-                        self.say(Speaker::Agent, text, false, at_ms, fresh);
                     }
                     ExecutionEventKind::ExecutionTerminated { terminal } => {
                         self.terminated.insert(*command_id);
+                        self.pending_sends.retain(|(cmd, _), _| cmd != command_id);
+                        let request_line = self.request_lines.remove(command_id);
                         if self.active_command == Some(*command_id) {
                             self.active_command = None;
                         }
                         self.working = false;
                         self.doing = None;
                         if let ExecutionTerminal::Failed { error } = terminal {
-                            self.say(Speaker::Agent, failure_text(error), true, at_ms, fresh);
+                            let notice = failure_text(error);
+                            if let Some(line_idx) = request_line
+                                && let Some(Line {
+                                    speaker: Speaker::AgentExchange(exchange),
+                                    ..
+                                }) = self.lines.get_mut(line_idx)
+                            {
+                                exchange.replies.push(ExchangeTurn {
+                                    text: notice.to_owned(),
+                                    failed: true,
+                                });
+                                changed = merge_range(changed, line_idx..line_idx + 1);
+                            } else {
+                                self.say(Speaker::Agent, notice, true, at_ms, fresh);
+                            }
                         }
                     }
-                    ExecutionEventKind::ToolStarted { activity, .. } => {
+                    ExecutionEventKind::ToolStarted {
+                        call_id,
+                        name,
+                        arguments,
+                        activity,
+                    } => {
                         self.working = true;
                         self.active_command = Some(*command_id);
                         self.doing = activity.as_deref().and_then(normalize_activity);
+                        if name == "message_agent"
+                            && let Some((to, body)) = parse_message_agent_args(arguments)
+                        {
+                            self.pending_sends
+                                .insert((*command_id, call_id.clone()), (to, body));
+                        }
                     }
-                    ExecutionEventKind::ToolFinished { .. } => {}
+                    ExecutionEventKind::ToolFinished {
+                        call_id, is_error, ..
+                    } => {
+                        if let Some((to, body)) =
+                            self.pending_sends.remove(&(*command_id, call_id.clone()))
+                            && !*is_error
+                        {
+                            self.say(
+                                Speaker::AgentExchange(AgentExchange {
+                                    peer: to,
+                                    kind: ExchangeKind::Sent,
+                                    replies: Vec::new(),
+                                }),
+                                &body,
+                                false,
+                                at_ms,
+                                fresh,
+                            );
+                        }
+                    }
                 }
-                (!took.is_empty()).then_some(took)
+                changed
             }
         }
     }
@@ -248,7 +382,9 @@ impl Transcript {
             }
             LiveActivity::TextReset => self.doing.take().is_some(),
             LiveActivity::TextDelta { .. } => {
-                self.speaking_until = Some(Instant::now() + Duration::from_millis(1_400));
+                if !self.request_lines.contains_key(&command_id) {
+                    self.speaking_until = Some(Instant::now() + Duration::from_millis(1_400));
+                }
                 false
             }
         }
@@ -260,11 +396,11 @@ impl Transcript {
         self.speaking_until = None;
     }
 
-    /// Adds a line, unless it says nothing. Another agent's line always
-    /// shows: its heading says something even when its text is empty.
+    /// Adds a line, unless it says nothing. An agent exchange pill always
+    /// shows: its label says something even when its text is empty.
     fn say(&mut self, speaker: Speaker, text: &str, failed: bool, at_ms: Option<i64>, fresh: bool) {
         let text = text.trim();
-        if !text.is_empty() || matches!(speaker, Speaker::OtherAgent { .. }) {
+        if !text.is_empty() || matches!(speaker, Speaker::AgentExchange(_)) {
             self.lines.push(Line {
                 speaker,
                 text: text.to_owned(),
@@ -274,6 +410,26 @@ impl Transcript {
             self.arrived.push(fresh.then(Instant::now));
         }
     }
+}
+
+fn merge_range(existing: Option<Range<usize>>, added: Range<usize>) -> Option<Range<usize>> {
+    Some(match existing {
+        Some(prev) => prev.start.min(added.start)..prev.end.max(added.end),
+        None => added,
+    })
+}
+
+fn parse_message_agent_args(arguments: &serde_json::Value) -> Option<(String, String)> {
+    let to = arguments.get("to")?.as_str()?.trim();
+    if to.is_empty() {
+        return None;
+    }
+    let text = arguments
+        .get("text")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim();
+    Some((to.to_owned(), text.to_owned()))
 }
 
 /// What a failed turn shows: only a notice the model adapter words for people

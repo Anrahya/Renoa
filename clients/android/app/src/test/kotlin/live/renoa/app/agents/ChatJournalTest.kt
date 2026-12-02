@@ -12,6 +12,7 @@ import live.renoa.rcp.LiveActivity
 import live.renoa.rcp.TaskEvent
 import live.renoa.rcp.TaskEventKind
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -326,5 +327,71 @@ class ChatJournalTest {
         assertNull(chat.conversation.streaming)
         delta(0, "Retry")
         assertEquals(StreamingReply("$command-0", "Retry"), chat.conversation.streaming)
+    }
+
+    @Test
+    fun outgoingMessageAgentEmitsCompactPillOnlyOnSuccess() {
+        record(journal.submitted(command, "Ask Media Centre"))
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolStarted(
+                    callId = "bad",
+                    name = "message_agent",
+                    arguments = JsonObject(mapOf("to" to JsonPrimitive("Nobody"), "text" to JsonPrimitive("Ping"))),
+                ),
+            ),
+        )
+        record(journal.executed(command, ExecutionEventKind.ToolFinished("bad", "No agent named Nobody", isError = true)))
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolStarted(
+                    callId = "ok",
+                    name = "message_agent",
+                    arguments = JsonObject(mapOf("to" to JsonPrimitive("Media Centre"), "text" to JsonPrimitive("What's queued?"))),
+                ),
+            ),
+        )
+        record(journal.executed(command, ExecutionEventKind.ToolFinished("ok", "Sent to Media Centre.", isError = false)))
+
+        assertEquals(2, chat.conversation.messages.size)
+        val pill = chat.conversation.messages[1]
+        assertEquals(Speaker.OtherAgent, pill.speaker)
+        assertEquals("What's queued?", pill.text)
+        assertEquals(AgentExchange(peer = "Media Centre", kind = ExchangeKind.Sent), pill.exchange)
+        assertEquals("Renoa messaged Media Centre", exchangeLabel(pill.exchange!!, "Renoa"))
+    }
+
+    @Test
+    fun incomingRequestFoldsRepliesAndStaysQuietWhileIncomingReplyKeepsAgentsAnswerVisible() {
+        val req = Uuid.random()
+        record(journal.submitted(req, "Got a film?", surface = "agent", origin = AgentOrigin("Renoa", AgentMessageKind.Request)))
+        chat.live(req, LiveActivity.TextDelta(0, "Try Arrival."))
+        assertNull(chat.conversation.streaming, "peer request replies must not flash as inline drafts")
+        record(journal.said(req, "Try Arrival."))
+        record(journal.ended(req))
+
+        assertEquals(1, chat.conversation.messages.size)
+        val received = chat.conversation.messages[0]
+        assertEquals(Speaker.OtherAgent, received.speaker)
+        assertEquals("Got a film?", received.text)
+        assertEquals(
+            AgentExchange(peer = "Renoa", kind = ExchangeKind.Received, replies = listOf(ExchangeTurn("Try Arrival."))),
+            received.exchange,
+        )
+        assertEquals("Renoa messaged Media Centre", exchangeLabel(received.exchange!!, "Media Centre"))
+        assertFalse(chat.glance.unread, "background peer exchange does not raise an unread dot")
+
+        val reply = Uuid.random()
+        record(journal.submitted(reply, "Try Arrival.", surface = "agent", origin = AgentOrigin("Media Centre", AgentMessageKind.Reply)))
+        record(journal.said(reply, "Media Centre suggests Arrival tonight."))
+        record(journal.ended(reply))
+
+        assertEquals(3, chat.conversation.messages.size)
+        assertEquals("Media Centre replied", exchangeLabel(chat.conversation.messages[1].exchange!!, "Renoa"))
+        assertEquals(Speaker.Agent, chat.conversation.messages[2].speaker)
+        assertEquals("Media Centre suggests Arrival tonight.", chat.conversation.messages[2].text)
+        assertTrue(chat.glance.unread, "agent's final answer to owner raises unread")
     }
 }

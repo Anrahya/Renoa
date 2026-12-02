@@ -41,6 +41,8 @@ struct Row {
     doing: Option<String>,
     /// Shared-file links in this row whose one-time link request failed.
     failed_shares: BTreeSet<Uuid>,
+    /// Whether this row's compact agent-exchange pill is expanded to show the thread.
+    expanded: bool,
 }
 
 /// Renoa no longer knows this Mac.
@@ -77,6 +79,8 @@ pub struct Chats {
     stop_notices: HashMap<TaskId, &'static str>,
     /// Shared-file links that could not be opened, per `(task_id, row_index)`.
     failed_shares: HashMap<(TaskId, usize), BTreeSet<Uuid>>,
+    /// Compact agent-exchange pills currently expanded in place, per `(task_id, row_index)`.
+    expanded_exchanges: HashSet<(TaskId, usize)>,
     composer: Entity<InputState>,
     scroller: Entity<MessageScrollerState>,
     /// Whether the scroller's last row is the agent at work.
@@ -192,6 +196,7 @@ impl Chats {
             stopping: HashSet::new(),
             stop_notices: HashMap::new(),
             failed_shares: HashMap::new(),
+            expanded_exchanges: HashSet::new(),
             composer,
             scroller,
             shown_working: false,
@@ -324,6 +329,9 @@ impl Chats {
             .and_then(|task_id| self.failed_shares.get(&(task_id, index)))
             .cloned()
             .unwrap_or_default();
+        let expanded = self
+            .chosen_task()
+            .is_some_and(|task_id| self.expanded_exchanges.contains(&(task_id, index)));
         Row {
             line,
             before: index
@@ -333,7 +341,23 @@ impl Chats {
             live: transcript.is_some_and(|transcript| transcript.coming_in(index)),
             doing,
             failed_shares,
+            expanded,
         }
+    }
+
+    /// Toggles an agent-exchange pill open or closed and remeasures its row.
+    pub(super) fn toggle_exchange(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(task_id) = self.chosen_task() else {
+            return;
+        };
+        let key = (task_id, index);
+        if !self.expanded_exchanges.remove(&key) {
+            self.expanded_exchanges.insert(key);
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.remeasure_items(index..index + 1, cx)
+        });
+        cx.notify();
     }
 
     /// Tells the scroller what changed: rows after the old working row are

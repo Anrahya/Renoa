@@ -152,6 +152,7 @@ impl LocalHost {
                 definition,
                 session_id,
                 command_id: None,
+                peer_command_id: None,
                 model,
                 reasoning,
                 workspace: &workspace,

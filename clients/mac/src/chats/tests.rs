@@ -1099,6 +1099,86 @@ fn reply_links_open_shared_files_web_urls_show_errors_and_leave_malformed_plain(
 }
 
 #[gpui_kit::test]
+fn expanded_exchange_reply_opens_shared_file_links(cx: &mut TestAppContext) {
+    let (window, _chats, mut asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    let media = TargetRef::new("agent:media");
+    let task_id = app_chat_task_id(node_id, media.as_str());
+    let _ = updates.send(Update::Linked(true));
+    let _ = updates.send(Update::Agents(vec![TargetSummary {
+        node_id,
+        target: media,
+        name: "Media Centre".to_owned(),
+        purpose: None,
+        primary: false,
+    }]));
+    cx.run_until_parked();
+    while chat_command(&mut asked).is_ok() {}
+
+    let share_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0042);
+    let req = crate::test_events::from_agent(
+        task_id,
+        0,
+        "Renoa",
+        renoa_protocol::AgentMessageKind::Request,
+        "Send the report.",
+    );
+    let req_cmd = match &req.kind {
+        TaskEventKind::CommandSubmitted { command } => command.command_id,
+        TaskEventKind::ExecutionEvent { command_id, .. } => *command_id,
+    };
+    let reply = TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: 1,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: req_cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: ExecutionId::new(),
+                sequence: 1,
+                recorded_at_ms: 1_000,
+                kind: ExecutionEventKind::AssistantMessage {
+                    text: format!("[Report](/s/{share_id})"),
+                },
+            },
+        },
+    };
+    let _ = updates.send(Update::Events(vec![req, reply]));
+    cx.run_until_parked();
+
+    // Click the compact pill to expand the folded exchange thread, then click the shared link.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.click_at(("agent-exchange", 0usize), point(px(16.), px(10.)), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.click_at(("exchange-reply", 0usize), point(px(16.), px(10.)), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let Ok(Command::ShareLink {
+        share_id: requested,
+        answered,
+    }) = chat_command(&mut asked)
+    else {
+        panic!("clicking [Report](/s/<uuid>) inside an expanded exchange requests a share link");
+    };
+    assert_eq!(requested, share_id);
+    let expected_url = format!("https://renoa.live/s/{share_id}?ticket=one-time");
+    let _ = answered.send(Some(expected_url.clone()));
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url().as_deref(), Some(expected_url.as_str()));
+}
+
+#[gpui_kit::test]
 fn ctrl_tab_walks_only_the_chats_the_owner_opened(cx: &mut TestAppContext) {
     use gpui_kit::{InputEvent as _, Modifiers, ModifiersChangedEvent};
 
