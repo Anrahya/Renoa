@@ -66,7 +66,7 @@ async fn every_non_workspace_catalog_component_has_one_runtime_binding() {
             resolved,
             &workspace,
             renoa_kernel::SessionId::from_uuid(Uuid::new_v4()),
-            None,
+            super::TurnCommands::default(),
             crate::speaker::ToolAccess::Granted,
         )
         .expect("plugin runtime")
@@ -183,7 +183,7 @@ async fn synthetic_activity_tools_and_resolved_arcee_token_cost_match_runtime() 
         &resolved.with_principal(Some(Uuid::new_v4())),
         &workspace,
         session_id,
-        None,
+        super::TurnCommands::default(),
         crate::speaker::ToolAccess::Granted,
     )
     .expect("plugin runtime");
@@ -371,6 +371,59 @@ async fn resident_messaging_tools_run_when_enabled_and_refuse_when_turned_off() 
     assert!(
         text.contains("renoa.agents"),
         "refusal names the disabled plugin: {text}"
+    );
+}
+
+#[tokio::test]
+async fn host_local_turn_without_peer_command_refuses_message_agent_cleanly() {
+    let (directory, host, agent) = peer_test_host().await;
+    host.attach_agent_peers(std::sync::Arc::new(NoOneElse));
+    let resolved = host.resolve_definition(agent).await.expect("definition");
+    let workspace_dir = directory.path().join("workspace");
+    fs::create_dir_all(&workspace_dir).expect("workspace dir");
+    let workspace = LocalWorkspace::open(workspace_dir).expect("workspace");
+    let offered = offered_tool_bindings(
+        &host.config,
+        &resolved,
+        &workspace,
+        renoa_kernel::SessionId::from_uuid(Uuid::new_v4()),
+        super::TurnCommands {
+            command_id: Some(renoa_kernel::CommandId::new()),
+            peer_command_id: None,
+        },
+        crate::speaker::ToolAccess::Granted,
+    )
+    .expect("offered bindings");
+    let send = offered
+        .into_iter()
+        .find(|binding| binding.tool_name() == "message_agent")
+        .expect("message_agent remains in manifest for cache stability");
+    let result = renoa_agent::invoke_tool(
+        Some(send.tool().as_ref()),
+        renoa_agent::ToolCall {
+            id: "hb-send".to_owned(),
+            name: "message_agent".to_owned(),
+            arguments: serde_json::json!({ "to": "Media Centre", "text": "Ping" }),
+            thought_signature: None,
+            namespace: None,
+        },
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .expect("tool returns refusal result");
+    assert!(result.is_error, "{result:?}");
+    let text = result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            renoa_agent::ContentBlock::Text { text } => Some(text.as_str()),
+            renoa_agent::ContentBlock::Image { .. } => None,
+        })
+        .collect::<String>();
+    assert!(
+        text.contains("while you are answering a message"),
+        "host-local turn refuses cleanly without hitting coordinator: {text}"
     );
 }
 

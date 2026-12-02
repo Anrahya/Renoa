@@ -19,6 +19,17 @@ internal fun agentHeading(origin: AgentOrigin): String =
         AgentMessageKind.Failure -> "${origin.name} couldn't answer"
     }
 
+/** Short one-line label for a collapsed agent-to-agent exchange pill. */
+internal fun exchangeLabel(exchange: AgentExchange, selfName: String): String {
+    val cleanSelf = selfName.trim()
+    return when (exchange.kind) {
+        ExchangeKind.Sent -> if (cleanSelf.isEmpty()) "Messaged ${exchange.peer}" else "$cleanSelf messaged ${exchange.peer}"
+        ExchangeKind.Received -> if (cleanSelf.isEmpty()) "${exchange.peer} messaged" else "${exchange.peer} messaged $cleanSelf"
+        ExchangeKind.Replied -> "${exchange.peer} replied"
+        ExchangeKind.Failed -> "${exchange.peer} couldn't answer"
+    }
+}
+
 /**
  * The quiet line a routine's run shows as, named and never shown as its prompt, or null for any
  * other command.

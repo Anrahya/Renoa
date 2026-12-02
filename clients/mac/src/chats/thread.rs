@@ -402,12 +402,21 @@ fn row(
     .then(|| at.map(|at_ms| stamp::long(at_ms, &Local::now())))
     .flatten();
     let top_pad = prose::row_top_padding(row.before.as_ref().map(|b| &b.speaker), &line.speaker);
-    let said = match line.speaker {
+    let said = match &line.speaker {
         Speaker::Owner => prose::owner(index, &line, row.live, palette),
         Speaker::Agent => {
             prose::agent_line(index, &line, &row.failed_shares, row.live, chats, palette)
         }
-        Speaker::OtherAgent { .. } => prose::other_agent(index, &line, row.live, palette),
+        Speaker::AgentExchange(exchange) => prose::agent_exchange(
+            index,
+            &line,
+            exchange,
+            agent.name.as_ref(),
+            row.expanded,
+            row.live,
+            chats,
+            palette,
+        ),
     };
     div()
         .w_full()

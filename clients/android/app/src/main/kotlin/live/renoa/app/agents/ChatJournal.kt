@@ -1,5 +1,10 @@
 package live.renoa.app.agents
 
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import live.renoa.rcp.AgentMessageKind
 import live.renoa.rcp.Attachment
 import live.renoa.rcp.CommandInput
 import live.renoa.rcp.ExecutionEventKind
@@ -65,6 +70,12 @@ internal class ChatJournal {
 
     /** Messages in [unsent] the app stopped sending, until the owner sends them again. */
     private val notSent = HashSet<Uuid>()
+
+    /** Incoming peer `Request` commands whose replies fold into their exchange pill. */
+    private val requestIndexes = HashMap<Uuid, Int>()
+
+    /** In-flight `message_agent` tool calls awaiting a non-error `ToolFinished`. */
+    private val pendingSends = HashMap<Pair<Uuid, String>, Pair<String, String>>()
     private var draft: Draft? = null
     private var doing: String? = null
     private var seen: String? = null
@@ -80,13 +91,32 @@ internal class ChatJournal {
                 val input = kind.command.input as CommandInput.Text
                 val id = kind.command.commandId.toString()
                 val origin = kind.command.origin
-                val event = chatEvent(kind.command)
-                messages +=
-                    when {
-                        origin != null -> ChatMessage(id, Speaker.OtherAgent, input.text, from = agentHeading(origin))
-                        event != null -> ChatMessage(id, Speaker.Event, event)
-                        else -> ChatMessage(id, Speaker.Owner, input.text, attachments = input.attachments)
+                val chatEvt = chatEvent(kind.command)
+                if (origin != null) {
+                    val exchangeKind =
+                        when (origin.kind) {
+                            AgentMessageKind.Request -> ExchangeKind.Received
+                            AgentMessageKind.Reply -> ExchangeKind.Replied
+                            AgentMessageKind.Failure -> ExchangeKind.Failed
+                        }
+                    messages +=
+                        ChatMessage(
+                            id = id,
+                            speaker = Speaker.OtherAgent,
+                            text = input.text,
+                            from = agentHeading(origin),
+                            exchange = AgentExchange(peer = origin.name, kind = exchangeKind),
+                        )
+                    if (exchangeKind == ExchangeKind.Received) {
+                        requestIndexes[kind.command.commandId] = messages.lastIndex
                     }
+                } else {
+                    messages +=
+                        when {
+                            chatEvt != null -> ChatMessage(id, Speaker.Event, chatEvt)
+                            else -> ChatMessage(id, Speaker.Owner, input.text, attachments = input.attachments)
+                        }
+                }
                 latestCommand = kind.command.commandId
                 submitted += kind.command.commandId
                 doing = null
@@ -98,25 +128,70 @@ internal class ChatJournal {
                     is ExecutionEventKind.AssistantMessage -> {
                         val index = recorded[kind.commandId] ?: 0
                         recorded[kind.commandId] = index + 1
-                        messages += ChatMessage(messageId(kind.commandId, index), Speaker.Agent, activity.text)
+                        val requestIdx = requestIndexes[kind.commandId]
+                        if (requestIdx != null) {
+                            val trimmed = activity.text.trim()
+                            if (trimmed.isNotEmpty()) {
+                                appendExchangeReply(requestIdx, ExchangeTurn(trimmed, failed = false))
+                            }
+                        } else {
+                            messages += ChatMessage(messageId(kind.commandId, index), Speaker.Agent, activity.text)
+                        }
                         doing = null
                         // The record supersedes the live text it completes.
                         if (draft?.let { it.commandId == kind.commandId && it.index <= index } == true) draft = null
                     }
                     is ExecutionEventKind.ToolStarted -> {
                         doing = sanitizeActivity(activity.activity)
+                        if (activity.name == "message_agent") {
+                            parseMessageAgentArgs(activity.arguments)?.let { pendingSends[kind.commandId to activity.callId] = it }
+                        }
+                    }
+                    is ExecutionEventKind.ToolFinished -> {
+                        val pending = pendingSends.remove(kind.commandId to activity.callId)
+                        if (pending != null && !activity.isError) {
+                            val (to, body) = pending
+                            messages +=
+                                ChatMessage(
+                                    id = "${kind.commandId}-send-${activity.callId}",
+                                    speaker = Speaker.OtherAgent,
+                                    text = body,
+                                    from = "Messaged $to",
+                                    exchange = AgentExchange(peer = to, kind = ExchangeKind.Sent),
+                                )
+                        }
                     }
                     is ExecutionEventKind.ExecutionTerminated -> {
                         terminals[kind.commandId] = activity.terminal
-                        failureNotice(activity.terminal)?.let { messages += ChatMessage("${kind.commandId}-failed", Speaker.Event, it) }
+                        pendingSends.keys.removeAll { it.first == kind.commandId }
+                        val requestIdx = requestIndexes.remove(kind.commandId)
+                        failureNotice(activity.terminal)?.let { notice ->
+                            if (requestIdx != null) {
+                                appendExchangeReply(requestIdx, ExchangeTurn(notice, failed = true))
+                            } else {
+                                messages += ChatMessage("${kind.commandId}-failed", Speaker.Event, notice)
+                            }
+                        }
                         doing = null
                         if (draft?.commandId == kind.commandId) draft = null
                     }
                     ExecutionEventKind.ExecutionStarted,
-                    ExecutionEventKind.TurnStarted,
-                    is ExecutionEventKind.ToolFinished -> {}
+                    ExecutionEventKind.TurnStarted -> {}
                 }
         }
+    }
+
+    private fun appendExchangeReply(index: Int, turn: ExchangeTurn) {
+        val current = messages.getOrNull(index) ?: return
+        val exchange = current.exchange ?: return
+        messages[index] = current.copy(exchange = exchange.copy(replies = exchange.replies + turn))
+    }
+
+    private fun parseMessageAgentArgs(arguments: JsonElement): Pair<String, String>? {
+        val obj = arguments as? JsonObject ?: return null
+        val to = obj["to"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val text = obj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        return to to text
     }
 
     /**
@@ -135,6 +210,7 @@ internal class ChatJournal {
         if (activity is LiveActivity.TextReset && running.let { it == null || commandId == it }) {
             doing = null
         }
+        if (commandId in requestIndexes) return
         val current = draft?.takeIf { it.commandId == commandId }
         val first = recorded[commandId] ?: 0
         draft =

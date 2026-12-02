@@ -220,6 +220,28 @@ impl AgentSession {
         }
     }
 
+    /// Marks done the open asks made in this session before `said_at`. A
+    /// failure is reported and left: the next message closes them.
+    pub(super) async fn answer_asks(&self, command_id: CommandId, said_at: i64) {
+        let database = self.host.database.clone();
+        let session = renoa_kernel::SessionId::from_uuid(self.id);
+        let answered = tokio::task::spawn_blocking(move || {
+            crate::host::feed::answer_asks(&database, session, command_id, said_at)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|answered| answered);
+        if let Err(error) = answered {
+            renoa_telemetry::event(
+                "renoa.host",
+                "warn",
+                "owner_asks_unanswered",
+                &serde_json::json!({ "command_id": command_id, "error": error }),
+            );
+        }
+    }
+
     fn log_unrecorded(&self, recorded: Result<Result<(), PluginError>, tokio::task::JoinError>) {
         if let Err(error) = recorded.map_err(PluginError::from).flatten() {
             note_pass::unrecorded(self.id, &error);

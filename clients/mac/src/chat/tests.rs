@@ -1,62 +1,238 @@
-use renoa_protocol::{AgentMessageKind, CommandInput, ExecutionEventKind, ExecutionTerminal};
-use renoa_rcp_wire::TaskId;
+use renoa_protocol::{
+    AgentMessageKind, CommandId, CommandInput, ExecutionEvent, ExecutionEventId,
+    ExecutionEventKind, ExecutionId, ExecutionTerminal, LiveActivity,
+};
+use renoa_rcp_wire::{TaskEvent, TaskEventId, TaskEventKind, TaskId};
+use serde_json::json;
 
-use super::{Line, Speaker, Transcript};
+use super::{AgentExchange, ExchangeKind, ExchangeTurn, Line, Speaker, Transcript};
 use crate::test_events::{MINUTE_MS, executed, from_agent, said};
 
+fn executed_for(
+    task_id: TaskId,
+    command_id: CommandId,
+    sequence: u64,
+    kind: ExecutionEventKind,
+) -> TaskEvent {
+    TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: ExecutionId::new(),
+                sequence,
+                recorded_at_ms: i64::try_from(sequence).expect("a small sequence") * MINUTE_MS,
+                kind,
+            },
+        },
+    }
+}
+
+fn command_id_of(event: &TaskEvent) -> CommandId {
+    match &event.kind {
+        TaskEventKind::CommandSubmitted { command } => command.command_id,
+        TaskEventKind::ExecutionEvent { command_id, .. } => *command_id,
+    }
+}
+
 #[test]
-fn another_agents_message_and_answers_show_under_its_name() {
+fn incoming_request_folds_replies_while_incoming_reply_keeps_agents_answer_visible() {
     let task_id = TaskId::new();
     let mut transcript = Transcript::default();
-    for event in [
-        from_agent(
+
+    // 1. Incoming Request from Renoa: Media Centre's answer folds into the pill.
+    let req = from_agent(
+        task_id,
+        0,
+        "Renoa",
+        AgentMessageKind::Request,
+        "Got a film for tonight?",
+    );
+    let req_cmd = command_id_of(&req);
+    transcript.apply(&req, 0);
+    transcript.apply(
+        &executed_for(task_id, req_cmd, 1, ExecutionEventKind::TurnStarted),
+        0,
+    );
+    // Live text on a peer request does not trigger lip-sync speaking animation.
+    assert!(!transcript.apply_live(
+        req_cmd,
+        &LiveActivity::TextDelta {
+            sequence: 0,
+            text: "Try Arrival.".to_owned(),
+        }
+    ));
+    assert!(!transcript.speaking());
+    let updated = transcript.apply(
+        &executed_for(
             task_id,
-            0,
-            "Media Centre",
-            AgentMessageKind::Request,
-            "Got a film for tonight?",
-        ),
-        executed(task_id, 1, ExecutionEventKind::TurnStarted),
-        executed(
-            task_id,
+            req_cmd,
             2,
             ExecutionEventKind::AssistantMessage {
                 text: "Try Arrival.".to_owned(),
             },
         ),
-        from_agent(
+        0,
+    );
+    assert_eq!(updated, Some(0..1));
+    transcript.apply(
+        &executed_for(
             task_id,
+            req_cmd,
             3,
-            "Media Centre",
-            AgentMessageKind::Reply,
-            "Queued it.",
+            ExecutionEventKind::ExecutionTerminated {
+                terminal: ExecutionTerminal::Completed,
+            },
         ),
-        from_agent(task_id, 4, "Chef", AgentMessageKind::Failure, ""),
-    ] {
-        transcript.apply(&event, 0);
+        0,
+    );
+    assert_eq!(
+        transcript.lines().len(),
+        1,
+        "reply to a peer request folds into the exchange pill instead of cluttering chat"
+    );
+    assert_eq!(
+        transcript.lines()[0].speaker,
+        Speaker::AgentExchange(AgentExchange {
+            peer: "Renoa".to_owned(),
+            kind: ExchangeKind::Received,
+            replies: vec![ExchangeTurn {
+                text: "Try Arrival.".to_owned(),
+                failed: false,
+            }],
+        })
+    );
+    assert_eq!(transcript.lines()[0].text, "Got a film for tonight?");
+    assert_eq!(transcript.lines()[0].at_ms, Some(MINUTE_MS));
+    if let Speaker::AgentExchange(exchange) = &transcript.lines()[0].speaker {
+        assert_eq!(
+            exchange.pill_label("Media Centre"),
+            "Renoa messaged Media Centre"
+        );
     }
-    let shown = transcript
-        .lines()
-        .iter()
-        .map(|line| (line.speaker.heading(), line.text.as_str()))
-        .collect::<Vec<_>>();
+
+    // 2. Incoming Reply from Media Centre: raw reply is a pill, and this agent's
+    //    subsequent answer to the owner stays a normal visible Speaker::Agent bubble.
+    let reply = from_agent(
+        task_id,
+        4,
+        "Media Centre",
+        AgentMessageKind::Reply,
+        "Try Arrival.",
+    );
+    let reply_cmd = command_id_of(&reply);
+    transcript.apply(&reply, 0);
+    transcript.apply(
+        &executed_for(
+            task_id,
+            reply_cmd,
+            5,
+            ExecutionEventKind::AssistantMessage {
+                text: "Media Centre suggests Arrival tonight.".to_owned(),
+            },
+        ),
+        0,
+    );
+    transcript.apply(
+        &from_agent(task_id, 6, "Chef", AgentMessageKind::Failure, ""),
+        0,
+    );
+    assert_eq!(transcript.lines().len(), 4);
     assert_eq!(
-        shown,
-        [
-            (
-                Some("Message from Media Centre".to_owned()),
-                "Got a film for tonight?"
-            ),
-            (None, "Try Arrival."),
-            (Some("Media Centre replied".to_owned()), "Queued it."),
-            (Some("Chef couldn't answer".to_owned()), ""),
-        ]
+        transcript.lines()[1].speaker.heading().as_deref(),
+        Some("Media Centre replied")
+    );
+    assert_eq!(transcript.lines()[2].speaker, Speaker::Agent);
+    assert_eq!(
+        transcript.lines()[2].text,
+        "Media Centre suggests Arrival tonight."
     );
     assert_eq!(
-        transcript.lines()[0].at_ms,
-        Some(MINUTE_MS),
-        "the message takes the time the agent began answering it"
+        transcript.lines()[3].speaker.heading().as_deref(),
+        Some("Chef couldn't answer")
     );
+}
+
+#[test]
+fn outgoing_message_agent_emits_compact_pill_only_on_success() {
+    let task_id = TaskId::new();
+    let mut transcript = Transcript::default();
+    let asked = said(
+        task_id,
+        0,
+        CommandInput::from_text("Check with Media Centre"),
+    );
+    let cmd = command_id_of(&asked);
+    transcript.apply(&asked, 0);
+    // Failed call produces no pill.
+    transcript.apply(
+        &executed_for(
+            task_id,
+            cmd,
+            1,
+            ExecutionEventKind::ToolStarted {
+                call_id: "bad-send".to_owned(),
+                name: "message_agent".to_owned(),
+                arguments: json!({ "to": "Nobody", "text": "Ping?" }),
+                activity: None,
+            },
+        ),
+        0,
+    );
+    transcript.apply(
+        &executed_for(
+            task_id,
+            cmd,
+            2,
+            ExecutionEventKind::ToolFinished {
+                call_id: "bad-send".to_owned(),
+                output: "No agent named \"Nobody\"".to_owned(),
+                is_error: true,
+            },
+        ),
+        0,
+    );
+    // Successful call produces one compact pill.
+    transcript.apply(
+        &executed_for(
+            task_id,
+            cmd,
+            3,
+            ExecutionEventKind::ToolStarted {
+                call_id: "good-send".to_owned(),
+                name: "message_agent".to_owned(),
+                arguments: json!({ "to": "Media Centre", "text": "What's queued tonight?" }),
+                activity: None,
+            },
+        ),
+        0,
+    );
+    transcript.apply(
+        &executed_for(
+            task_id,
+            cmd,
+            4,
+            ExecutionEventKind::ToolFinished {
+                call_id: "good-send".to_owned(),
+                output: "Sent to Media Centre.".to_owned(),
+                is_error: false,
+            },
+        ),
+        0,
+    );
+    assert_eq!(transcript.lines().len(), 2);
+    assert_eq!(transcript.lines()[0].speaker, Speaker::Owner);
+    assert_eq!(transcript.lines()[1].text, "What's queued tonight?");
+    match &transcript.lines()[1].speaker {
+        Speaker::AgentExchange(exchange) => {
+            assert_eq!(exchange.kind, ExchangeKind::Sent);
+            assert_eq!(exchange.pill_label("Renoa"), "Renoa messaged Media Centre");
+        }
+        other => panic!("expected AgentExchange pill, got {other:?}"),
+    }
 }
 
 #[test]

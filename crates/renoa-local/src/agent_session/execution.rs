@@ -366,7 +366,14 @@ impl AgentSession {
                 .await
                 .map(|runtime| (runtime, Vec::new())),
             Some((principal, tools)) => {
-                self.conversation_runtime(command_id, principal, tools, &model, reasoning, events)
+                let turn = super::context::ConversationTurn {
+                    command_id,
+                    peer_command_id: matches!(command, SessionCommand::Prompt(_))
+                        .then_some(command_id),
+                    principal,
+                    tools,
+                };
+                self.conversation_runtime(turn, &model, reasoning, events)
                     .await
             }
         };
@@ -470,27 +477,5 @@ impl AgentSession {
             self.answer_asks(command_id, said_at).await;
         }
         Ok(outcome)
-    }
-
-    /// Marks done the open asks made in this session before `said_at`. A
-    /// failure is reported and left: the next message closes them.
-    async fn answer_asks(&self, command_id: CommandId, said_at: i64) {
-        let database = self.host.database.clone();
-        let session = renoa_kernel::SessionId::from_uuid(self.id);
-        let answered = tokio::task::spawn_blocking(move || {
-            crate::host::feed::answer_asks(&database, session, command_id, said_at)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|answered| answered);
-        if let Err(error) = answered {
-            renoa_telemetry::event(
-                "renoa.host",
-                "warn",
-                "owner_asks_unanswered",
-                &serde_json::json!({ "command_id": command_id, "error": error }),
-            );
-        }
     }
 }

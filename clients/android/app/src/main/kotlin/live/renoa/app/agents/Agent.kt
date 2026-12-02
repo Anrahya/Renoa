@@ -82,6 +82,30 @@ enum class Speaker {
     OtherAgent,
 }
 
+enum class ExchangeKind {
+    /** This chat's agent sent a message to [AgentExchange.peer] via `message_agent`. */
+    Sent,
+
+    /** [AgentExchange.peer] sent a request here; responses fold into [AgentExchange.replies]. */
+    Received,
+
+    /** [AgentExchange.peer] replied to an earlier message from this chat's agent. */
+    Replied,
+
+    /** [AgentExchange.peer] could not answer an earlier message from this chat's agent. */
+    Failed,
+}
+
+/** One folded reply turn inside an [AgentExchange]. */
+data class ExchangeTurn(val text: String, val failed: Boolean = false)
+
+/** Compact summary and expandable thread of an agent-to-agent exchange. */
+data class AgentExchange(
+    val peer: String,
+    val kind: ExchangeKind,
+    val replies: List<ExchangeTurn> = emptyList(),
+)
+
 /**
  * [notSent]: the app stopped sending the owner's message because Renoa could not take it.
  * [AgentRepository.retry] sends it again and [AgentRepository.discard] deletes it.
@@ -95,6 +119,8 @@ data class ChatMessage(
     val attachments: List<Attachment> = emptyList(),
     /** For [Speaker.OtherAgent], the line over the text that says which agent it is. */
     val from: String? = null,
+    /** For [Speaker.OtherAgent], the compact exchange pill and any folded reply turns. */
+    val exchange: AgentExchange? = null,
 )
 
 /**

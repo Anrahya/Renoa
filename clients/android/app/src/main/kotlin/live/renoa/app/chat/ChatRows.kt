@@ -5,6 +5,7 @@ package live.renoa.app.chat
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,7 +22,11 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,20 +37,26 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedRectangle
+import live.renoa.app.agents.AgentExchange
 import live.renoa.app.agents.ChatMessage
+import live.renoa.app.agents.ExchangeKind
 import live.renoa.app.agents.Speaker
+import live.renoa.app.agents.exchangeLabel
 import live.renoa.app.theme.LocalMotionClock
 import live.renoa.app.theme.LocalReducedMotion
 import live.renoa.app.theme.RenoaShapes
 import live.renoa.design.MenuItem
 import live.renoa.design.Motion
 import live.renoa.design.Palette
+import live.renoa.design.Symbol
 import live.renoa.design.ThinkingOrb
 import live.renoa.design.ThinkingOrbState
 import live.renoa.design.Type
 import live.renoa.design.bold
 import live.renoa.design.contextActions
+import live.renoa.design.medium
 import live.renoa.design.monospacedDigit
 
 /** Live activity bubble at the bottom of the chat while the agent works on its reply. */
@@ -98,6 +109,7 @@ internal fun Rise(animate: Boolean, content: @Composable () -> Unit) {
 @Composable
 internal fun MessageRow(
     message: ChatMessage,
+    agentName: String,
     streaming: Boolean,
     parses: ParsedReplies,
     onRetry: (String) -> Unit,
@@ -156,25 +168,9 @@ internal fun MessageRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-        // Another agent's words are markdown too, outlined and headed with its name, so they read
-        // as neither the owner's nor this agent's.
+        // Compact, tappable agent-to-agent exchange pill; tapping unfolds the exchange thread inline.
         Speaker.OtherAgent ->
-            Column(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 40.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(message.from.orEmpty(), style = Type.caption2.bold, color = Palette.secondary)
-                if (message.text.isNotBlank()) {
-                    Reply(
-                        message.text,
-                        parses.of(message.id, message.text),
-                        Modifier
-                            .clip(RoundedRectangle(RenoaShapes.Bubble))
-                            .border(1.dp, Palette.border, RoundedRectangle(RenoaShapes.Bubble))
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                    )
-                }
-            }
+            AgentExchangeRow(message, agentName, parses)
         // The owner's own words stay plain; an agent's reply is markdown, in its bubble.
         Speaker.Agent -> {
             // One for both, so a diagram drawn while the reply arrives stays drawn once the reply is whole.
@@ -223,6 +219,113 @@ private fun OwnerBubbleText(text: String) {
         style = Type.body,
         color = Palette.text,
     )
+}
+
+@Composable
+private fun AgentExchangeRow(message: ChatMessage, agentName: String, parses: ParsedReplies) {
+    val exchange = message.exchange
+    val label = exchange?.let { exchangeLabel(it, agentName) } ?: message.from.orEmpty()
+    val hasThread = message.text.isNotBlank() || exchange?.replies?.isNotEmpty() == true
+    val failed = exchange?.kind == ExchangeKind.Failed
+    var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
+    val tint = if (failed) Palette.danger else Palette.secondary
+    val pillModifier =
+        Modifier
+            .clip(Capsule())
+            .background(Palette.bubbleAgent)
+            .border(1.dp, if (failed) Palette.danger.copy(alpha = 0.35f) else Palette.border, Capsule())
+            .then(
+                if (hasThread) {
+                    Modifier.clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand") {
+                        expanded = !expanded
+                    }
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    val cleanSelf = agentName.trim().ifEmpty { "Agent" }
+    val openingSender =
+        when (exchange?.kind) {
+            ExchangeKind.Sent -> cleanSelf
+            ExchangeKind.Received, ExchangeKind.Replied, ExchangeKind.Failed -> exchange.peer
+            null -> message.from.orEmpty()
+        }
+
+    Column(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 40.dp).animateContentSize(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            pillModifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                label,
+                style = Type.footnote.medium,
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (hasThread) {
+                Symbol(if (expanded) "chevron.down" else "chevron.right", size = 11.dp, tint = Palette.tertiary)
+            }
+        }
+        if (expanded && hasThread) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedRectangle(RenoaShapes.Bubble))
+                    .border(1.dp, Palette.border, RoundedRectangle(RenoaShapes.Bubble))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (message.text.isNotBlank()) {
+                    ExchangeTurnBlock(
+                        id = "${message.id}-open",
+                        sender = openingSender,
+                        text = message.text,
+                        failed = failed,
+                        parses = parses,
+                    )
+                }
+                exchange?.replies?.forEachIndexed { index, turn ->
+                    ExchangeTurnBlock(
+                        id = "${message.id}-reply-$index",
+                        sender = cleanSelf,
+                        text = turn.text,
+                        failed = turn.failed,
+                        parses = parses,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExchangeTurnBlock(
+    id: String,
+    sender: String,
+    text: String,
+    failed: Boolean,
+    parses: ParsedReplies,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+            sender,
+            style = Type.caption2.bold,
+            color = if (failed) Palette.danger else Palette.secondary,
+        )
+        if (failed) {
+            Text(text, style = Type.subheadline, color = Palette.danger)
+        } else {
+            SelectionContainer {
+                Reply(text, parses.of(id, text), Modifier.fillMaxWidth())
+            }
+        }
+    }
 }
 
 private fun copyMessage(clipboard: ClipboardManager?, text: String) {
