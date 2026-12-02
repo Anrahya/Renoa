@@ -1407,3 +1407,142 @@ async fn peer_agent_turns_do_not_reset_owner_next_session_return_gap() {
         "intervening peer turn must not reset 3h human return gap: {owner_return}"
     );
 }
+
+/// A follow-up user automation + peer turn does not reset the 3-hour human
+/// gap, and promoting a secondary agent shortly after a recent human message
+/// does not fire a premature `next_session` nudge.
+#[tokio::test]
+async fn nudge_gap_survives_automation_peer_and_main_agent_promotion() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let host = host(root);
+    let owner = Uuid::new_v4();
+    let main = agent(&host, crate::presets::APP_PRESET_ID, "Renoa").await;
+    let chat = session(&host, root, main).await;
+    seed_backup_nudge(root, owner);
+
+    let base = 1_795_860_000_000_i64;
+    let peer = Speaker::PeerAgent { principal: owner };
+    let person = Speaker::Principal(owner);
+
+    // 1. Human at t=0, follow-up user automation at t=1h, peer reply at t=2h50m,
+    //    human return at t=3h10m -> 3-hour gap from t=0 is preserved.
+    let _initial = run_context_at(&chat, Uuid::new_v4(), base, person).await;
+    let auto_id = Uuid::new_v4();
+    let auto_cmd = Uuid::new_v4();
+    let auto_ms = base + 3_600_000;
+    {
+        let db = rusqlite::Connection::open(&host.config.database).expect("db");
+        db.execute(
+            "INSERT INTO host_automations
+             (id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms, origin_session_id)
+             VALUES (?1, ?2, 'Follow-up', 'ping', '{\"kind\":\"once\",\"at\":\"2026-11-29T04:00:00Z\"}', 1, 1, ?3, ?4)",
+            rusqlite::params![
+                auto_id.to_string(),
+                main.to_string(),
+                auto_ms,
+                chat.id().to_string(),
+            ],
+        )
+        .expect("insert automation");
+        db.execute(
+            "INSERT INTO host_automation_runs
+             (id, automation_id, agent_id, due_ms, admitted_at_ms, submission)
+             VALUES (?1, ?2, ?3, ?4, ?4, 'ping')",
+            rusqlite::params![
+                auto_cmd.to_string(),
+                auto_id.to_string(),
+                main.to_string(),
+                auto_ms,
+            ],
+        )
+        .expect("insert automation run");
+    }
+    let _auto = run_context_at(&chat, auto_cmd, auto_ms, person).await;
+    let _peer_reply = run_context_at(
+        &chat,
+        Uuid::new_v4(),
+        base + 2 * 3_600_000 + 50 * 60_000,
+        peer,
+    )
+    .await;
+    let returned = run_context_at(
+        &chat,
+        Uuid::new_v4(),
+        base + 3 * 3_600_000 + 10 * 60_000,
+        person,
+    )
+    .await;
+    assert!(
+        returned.contains("backup-check"),
+        "automation + peer reply must not reset 3h human gap: {returned}"
+    );
+
+    // 2. Promoting a secondary agent to main 5 minutes after a human turn
+    //    must not fire a premature next_session nudge.
+    let secondary = agent(&host, crate::presets::APP_PRESET_ID, "Secondary").await;
+    let secondary_chat = session(&host, root, secondary).await;
+    let recent_ms = base + 4 * 3_600_000;
+    let _before = run_context_at(&secondary_chat, Uuid::new_v4(), recent_ms, person).await;
+    rusqlite::Connection::open(&host.config.database)
+        .expect("db")
+        .execute(
+            "UPDATE host_main_agent SET agent_id = ?1, revision = revision + 1",
+            [secondary.to_string()],
+        )
+        .expect("promote secondary to main");
+    let after = run_context_at(
+        &secondary_chat,
+        Uuid::new_v4(),
+        recent_ms + 5 * 60_000,
+        person,
+    )
+    .await;
+    assert!(
+        !after.contains("backup-check"),
+        "promoting a secondary agent 5m after a human turn must not fire premature nudge: {after}"
+    );
+}
+
+fn seed_backup_nudge(root: &Path, owner: Uuid) {
+    let notebook = fixtures::notebook(&data(root), owner);
+    let memory = mnem::memory::Memory::create(&notebook).expect("notebook");
+    let at = |s: &str| s.parse::<jiff::civil::DateTime>().expect("datetime");
+    memory
+        .note("Renoa", "Check backup server", at("2026-11-28T10:00"))
+        .expect("note");
+    let job = memory
+        .dream_job(mnem::dream::Trigger::Compact, None, at("2026-11-28T11:00"))
+        .expect("dream job")
+        .expect("due");
+    memory
+        .apply_dream(
+            &job.id,
+            mnem::model::Answer::Reply(
+                "<reflection>Keep.</reflection>\n<mind>\n## Durable\n## Active\n\
+                 - Backup server (#0)\n## Hunches\n## Nudges\n\
+                 - backup-check | next session | - | Ask about backups | Backup (#0) | notify\n</mind>\n"
+                    .to_owned(),
+            ),
+            at("2026-11-28T11:00"),
+        )
+        .expect("apply dream");
+}
+
+async fn run_context_at(session: &AgentSession, cmd: Uuid, ms: i64, speaker: Speaker) -> String {
+    match session
+        .execute_turn_observed_with_cancellation(
+            cmd,
+            vec![ContentBlock::text("context")],
+            TurnObservation::from_unix_milliseconds(ms).expect("observation"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            speaker,
+        )
+        .await
+        .expect("turn")
+    {
+        LocalTurnOutcome::Completed { output, .. } => output,
+        other => panic!("expected completion, got {other:?}"),
+    }
+}

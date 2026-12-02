@@ -451,8 +451,12 @@ impl AgentSession {
                     )
                 })
                 .await?;
-                let command = AgentCommand::observed(content, observed_at, entries)
-                    .map_err(crate::LocalSessionError::from)?;
+                let command = if speaker.direct_principal().is_some() {
+                    AgentCommand::observed(content, observed_at, entries)
+                } else {
+                    AgentCommand::observed_indirect(content, observed_at, entries)
+                }
+                .map_err(crate::LocalSessionError::from)?;
                 (command, skipped)
             }
         };

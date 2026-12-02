@@ -33,6 +33,9 @@ pub(crate) enum Observation {
     Observed {
         observed_at_unix_ms: i64,
         context: TurnContext,
+        /// Admitted on behalf of a non-direct speaker (such as another agent)
+        /// rather than direct human input.
+        indirect: bool,
     },
     /// A prompt the Host admitted on its own behalf, not a message from
     /// anyone. Every later request shows the operation it starts as one
@@ -60,6 +63,8 @@ struct PromptCommandRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<&'a TurnContext>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    indirect: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     receipted: bool,
 }
 
@@ -78,26 +83,40 @@ struct PromptCommand {
     observed_at_unix_ms: Option<i64>,
     context: Option<TurnContext>,
     #[serde(default)]
+    indirect: bool,
+    #[serde(default)]
     receipted: bool,
 }
 
 impl PromptCommand {
     fn observation(&self) -> Result<Observation, &'static str> {
         if self.receipted {
-            return match (&self.turn_timing, self.observed_at_unix_ms, &self.context) {
-                (None, None, None) => Ok(Observation::Receipted),
-                _ => Err("a receipted prompt carries no time or context"),
+            return match (
+                &self.turn_timing,
+                self.observed_at_unix_ms,
+                &self.context,
+                self.indirect,
+            ) {
+                (None, None, None, false) => Ok(Observation::Receipted),
+                _ => Err("a receipted prompt carries no time, context, or speaker metadata"),
             };
         }
-        match (&self.turn_timing, self.observed_at_unix_ms, &self.context) {
-            (None, None, None) => Ok(Observation::Unobserved),
-            (Some(timing), None, None) => Ok(Observation::Timed(timing.clone())),
-            (None, Some(at), context) if at >= 0 => Ok(Observation::Observed {
+        match (
+            &self.turn_timing,
+            self.observed_at_unix_ms,
+            &self.context,
+            self.indirect,
+        ) {
+            (None, None, None, false) => Ok(Observation::Unobserved),
+            (Some(timing), None, None, false) => Ok(Observation::Timed(timing.clone())),
+            (None, Some(at), context, indirect) if at >= 0 => Ok(Observation::Observed {
                 observed_at_unix_ms: at,
                 context: context.clone().unwrap_or_default(),
+                indirect,
             }),
-            (None, Some(_), _) => Err("a prompt cannot be observed before the Unix epoch"),
-            (None, None, Some(_)) => Err("turn context requires observed_at_unix_ms"),
+            (None, Some(_), _, _) => Err("a prompt cannot be observed before the Unix epoch"),
+            (None, None, Some(_), _) => Err("turn context requires observed_at_unix_ms"),
+            (_, None, None, true) => Err("indirect prompt requires observed_at_unix_ms"),
             (Some(_), ..) => Err("turn_timing cannot be combined with turn context"),
         }
     }
@@ -137,6 +156,29 @@ impl AgentCommand {
         observed_at_unix_ms: i64,
         turn_context: TurnContext,
     ) -> Result<Self, TurnContextError> {
+        Self::observed_with_speaker(content, observed_at_unix_ms, turn_context, false)
+    }
+
+    /// Creates an observed prompt admitted on behalf of a non-direct speaker
+    /// (such as another agent) rather than direct human input.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a time before the Unix epoch.
+    pub fn observed_indirect(
+        content: Vec<ContentBlock>,
+        observed_at_unix_ms: i64,
+        turn_context: TurnContext,
+    ) -> Result<Self, TurnContextError> {
+        Self::observed_with_speaker(content, observed_at_unix_ms, turn_context, true)
+    }
+
+    fn observed_with_speaker(
+        content: Vec<ContentBlock>,
+        observed_at_unix_ms: i64,
+        turn_context: TurnContext,
+        indirect: bool,
+    ) -> Result<Self, TurnContextError> {
         if observed_at_unix_ms < 0 {
             return Err(TurnContextError::BeforeUnixEpoch);
         }
@@ -146,6 +188,7 @@ impl AgentCommand {
                 observation: Observation::Observed {
                     observed_at_unix_ms,
                     context: turn_context,
+                    indirect,
                 },
             },
         })
@@ -219,6 +262,19 @@ impl AgentCommand {
         }
     }
 
+    /// Whether this prompt was admitted on behalf of a non-direct speaker
+    /// (such as another agent) rather than direct human input.
+    #[must_use]
+    pub const fn is_indirect(&self) -> bool {
+        matches!(
+            self.kind,
+            AgentCommandKind::Prompt {
+                observation: Observation::Observed { indirect: true, .. },
+                ..
+            }
+        )
+    }
+
     /// The context admitted with this prompt; empty when none was.
     #[must_use]
     pub fn context(&self) -> &[crate::ContextContribution] {
@@ -246,16 +302,18 @@ impl Serialize for AgentCommand {
                 content,
                 observation,
             } => {
-                let (turn_timing, observed_at_unix_ms, context) = match observation {
-                    Observation::Unobserved | Observation::Receipted => (None, None, None),
-                    Observation::Timed(timing) => (Some(timing), None, None),
+                let (turn_timing, observed_at_unix_ms, context, indirect) = match observation {
+                    Observation::Unobserved | Observation::Receipted => (None, None, None, false),
+                    Observation::Timed(timing) => (Some(timing), None, None, false),
                     Observation::Observed {
                         observed_at_unix_ms,
                         context,
+                        indirect,
                     } => (
                         None,
                         Some(*observed_at_unix_ms),
                         (!context.is_empty()).then_some(context),
+                        *indirect,
                     ),
                 };
                 AgentCommandRef::Prompt(PromptCommandRef {
@@ -263,6 +321,7 @@ impl Serialize for AgentCommand {
                     turn_timing,
                     observed_at_unix_ms,
                     context,
+                    indirect,
                     receipted: matches!(observation, Observation::Receipted),
                 })
                 .serialize(serializer)

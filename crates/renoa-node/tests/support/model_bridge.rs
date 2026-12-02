@@ -235,20 +235,9 @@ const AGENT_TURNS: &str = r#"} else if (prompt.startsWith("Ask ")) {
   const [, agent, question] = prompt.match(/^Ask ([^:]+): (.*)$/);
   const turn = request.messages.slice(request.messages.findLastIndex(message => message.role === "user") + 1)
     .filter(message => message.role === "tool");
-  const last = turn.at(-1);
-  // The discovery results are JSON; the message's own result is plain text.
-  const found = () => JSON.parse(last.result.content[0].text);
   stopReason = "tool_use";
   if (turn.length === 0) {
-    content = [{ type: "tool_call", id: "find-message", name: "plugin_search", arguments: { query: "message_agent" } }];
-  } else if (turn.length === 1) {
-    const match = found().tool_matches.find(tool => tool.name === "message_agent");
-    content = [{ type: "tool_call", id: "describe-message", name: "plugin_search", arguments: { references: [match.reference] } }];
-  } else if (turn.length === 2) {
-    content = [{ type: "tool_call", id: "send-message", name: "tool_execute", arguments: {
-      reference: found().tools[0].reference,
-      arguments: { to: agent, text: question }
-    } }];
+    content = [{ type: "tool_call", id: "send-message", name: "message_agent", arguments: { to: agent, text: question } }];
   } else {
     content = [{ type: "text", text: "Asked." }];
     stopReason = "stop";

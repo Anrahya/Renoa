@@ -182,13 +182,7 @@ impl Roster {
             roster = self.peers.roster(self.actor) => roster,
         }
         .map_err(|error| tool_error("Could not list the agents", error, false))?;
-        roster.sort_by(|left, right| {
-            right
-                .primary
-                .cmp(&left.primary)
-                .then_with(|| left.name.cmp(&right.name))
-                .then_with(|| left.route.cmp(&right.route))
-        });
+        sort_roster(&mut roster);
         let agents: Vec<Value> = roster
             .iter()
             .map(|agent| {
@@ -254,7 +248,7 @@ impl Message {
         })?;
         let from_command = Uuid::parse_str(&command.to_string())
             .map_err(|_| ToolError::internal("the executing command has no usable identity"))?;
-        let roster = tokio::select! {
+        let mut roster = tokio::select! {
             () = cancellation.cancelled() => return Err(cancelled("messaging")),
             roster = self.peers.roster(self.actor) => roster,
         }
@@ -265,6 +259,7 @@ impl Message {
                 false,
             )
         })?;
+        sort_roster(&mut roster);
         let target = resolve(&roster, to)?;
         let message = PeerMessage {
             from_command,
@@ -285,6 +280,16 @@ impl Message {
             target.name
         )))
     }
+}
+
+fn sort_roster(roster: &mut [PeerAgent]) {
+    roster.sort_by(|left, right| {
+        right
+            .primary
+            .cmp(&left.primary)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.route.cmp(&right.route))
+    });
 }
 
 fn resolve<'a>(roster: &'a [PeerAgent], to: &str) -> Result<&'a PeerAgent, ToolError> {

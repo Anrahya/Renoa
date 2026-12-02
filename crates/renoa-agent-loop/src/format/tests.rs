@@ -210,7 +210,29 @@ fn an_observed_prompt_has_one_validated_wire_shape() {
         json!({"content": [{"type": "text", "text": "hi"}], "observed_at_unix_ms": 5})
     );
     assert_eq!(bare.observed_at_unix_ms(), Some(5));
+    assert!(!bare.is_indirect());
     assert!(AgentCommand::observed(Vec::new(), -1, TurnContext::default()).is_err());
+
+    let indirect = AgentCommand::observed_indirect(
+        vec![ContentBlock::text("peer")],
+        10,
+        TurnContext::default(),
+    )
+    .expect("indirect observed command");
+    assert!(indirect.is_indirect());
+    let encoded_indirect = serde_json::to_value(&indirect).expect("encode indirect");
+    assert_eq!(
+        encoded_indirect,
+        json!({
+            "content": [{"type": "text", "text": "peer"}],
+            "observed_at_unix_ms": 10,
+            "indirect": true,
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<AgentCommand>(encoded_indirect).expect("decode indirect"),
+        indirect
+    );
 }
 
 #[test]
@@ -221,6 +243,9 @@ fn a_prompt_rejects_mixed_or_incomplete_observations() {
         json!({"content": [], "turn_timing": timing, "observed_at_unix_ms": 1}),
         json!({"content": [], "turn_timing": timing, "context": entry}),
         json!({"content": [], "context": entry}),
+        json!({"content": [], "indirect": true}),
+        json!({"content": [], "turn_timing": timing, "indirect": true}),
+        json!({"content": [], "receipted": true, "indirect": true}),
         json!({"content": [], "observed_at_unix_ms": -1}),
         json!({"content": [], "observed_at_unix_ms": 1, "context": []}),
     ] {

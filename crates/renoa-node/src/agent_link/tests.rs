@@ -68,7 +68,7 @@ async fn a_request_with_no_session_fails_at_once_and_nothing_waits_for_the_next(
 }
 
 #[tokio::test]
-async fn the_roster_leaves_out_the_asking_agent_and_is_ordered_by_name() {
+async fn the_roster_leaves_out_the_asking_agent_and_carries_metadata() {
     let link = Arc::new(AgentLink::default());
     let mut session = link.open();
     let own = AgentId::new();
@@ -101,12 +101,12 @@ async fn the_roster_leaves_out_the_asking_agent_and_is_ordered_by_name() {
             .map(|agent| (agent.name.as_str(), agent.primary, agent.purpose.as_deref()))
             .collect::<Vec<_>>(),
         [
+            ("Research", false, None),
             ("Renoa", true, Some("Primary helper.")),
             ("Archive", false, None),
-            ("Research", false, None),
         ]
     );
-    assert_eq!(roster[2].route, research_route());
+    assert_eq!(roster[0].route, research_route());
 }
 
 #[tokio::test]
