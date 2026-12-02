@@ -307,12 +307,17 @@ impl AgentPeers for Peers {
                         .filter(|summary| summary.target != own)
                         .map(|summary| PeerAgent {
                             name: summary.name,
+                            purpose: summary.purpose,
+                            primary: summary.primary,
                             route: format!("{}/{}", summary.node_id, summary.target.as_str()),
                         })
                         .collect::<Vec<_>>();
                     roster.sort_by(|left, right| {
-                        (left.name.as_str(), left.route.as_str())
-                            .cmp(&(right.name.as_str(), right.route.as_str()))
+                        (!left.primary, left.name.as_str(), left.route.as_str()).cmp(&(
+                            !right.primary,
+                            right.name.as_str(),
+                            right.route.as_str(),
+                        ))
                     });
                     Ok(roster)
                 }

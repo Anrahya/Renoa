@@ -1220,3 +1220,190 @@ async fn next_session_nudges_surface_on_fresh_return_and_stay_live_until_dismiss
         "intervening scheduled reminder must not reset 3h human return gap: {after_reminder}"
     );
 }
+
+/// A peer-agent turn inside a person's conversation (`Speaker::PeerAgent`)
+/// keeps the exact same system prompt prefix (`USER.md` + `MIND.md`) and tool
+/// list as a direct turn from that person (preserving the prompt cache and
+/// allowing `memory_note`), while remaining distinct from direct human input:
+/// it surfaces no `next_session` nudges and records no `host_memory_conversations`
+/// human activity.
+#[tokio::test]
+async fn peer_agent_turn_shares_owner_context_and_tools_without_human_side_effects() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let host = host(root);
+    let owner = Uuid::new_v4();
+    let main = agent(&host, crate::presets::APP_PRESET_ID, "Renoa").await;
+    let chat = session(&host, root, main).await;
+
+    let notebook = fixtures::notebook(&data(root), owner);
+    let memory = mnem::memory::Memory::create(&notebook).expect("notebook");
+    let at = |s: &str| s.parse::<jiff::civil::DateTime>().expect("datetime");
+    memory
+        .note(
+            "Renoa",
+            "Owner likes dark roast coffee",
+            at("2026-11-28T10:00"),
+        )
+        .expect("note");
+    let job = memory
+        .dream_job(mnem::dream::Trigger::Compact, None, at("2026-11-28T11:00"))
+        .expect("dream job")
+        .expect("due");
+    memory
+        .apply_dream(
+            &job.id,
+            mnem::model::Answer::Reply(
+                "<reflection>Keep.</reflection>\n<mind>\n## Durable\n- Dark roast coffee (#0)\n\
+                 ## Active\n## Hunches\n## Nudges\n\
+                 - coffee-check | next session | - | Ask about coffee beans | Dark roast (#0) | notify\n</mind>\n"
+                    .to_owned(),
+            ),
+            at("2026-11-28T11:00"),
+        )
+        .expect("apply dream");
+
+    let peer = Speaker::PeerAgent { principal: owner };
+    // 1. Peer turn sees MIND.md, keeps identical system prompt & tool manifest,
+    //    does NOT surface next_session nudges, and does NOT record human activity.
+    let peer_prompt = say(&chat, peer, "prompt").await;
+    let peer_tools = say(&chat, peer, "tools").await;
+    let peer_context = say(&chat, peer, "context").await;
+    assert!(
+        peer_prompt.contains("Dark roast coffee"),
+        "peer turn shares owner MIND.md: {peer_prompt}"
+    );
+    assert!(
+        !peer_context.contains("coffee-check"),
+        "peer turn must not surface owner next_session nudges: {peer_context}"
+    );
+    let conv_count: i64 = rusqlite::Connection::open(&host.config.database)
+        .expect("db")
+        .query_row(
+            "SELECT count(*) FROM host_memory_conversations WHERE session_id = ?1",
+            [chat.id().to_string()],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(
+        conv_count, 0,
+        "peer turn must not record human conversation activity"
+    );
+
+    // 2. Peer turn can write to the shared notebook with `memory_note`.
+    let noted = say(&chat, peer, "direct: Media Centre found 3 shows").await;
+    assert!(
+        !noted.starts_with("error: "),
+        "peer turn may write memory_note into shared notebook: {noted}"
+    );
+
+    // 3. Direct owner turn sees the exact same system prompt prefix and tool list.
+    let owner_prompt = say(&chat, Speaker::Principal(owner), "prompt").await;
+    let owner_tools = say(&chat, Speaker::Principal(owner), "tools").await;
+    assert_eq!(
+        peer_prompt, owner_prompt,
+        "system prompt must stay identical across owner and peer turns for cache stability"
+    );
+    assert_eq!(
+        peer_tools, owner_tools,
+        "tool manifest must stay identical across owner and peer turns for cache stability"
+    );
+}
+
+/// An intervening `Speaker::PeerAgent` turn neither blocks `next_session` nudges
+/// on the owner's very first direct message nor resets the 3-hour silence gap
+/// between two direct human turns.
+#[tokio::test]
+async fn peer_agent_turns_do_not_reset_owner_next_session_return_gap() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let host = host(root);
+    let owner = Uuid::new_v4();
+    let main = agent(&host, crate::presets::APP_PRESET_ID, "Renoa").await;
+    let chat = session(&host, root, main).await;
+
+    let notebook = fixtures::notebook(&data(root), owner);
+    let memory = mnem::memory::Memory::create(&notebook).expect("notebook");
+    let at = |s: &str| s.parse::<jiff::civil::DateTime>().expect("datetime");
+    memory
+        .note("Renoa", "Check backup server", at("2026-11-28T10:00"))
+        .expect("note");
+    let job = memory
+        .dream_job(mnem::dream::Trigger::Compact, None, at("2026-11-28T11:00"))
+        .expect("dream job")
+        .expect("due");
+    memory
+        .apply_dream(
+            &job.id,
+            mnem::model::Answer::Reply(
+                "<reflection>Keep.</reflection>\n<mind>\n## Durable\n## Active\n\
+                 - Backup server (#0)\n## Hunches\n## Nudges\n\
+                 - backup-check | next session | - | Ask about backups | Backup (#0) | notify\n</mind>\n"
+                    .to_owned(),
+            ),
+            at("2026-11-28T11:00"),
+        )
+        .expect("apply dream");
+
+    let say_at = |ms: i64, speaker: Speaker, text: &str| {
+        let chat = chat.clone();
+        let text = text.to_owned();
+        async move {
+            match chat
+                .execute_turn_observed_with_cancellation(
+                    Uuid::new_v4(),
+                    vec![ContentBlock::text(text)],
+                    TurnObservation::from_unix_milliseconds(ms).expect("observation"),
+                    Arc::new(Quiet),
+                    CancellationToken::new(),
+                    speaker,
+                )
+                .await
+                .expect("turn")
+            {
+                LocalTurnOutcome::Completed { output, .. } => output,
+                other => panic!("expected completion, got {other:?}"),
+            }
+        }
+    };
+
+    let t0 = 1_795_860_000_000_i64;
+    let peer = Speaker::PeerAgent { principal: owner };
+    let person = Speaker::Principal(owner);
+
+    // 1. A peer turn arrives before the owner's very first direct message.
+    let before_human = say_at(t0, peer, "context").await;
+    assert!(!before_human.contains("backup-check"), "{before_human}");
+
+    // 2. Owner arrives 5 minutes later: their first direct turn still surfaces the nudge.
+    let first_human = say_at(t0 + 5 * 60_000, person, "context").await;
+    assert!(
+        first_human.contains("backup-check"),
+        "peer turn before first direct turn must not suppress next_session nudge: {first_human}"
+    );
+
+    // 3. Intervening peer turn 2h50m after the owner's last direct turn.
+    let intervening_peer = say_at(
+        t0 + 5 * 60_000 + 2 * 3_600_000 + 50 * 60_000,
+        peer,
+        "context",
+    )
+    .await;
+    assert!(
+        !intervening_peer.contains("backup-check"),
+        "{intervening_peer}"
+    );
+
+    // 4. Owner returns 20 minutes after the peer turn (3h10m after their previous
+    //    direct message): the 3-hour human silence gap is preserved.
+    let owner_return = say_at(
+        t0 + 5 * 60_000 + 3 * 3_600_000 + 10 * 60_000,
+        person,
+        "context",
+    )
+    .await;
+    assert!(
+        owner_return.contains("backup-check"),
+        "intervening peer turn must not reset 3h human return gap: {owner_return}"
+    );
+}

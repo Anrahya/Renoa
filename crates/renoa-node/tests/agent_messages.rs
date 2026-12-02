@@ -68,11 +68,12 @@ async fn an_agent_messages_another_and_the_answer_returns_to_its_conversation() 
         let origin = reply.origin.clone().expect("origin");
         assert_eq!(origin.kind, AgentMessageKind::Reply);
         assert_eq!(origin.name, "Beta");
+        assert!(!origin.primary);
         assert_eq!(origin.from, agent_target(beta));
         assert_eq!(origin.depth, 2);
         assert_eq!(
             reply.input.text(),
-            "Count: 3. Message from the agent Alpha. Your answer is sent back to them automatically."
+            "Count: 3. Message from your owner's main agent Alpha. Your answer is sent back to them automatically."
         );
         assert!(
             execution_events(&events, reply.command_id).any(|kind| matches!(
@@ -113,6 +114,7 @@ async fn an_agent_messages_another_and_the_answer_returns_to_its_conversation() 
         assert_eq!(origin.kind, AgentMessageKind::Request);
         assert_eq!(origin.from_command, asked);
         assert_eq!(origin.name, "Alpha");
+        assert!(origin.primary, "Alpha is the Host's primary agent");
         assert_eq!(origin.from, agent_target(fixture.agent_id));
         assert_eq!(origin.depth, 1);
         assert_eq!(request.input.text(), "Count the files.");

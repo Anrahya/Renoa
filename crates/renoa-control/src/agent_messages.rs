@@ -244,7 +244,7 @@ fn admit_in(
         ));
     }
     let task_id = app_chat_task_id(message.to_node, message.to_target.as_str());
-    let command_with = |name: String| CommandEnvelope {
+    let command_with = |name: String, primary: bool| CommandEnvelope {
         command_id: message.message_id,
         principal_id,
         surface: SurfaceRef::new(AGENT_SURFACE),
@@ -256,23 +256,23 @@ fn admit_in(
             from_command: message.from_command,
             from: source.target.clone(),
             name,
+            primary,
             depth,
             kind: AgentMessageKind::Request,
         }),
     };
-    // A durable admission outranks today's availability, and a rename since,
-    // so an uncertain retry observes its original result.
+    // A durable admission outranks today's availability, and a rename or
+    // main-agent move since, so an uncertain retry observes its original result.
     // The stored task is compared by its binding, not its identity, so a
     // message admitted under an earlier derivation still converges.
     if let Some((stored, stored_task, pending)) = stored_message(transaction, message.message_id)? {
-        let stored_name = stored
-            .origin
-            .as_ref()
-            .map(|origin| origin.name.clone())
-            .unwrap_or_default();
+        let (stored_name, stored_primary) = stored.origin.as_ref().map_or_else(
+            || (String::new(), false),
+            |origin| (origin.name.clone(), origin.primary),
+        );
         let stored_task = TaskId::from_uuid(stored_task.parse().map_err(id_error)?);
         let bound = load_task(transaction, stored_task)?;
-        if stored != command_with(stored_name)
+        if stored != command_with(stored_name, stored_primary)
             || (bound.node_id, &bound.target) != (message.to_node, &message.to_target)
         {
             return Err(ControlError::conflict(
@@ -286,16 +286,16 @@ fn admit_in(
             pending,
         });
     }
-    let name = sender_cards
+    let (name, primary) = sender_cards
         .iter()
         .find(|card| card.target == source.target)
-        .map(|card| card.name.clone())
+        .map(|card| (card.name.clone(), card.primary))
         .ok_or_else(|| {
             ControlError::invalid(
                 "Renoa does not yet know this agent's name, so the message cannot say who it is from. Wait a moment and try again.",
             )
         })?;
-    let command = command_with(name);
+    let command = command_with(name, primary);
     let command_json = serde_json::to_string(&command).map_err(json_error)?;
     match destination {
         None => {

@@ -35,17 +35,24 @@ impl TargetRef {
 }
 
 /// One agent a node can execute for, as the node describes it when it
-/// advertises: the opaque target, and the name its owner sees and other
-/// agents address it by.
+/// advertises: the opaque target, the name its owner sees and other agents
+/// address it by, an optional short purpose summary, and whether it is its
+/// Host's primary (main) agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetCard {
     pub target: TargetRef,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
 }
 
 impl TargetCard {
     /// The most bytes a target or a name may have.
     pub const MAX_LABEL_BYTES: usize = 256;
+    /// The most bytes a single-line advertised purpose summary may have.
+    pub const MAX_PURPOSE_BYTES: usize = 256;
 
     /// Whether a target or name is acceptable on the wire: 1 to
     /// [`Self::MAX_LABEL_BYTES`] bytes with no control character.
@@ -56,28 +63,67 @@ impl TargetCard {
             && !label.chars().any(char::is_control)
     }
 
+    /// Whether a purpose summary is acceptable on the wire: non-blank, at most
+    /// [`Self::MAX_PURPOSE_BYTES`] bytes, with no control or line-separator
+    /// characters.
+    #[must_use]
+    pub fn purpose_is_valid(purpose: &str) -> bool {
+        !purpose.trim().is_empty()
+            && purpose.len() <= Self::MAX_PURPOSE_BYTES
+            && !purpose.chars().any(is_disallowed_line_char)
+    }
+
     /// A card for `target` named `name`, with the name made acceptable: control
     /// characters become spaces and an overlong name is cut at a character
     /// boundary. A name left blank is the target itself.
     #[must_use]
     pub fn new(target: TargetRef, name: &str) -> Self {
-        let mut name = name
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>();
-        let mut end = name.len().min(Self::MAX_LABEL_BYTES);
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        name.truncate(end);
-        let name = name.trim();
+        let name = sanitize_line(name, Self::MAX_LABEL_BYTES);
         let name = if name.is_empty() {
             target.as_str().to_owned()
         } else {
-            name.to_owned()
+            name
         };
-        Self { target, name }
+        Self {
+            target,
+            name,
+            purpose: None,
+            primary: false,
+        }
     }
+
+    /// Attaches a sanitized, bounded single-line purpose summary when non-blank.
+    #[must_use]
+    pub fn with_purpose(mut self, purpose: Option<&str>) -> Self {
+        self.purpose = purpose
+            .map(|text| sanitize_line(text, Self::MAX_PURPOSE_BYTES))
+            .filter(|text| !text.is_empty());
+        self
+    }
+
+    /// Marks whether this target is the owner's primary (main) agent on its Host.
+    #[must_use]
+    pub const fn with_primary(mut self, primary: bool) -> Self {
+        self.primary = primary;
+        self
+    }
+}
+
+fn is_disallowed_line_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+fn sanitize_line(value: &str, max_bytes: usize) -> String {
+    let cleaned = value
+        .chars()
+        .map(|c| if is_disallowed_line_char(c) { ' ' } else { c })
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    let mut end = trimmed.len().min(max_bytes);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +277,10 @@ pub struct AgentOrigin {
     pub from: TargetRef,
     /// The sending agent's name when the coordinator admitted the command.
     pub name: String,
+    /// Whether the sending agent was its Host's primary (main) agent when the
+    /// coordinator admitted the command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
     /// Agent-to-agent steps since a command no agent caused.
     pub depth: u32,
     pub kind: AgentMessageKind,

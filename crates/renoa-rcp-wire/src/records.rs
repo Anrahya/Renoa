@@ -76,6 +76,10 @@ pub struct TargetSummary {
     pub node_id: NodeId,
     pub target: TargetRef,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

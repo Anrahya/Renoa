@@ -52,6 +52,8 @@ impl AgentPeers for Fake {
 fn peer(name: &str) -> PeerAgent {
     PeerAgent {
         name: name.to_owned(),
+        purpose: None,
+        primary: false,
         route: format!("secret-route-for-{name}"),
     }
 }
@@ -138,6 +140,10 @@ fn both_tools_are_small_and_belong_to_the_agents_plugin() {
             HostPluginId::owner(name),
             Some(HostPluginId::Agents),
             "{name} is governed by the Agents switch"
+        );
+        assert!(
+            HostPluginId::Agents.resident_tools(true).contains(&name),
+            "{name} is resident when peers are attached"
         );
     }
 }
@@ -488,4 +494,46 @@ async fn the_roster_lists_names_only_and_takes_no_fields() {
             .contains("`agent` is not a field of agent_roster")
     );
     assert!(error.to_string().contains("A correct call is {}"));
+}
+
+#[tokio::test]
+async fn the_roster_includes_primary_and_purpose_when_present() {
+    // Pass unsorted input (primary last) to prove `Roster` itself enforces
+    // primary-first, then alphabetical ordering.
+    let peers = Arc::new(Fake {
+        roster: vec![
+            peer("Rando"),
+            PeerAgent {
+                name: "Media Centre".to_owned(),
+                purpose: Some("Tracks films and shows.".to_owned()),
+                primary: false,
+                route: "secret-route-media".to_owned(),
+            },
+            PeerAgent {
+                name: "Renoa".to_owned(),
+                purpose: Some("Primary assistant.".to_owned()),
+                primary: true,
+                route: "secret-route-renoa".to_owned(),
+            },
+        ],
+        send: Ok(()),
+        hang: false,
+        sent: Mutex::new(Vec::new()),
+    });
+    let listed = roster_tool(&peers)
+        .run(call("call", json!({})), CancellationToken::new())
+        .await
+        .expect("roster");
+    let text = output(&listed);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).expect("json"),
+        json!({
+            "agents": [
+                {"name": "Renoa", "primary": true, "purpose": "Primary assistant."},
+                {"name": "Media Centre", "purpose": "Tracks films and shows."},
+                {"name": "Rando"}
+            ]
+        })
+    );
+    assert!(!text.contains("secret-route"));
 }

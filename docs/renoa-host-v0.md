@@ -1922,22 +1922,25 @@ introduced only with a consuming execution path or invariant test.
 ### Messaging other agents
 
 `agent_roster` and `message_agent` belong to `renoa.agents`, so the owner's
-switch for that plugin governs them. The Host offers them only once a node has
-attached an `AgentPeers` port (`LocalHost::attach_agent_peers`); a Host with no
-port, such as one run without a coordinator, shows an agent neither tool. Once a
-node has attached, the tools stay offered, and while that node's coordinator
+switch for that plugin governs them. The Host offers them as resident tools
+once a node has attached an `AgentPeers` port (`LocalHost::attach_agent_peers`);
+a Host with no port, such as one run without a coordinator, shows an agent
+neither tool. Once a node has attached, the tools stay offered, check
+`renoa.agents`'s enable switch on each call, and while that node's coordinator
 link is down they fail with an error that says to try again. The port has two
 methods: the agents this agent can message now, without itself, and delivery of
 one message. The Host knows nothing of how a message travels, and an agent sees
-names, never routes.
+names (plus each agent's optional `purpose` and `primary` marker), never routes.
 
-`agent_roster` takes no fields and returns `{"agents": [{"name": ...}]}`.
-`message_agent` takes `to`, an agent's name as the roster lists it (matched
-without regard to case), and `text`. It sends and returns; the answer arrives
-later as a new message in the same conversation, so the text should say what to
-send back. Delivery needs the executing command, so the tool refuses outside a
-turn that is answering a message. The message identity derives from the command
-and the tool call, so replaying the call re-sends the same message.
+`agent_roster` takes no fields and returns
+`{"agents": [{"name": ..., "primary": true, "purpose": ...}]}` (omitting
+`primary` when false and `purpose` when unset, with the primary agent listed
+first). `message_agent` takes `to`, an agent's name as the roster lists it
+(matched without regard to case), and `text`. It sends and returns; the answer
+arrives later as a new message in the same conversation, so the text should say
+what to send back. Delivery needs the executing command, so the tool refuses
+outside a turn that is answering a message. The message identity derives from
+the command and the tool call, so replaying the call re-sends the same message.
 
 A failed call says what was wrong and whether repeating it could help. A
 refusal says that repeating the same call straight away would be refused again;

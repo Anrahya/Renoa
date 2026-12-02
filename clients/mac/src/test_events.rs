@@ -56,6 +56,7 @@ pub fn from_agent(
                     from_command: CommandId::new(),
                     from: TargetRef::new("agent:other"),
                     name: name.to_owned(),
+                    primary: false,
                     depth: 1,
                     kind,
                 }),

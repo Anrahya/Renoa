@@ -34,20 +34,36 @@ pub(crate) struct AgentReply {
     pub(crate) event: TaskEvent,
 }
 
-/// The name `node_id` advertises for `target`, or the target itself when the
-/// agent is no longer advertised.
-pub(crate) async fn name_of(
+/// The executing agent's advertised identity for a reply it produces.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Replier {
+    pub(crate) name: String,
+    pub(crate) primary: bool,
+}
+
+/// The name and primary-agent marker `node_id` advertises for `target`, or the
+/// target itself when the agent is no longer advertised.
+pub(crate) async fn replier_of(
     state: &CoordinatorState,
     node_id: NodeId,
     target: &TargetRef,
-) -> String {
+) -> Replier {
     state
         .nodes
         .lock()
         .await
         .get(&node_id)
         .and_then(|node| node.targets.iter().find(|card| &card.target == target))
-        .map_or_else(|| target.as_str().to_owned(), |card| card.name.clone())
+        .map_or_else(
+            || Replier {
+                name: target.as_str().to_owned(),
+                primary: false,
+            },
+            |card| Replier {
+                name: card.name.clone(),
+                primary: card.primary,
+            },
+        )
 }
 
 /// Publishes a committed answer and delivers it to the asker's node when that
@@ -88,7 +104,7 @@ pub(crate) fn admit_reply(
     task_id: TaskId,
     command_id: CommandId,
     appended: &[TaskEvent],
-    replier: &str,
+    replier: &Replier,
 ) -> Result<Option<AgentReply>, ControlError> {
     let Some(terminal) = appended.iter().find_map(|event| match &event.kind {
         TaskEventKind::ExecutionEvent { event, .. } => match &event.kind {
@@ -164,7 +180,8 @@ pub(crate) fn admit_reply(
         origin: Some(AgentOrigin {
             from_command: command_id,
             from: replier_target,
-            name: replier.to_owned(),
+            name: replier.name.clone(),
+            primary: replier.primary,
             depth: origin.depth.saturating_add(1),
             kind,
         }),

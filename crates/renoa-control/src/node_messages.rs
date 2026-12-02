@@ -229,9 +229,9 @@ async fn publish_execution_events(
         None
     };
     let replier = if ends {
-        crate::agent_replies::name_of(state, node_id, &task.target).await
+        crate::agent_replies::replier_of(state, node_id, &task.target).await
     } else {
-        String::new()
+        crate::agent_replies::Replier::default()
     };
     let admission = state
         .store

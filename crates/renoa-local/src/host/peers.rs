@@ -32,6 +32,10 @@ const CORRECT_CALL: &str = r#"{"to": "Research", "text": "Please summarise today
 pub struct PeerAgent {
     /// What the owner and other agents call it.
     pub name: String,
+    /// Short summary of what the agent is for, when configured on its Host.
+    pub purpose: Option<String>,
+    /// Whether this agent is the owner's primary (main) agent on its Host.
+    pub primary: bool,
     /// Where the port delivers to it. Opaque to the Host and never shown to
     /// the agent.
     pub route: String,
@@ -98,7 +102,7 @@ pub(crate) fn bindings(
                 actor,
                 spec: ToolSpec {
                     name: capabilities::AGENT_ROSTER.to_owned(),
-                    description: "List the other agents you can message with message_agent, by name. They may run on this machine or on another of your owner's machines. Only agents whose machine is on right now are listed.".to_owned(),
+                    description: "List the other agents you can message with message_agent, with each agent's name, optional purpose, and whether it is the owner's primary (main) agent. They may run on this machine or on another of your owner's machines. Only agents whose machine is on right now are listed.".to_owned(),
                     input_schema: json!({
                         "type": "object",
                         "properties": {},
@@ -173,14 +177,31 @@ impl Roster {
                 echoed(field)
             )));
         }
-        let roster = tokio::select! {
+        let mut roster = tokio::select! {
             () = cancellation.cancelled() => return Err(cancelled("listing agents")),
             roster = self.peers.roster(self.actor) => roster,
         }
         .map_err(|error| tool_error("Could not list the agents", error, false))?;
+        roster.sort_by(|left, right| {
+            right
+                .primary
+                .cmp(&left.primary)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.route.cmp(&right.route))
+        });
         let agents: Vec<Value> = roster
             .iter()
-            .map(|agent| json!({ "name": agent.name }))
+            .map(|agent| {
+                let mut entry = serde_json::Map::new();
+                entry.insert("name".to_owned(), json!(agent.name));
+                if agent.primary {
+                    entry.insert("primary".to_owned(), json!(true));
+                }
+                if let Some(purpose) = &agent.purpose {
+                    entry.insert("purpose".to_owned(), json!(purpose));
+                }
+                Value::Object(entry)
+            })
             .collect();
         Ok(text(json!({ "agents": agents }).to_string()))
     }

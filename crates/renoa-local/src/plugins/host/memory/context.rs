@@ -12,6 +12,7 @@ use jiff::{Timestamp, fmt::strtime, tz::TimeZone};
 use mnem::heartbeat::SessionNudgeInput;
 use renoa_agent_loop::ContextContribution;
 use renoa_kernel::{AgentId, CommandId};
+use rusqlite::OptionalExtension;
 use uuid::Uuid;
 
 use super::{NOTE, NUDGE, PLUGIN_ID, local_time, mind, read_only};
@@ -115,11 +116,9 @@ pub(crate) fn next_session_entry(
         && observed_at_ms.saturating_sub(previous) < SESSION_GAP_MS
     {
         // Only walk back when the newest operation is within the gap: an
-        // intervening scheduled reminder or automation must not reset the
-        // owner's own silence gap.
-        let last_human_ms = kernel
-            .previous_observed_matching(|id| Ok::<_, PluginError>(!is_automation_run(db, id)?))
-            .map_err(|error| PluginError::Unavailable(error.to_string()))??;
+        // intervening scheduled reminder, automation, or peer-agent message
+        // must not reset the owner's own silence gap.
+        let last_human_ms = last_human_observed_ms(db, kernel)?;
         if let Some(human_ms) = last_human_ms
             && observed_at_ms.saturating_sub(human_ms) < SESSION_GAP_MS
         {
@@ -151,6 +150,42 @@ pub(crate) fn next_session_entry(
     ContextContribution::plugin(NUDGE_CONTEXT_SOURCE, text)
         .map(Some)
         .map_err(|error| PluginError::Invalid(error.to_string()))
+}
+
+fn last_human_observed_ms(
+    db: &rusqlite::Connection,
+    kernel: &LocalSession,
+) -> Result<Option<i64>, PluginError> {
+    let counted: Option<Option<String>> = db
+        .query_row(
+            "SELECT counted_command FROM host_memory_conversations WHERE session_id = ?1",
+            [kernel.session_id().to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match counted {
+        // No conversation row yet means no direct human turn has been recorded
+        // in this session (e.g. only peer-agent messages or reminders so far).
+        None => Ok(None),
+        Some(Some(raw)) => {
+            if let Ok(uuid) = raw.parse::<Uuid>() {
+                let id = CommandId::from_uuid(uuid);
+                if !is_automation_run(db, id)? {
+                    return kernel
+                        .previous_observed_matching(|candidate| {
+                            Ok::<_, PluginError>(candidate == id)
+                        })
+                        .map_err(|error| PluginError::Unavailable(error.to_string()))?;
+                }
+            }
+            kernel
+                .previous_observed_matching(|id| Ok::<_, PluginError>(!is_automation_run(db, id)?))
+                .map_err(|error| PluginError::Unavailable(error.to_string()))?
+        }
+        Some(None) => kernel
+            .previous_observed_matching(|id| Ok::<_, PluginError>(!is_automation_run(db, id)?))
+            .map_err(|error| PluginError::Unavailable(error.to_string()))?,
+    }
 }
 
 fn is_automation_run(db: &rusqlite::Connection, command: CommandId) -> Result<bool, PluginError> {

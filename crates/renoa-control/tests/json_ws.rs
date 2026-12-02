@@ -377,10 +377,7 @@ fn json_websocket_v16_encodes_target_discovery_and_task_opening() {
     let cases = [
         (
             serde_json::to_value(ClientMessage::AdvertiseTargets {
-                targets: vec![TargetCard {
-                    target: TargetRef::new("agent:alpha"),
-                    name: "Alpha".to_owned(),
-                }],
+                targets: vec![TargetCard::new(TargetRef::new("agent:alpha"), "Alpha")],
             }),
             json!({
                 "type": "advertise_targets",
@@ -413,6 +410,8 @@ fn json_websocket_v16_encodes_target_discovery_and_task_opening() {
                     node_id,
                     target: TargetRef::new("agent:alpha"),
                     name: "Alpha".to_owned(),
+                    purpose: None,
+                    primary: false,
                 }],
             }),
             json!({
@@ -813,6 +812,7 @@ fn json_websocket_v16_encodes_an_agent_message_and_its_origin() {
             from_command: CommandId::from_uuid(Uuid::from_u128(2)),
             from: TargetRef::new("agent:desk"),
             name: "Desk".to_owned(),
+            primary: false,
             depth: 1,
             kind: AgentMessageKind::Request,
         }),
@@ -833,6 +833,86 @@ fn json_websocket_v16_encodes_an_agent_message_and_its_origin() {
                 "kind": "request"
             }
         })
+    );
+
+    let mut primary_command = command;
+    primary_command.origin.as_mut().expect("origin").primary = true;
+    assert_eq!(
+        serde_json::to_value(&primary_command).expect("serialize primary command"),
+        json!({
+            "commandId": "00000000-0000-0000-0000-000000000005",
+            "principalId": "00000000-0000-0000-0000-000000000004",
+            "surface": "agent",
+            "target": "agent:research",
+            "input": { "type": "text", "text": "Summarise today's notes." },
+            "origin": {
+                "fromCommand": "00000000-0000-0000-0000-000000000002",
+                "from": "agent:desk",
+                "name": "Desk",
+                "primary": true,
+                "depth": 1,
+                "kind": "request"
+            }
+        })
+    );
+}
+
+#[test]
+fn json_websocket_v19_encodes_optional_target_purpose_and_primary() {
+    let node_id = NodeId::from_uuid(Uuid::from_u128(3));
+    let advertise = ClientMessage::AdvertiseTargets {
+        targets: vec![
+            TargetCard::new(TargetRef::new("agent:alpha"), "Alpha")
+                .with_purpose(Some("Primary assistant."))
+                .with_primary(true),
+        ],
+    };
+    let encoded_advertise = serde_json::to_value(&advertise).expect("serialize advertise");
+    assert_eq!(
+        encoded_advertise,
+        json!({
+            "type": "advertise_targets",
+            "targets": [{
+                "target": "agent:alpha",
+                "name": "Alpha",
+                "purpose": "Primary assistant.",
+                "primary": true
+            }]
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ClientMessage>(encoded_advertise).expect("deserialize advertise"),
+        advertise
+    );
+
+    let list = ServerMessage::TargetList {
+        request_id: 12,
+        targets: vec![TargetSummary {
+            node_id,
+            target: TargetRef::new("agent:alpha"),
+            name: "Alpha".to_owned(),
+            purpose: Some("Primary assistant.".to_owned()),
+            primary: true,
+        }],
+    };
+    let encoded_list = serde_json::to_value(&list).expect("serialize target_list");
+    assert_eq!(
+        encoded_list,
+        json!({
+            "type": "target_list",
+            "request_id": 12,
+            "targets": [{
+                "nodeId": "00000000-0000-0000-0000-000000000003",
+                "target": "agent:alpha",
+                "name": "Alpha",
+                "purpose": "Primary assistant.",
+                "primary": true
+            }]
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ServerMessage>(encoded_list).expect("deserialize target_list"),
+        list
     );
 }
 

@@ -67,7 +67,12 @@ binding version unless it is explicitly defined as compatible.
 
 Version `19` supersedes version `18` by adding optional `activity` to
 `tool_started` records and an `activity` variant to `live_activity`. A version
-`18` peer is rejected at authentication.
+`18` peer is rejected at authentication. Optional `purpose` (a single-line
+summary, 1 to 256 bytes, omitted when unset) and `primary` (boolean, omitted
+when `false`) on `advertise_targets` cards and `target_list` summaries, plus
+optional `primary` (boolean, omitted when `false`) on `origin`, are compatible
+additions to version `19`: peers omit them at their defaults and ignore unknown
+fields.
 
 Version `18` superseded version `17` by adding text input's `attachments`. A
 version `17` peer is rejected at authentication. A signed-in app's
@@ -304,6 +309,9 @@ the same frame; its principal is its owner, and a node without an owner receives
   ]
 }
 ```
+
+Each summary may also carry optional `purpose` (omitted when unset) and
+`primary` (omitted when `false`) as advertised by the node.
 
 ### Open a task
 
@@ -952,6 +960,9 @@ has no acknowledgement:
 ```
 
 An invalid advertisement returns `invalid_message` with a `null` `request_id`.
+Each advertised card may also carry optional `purpose` (non-blank, single-line,
+at most 256 bytes, omitted when unset) and `primary` (omitted when `false`; at
+most one target per node may set `primary: true`).
 
 A node sends a message for the agent that is executing `from_command` to
 another agent of its owner:
@@ -1018,8 +1029,10 @@ absent from every other command:
 }
 ```
 
-`kind` is `request`, `reply`, or `failure`. A surface's `submit` has no
-`origin`; the coordinator sets it only for an agent message.
+`kind` is `request`, `reply`, or `failure`. When the sending agent is marked as
+the primary agent on its node, `origin` also includes `"primary": true`
+(omitted when `false`). A surface's `submit` has no `origin`; the coordinator
+sets it only for an agent message.
 
 After local durable admission, the node sends:
 

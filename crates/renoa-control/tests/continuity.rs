@@ -1278,11 +1278,15 @@ mod task_opening {
                     node_id: system.node_id,
                     target: TargetRef::new(ALPHA),
                     name: "Alpha".to_owned(),
+                    purpose: None,
+                    primary: false,
                 },
                 TargetSummary {
                     node_id: system.node_id,
                     target: TargetRef::new(ARCEE),
                     name: "Arcee".to_owned(),
+                    purpose: None,
+                    primary: false,
                 },
             ]
         );
@@ -1440,10 +1444,7 @@ mod task_opening {
             &ClientMessage::AdvertiseTargets {
                 targets: targets
                     .iter()
-                    .map(|target| TargetCard {
-                        target: TargetRef::new(*target),
-                        name: card_name(target),
-                    })
+                    .map(|target| TargetCard::new(TargetRef::new(*target), &card_name(target)))
                     .collect(),
             },
         )

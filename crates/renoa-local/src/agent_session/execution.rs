@@ -151,7 +151,7 @@ impl AgentSession {
             return Ok(LocalTurnOutcome::Cancelled);
         };
         self.close_stale_background().await;
-        let person = speaker.principal();
+        let person = speaker.direct_principal();
         let said = (note_pass::chars(&content), observation.unix_milliseconds());
         let outcome = self
             .execute(
@@ -431,7 +431,7 @@ impl AgentSession {
                 let kernel = Arc::clone(&self.kernel);
                 let agent = self.agent;
                 let observed_at = observation.unix_milliseconds();
-                if speaker.principal().is_some() {
+                if speaker.direct_principal().is_some() {
                     answers = Some(observed_at);
                 }
                 // Reading plugin state is blocking catalog I/O.

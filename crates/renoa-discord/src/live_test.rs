@@ -364,9 +364,11 @@ impl CoordinatorFixture {
             &ClientMessage::AdvertiseTargets {
                 targets: [ARCEE, DESK]
                     .iter()
-                    .map(|agent| renoa_protocol::TargetCard {
-                        target: TargetRef::new(format!("agent:{agent}")),
-                        name: (*agent).to_owned(),
+                    .map(|agent| {
+                        renoa_protocol::TargetCard::new(
+                            TargetRef::new(format!("agent:{agent}")),
+                            agent,
+                        )
                     })
                     .collect(),
             },

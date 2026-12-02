@@ -165,6 +165,8 @@ impl Screen {
                         node_id,
                         target: TargetRef::new(format!("agent:{id}")),
                         name: (*name).to_owned(),
+                        purpose: None,
+                        primary: *id == RENOA,
                     })
                     .collect(),
             ))
