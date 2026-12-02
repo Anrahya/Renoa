@@ -1,6 +1,7 @@
 //! The open conversation: its agent's name over a fade, the lines with the
 //! time between those far apart, the agent at work, and the composer.
 
+mod exchange;
 pub(super) mod links;
 mod prose;
 
@@ -407,11 +408,12 @@ fn row(
         Speaker::Agent => {
             prose::agent_line(index, &line, &row.failed_shares, row.live, chats, palette)
         }
-        Speaker::AgentExchange(exchange) => prose::agent_exchange(
+        Speaker::AgentExchange(exchange) => exchange::agent_exchange(
             index,
             &line,
             exchange,
             agent.name.as_ref(),
+            &row.failed_shares,
             row.expanded,
             row.live,
             chats,

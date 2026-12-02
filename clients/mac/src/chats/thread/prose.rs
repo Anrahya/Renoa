@@ -4,17 +4,14 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, ClickEvent, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, TestSupportExt as _,
+    Animation, AnimationExt as _, AnyElement, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StyleRefinement, Styled as _, TestSupportExt as _,
     component::{
         Theme,
         clipboard::Clipboard,
         text::{TextView, TextViewStyle},
     },
-    div, ease_out_quint,
-    prelude::FluentBuilder as _,
-    relative, rems,
+    div, ease_out_quint, relative, rems,
 };
 use uuid::Uuid;
 
@@ -23,7 +20,7 @@ use super::{
     links::{prepare_reply_markdown, shared_file_id, web_link_url},
 };
 use crate::{
-    chat::{AgentExchange, ExchangeKind, Line, Speaker},
+    chat::{Line, Speaker},
     chats::Chats,
     face::Mood,
     theme::{Palette, u},
@@ -280,176 +277,6 @@ pub(super) fn escape_markdown(text: &str) -> String {
         }
     }
     out
-}
-
-/// A compact, tappable agent-to-agent exchange pill; clicking toggles the full
-/// back-and-forth thread inline so background delegation never clutters chat.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "renders pill + expanded exchange thread from row state and chat handle"
-)]
-pub(super) fn agent_exchange(
-    index: usize,
-    line: &Line,
-    exchange: &AgentExchange,
-    self_name: &str,
-    expanded: bool,
-    live: bool,
-    chats: Entity<Chats>,
-    palette: Palette,
-) -> AnyElement {
-    let label = exchange.pill_label(self_name);
-    let has_body = !line.text.is_empty() || !exchange.replies.is_empty();
-    let failed = exchange.kind == ExchangeKind::Failed;
-    let tint = if failed {
-        palette.danger
-    } else {
-        palette.secondary
-    };
-    let chevron = if expanded { "⌄" } else { "›" };
-    let pill = div()
-        .id(("agent-exchange", index))
-        .test_support()
-        .px(u(11.))
-        .py(u(4.5))
-        .rounded_full()
-        .bg(palette.card)
-        .border_1()
-        .border_color(if failed {
-            palette.danger.opacity(0.32)
-        } else {
-            palette.outline
-        })
-        .flex()
-        .items_center()
-        .gap(u(6.))
-        .text_size(u(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(tint)
-        .child(label)
-        .when(has_body, |pill| {
-            pill.cursor_pointer()
-                .hover(|style| style.border_color(palette.outline_strong))
-                .child(
-                    div()
-                        .text_size(u(12.))
-                        .text_color(palette.secondary)
-                        .child(chevron),
-                )
-                .on_click(move |_: &ClickEvent, _, cx| {
-                    chats.update(cx, |chats, cx| chats.toggle_exchange(index, cx));
-                })
-        });
-
-    let opening_sender = match exchange.kind {
-        ExchangeKind::Sent => {
-            if self_name.trim().is_empty() {
-                "Agent".to_owned()
-            } else {
-                self_name.to_owned()
-            }
-        }
-        ExchangeKind::Received | ExchangeKind::Replied | ExchangeKind::Failed => {
-            exchange.peer.clone()
-        }
-    };
-    let self_label = if self_name.trim().is_empty() {
-        "Agent".to_owned()
-    } else {
-        self_name.to_owned()
-    };
-
-    let column = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(u(6.))
-        .child(pill)
-        .when(expanded && has_body, |column| {
-            let mut thread = div()
-                .max_w(relative(0.86))
-                .w_full()
-                .px(u(14.))
-                .py(u(10.))
-                .rounded(u(12.))
-                .bg(palette.card)
-                .border_1()
-                .border_color(palette.outline)
-                .flex()
-                .flex_col()
-                .gap(u(10.));
-            if !line.text.is_empty() {
-                thread = thread.child(exchange_turn(
-                    ("exchange-open", index),
-                    opening_sender,
-                    line.text.clone(),
-                    failed,
-                    palette,
-                ));
-            }
-            for (reply_idx, turn) in exchange.replies.iter().enumerate() {
-                thread = thread.child(exchange_turn(
-                    ("exchange-reply", index * 1024 + reply_idx),
-                    self_label.clone(),
-                    turn.text.clone(),
-                    turn.failed,
-                    palette,
-                ));
-            }
-            column.child(thread)
-        });
-
-    if !live {
-        return column.into_any_element();
-    }
-    column
-        .relative()
-        .with_animation(
-            ("arrive", index),
-            Animation::new(SETTLE).with_easing(ease_out_quint()),
-            |placed, t| placed.top(u(8. * (1. - t))).opacity(t),
-        )
-        .into_any_element()
-}
-
-fn exchange_turn(
-    id: (&'static str, usize),
-    sender: String,
-    text: String,
-    failed: bool,
-    palette: Palette,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(u(3.))
-        .child(
-            div()
-                .text_size(u(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if failed {
-                    palette.danger
-                } else {
-                    palette.secondary
-                })
-                .child(sender),
-        )
-        .child(
-            div()
-                .text_size(u(13.5))
-                .line_height(u(20.))
-                .text_color(if failed {
-                    palette.danger
-                } else {
-                    palette.text_soft
-                })
-                .child(
-                    TextView::markdown(id, text)
-                        .selectable(true)
-                        .style(TextViewStyle::default().paragraph_gap(rems(5. / 16.))),
-                ),
-        )
 }
 
 /// Space above a row depending on whether the speaker switched.
