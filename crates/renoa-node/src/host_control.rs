@@ -10,6 +10,7 @@ mod agents;
 mod appearance;
 mod apps;
 mod automations;
+mod dictation;
 mod discord;
 mod feed;
 mod heartbeat;
@@ -42,6 +43,7 @@ const LARGE_BODY_LIMIT: usize = 64 * 1024;
 pub(crate) struct HostControl {
     host: Arc<LocalHost>,
     observer: HostObserver,
+    dictation: dictation::DictationControl,
     discord: DiscordControl,
     /// Which task each Host session is, for the items that name one.
     tasks: NodeStore,
@@ -67,6 +69,7 @@ enum Operation {
     ProfileRead,
     ProfileReplace,
     MemoryRead,
+    DictationToken,
     DiscordStatus,
     DiscordInspect,
     DiscordConnect,
@@ -113,6 +116,7 @@ fn operations_at(segments: &[&str]) -> Vec<(HostMethod, Operation)> {
         }
         ["profile"] => vec![(Get, Op::ProfileRead), (Put, Op::ProfileReplace)],
         ["memory"] => vec![(Get, Op::MemoryRead)],
+        ["dictation", "token"] => vec![(Post, Op::DictationToken)],
         ["discord"] => vec![(Get, Op::DiscordStatus)],
         ["discord", "inspection"] => vec![(Post, Op::DiscordInspect)],
         ["discord", "connection"] => vec![(Post, Op::DiscordConnect)],
@@ -185,6 +189,7 @@ impl HostControl {
         let root = host.home().path();
         let observer = HostObserver::open(root)
             .map_err(|error| NodeError::Configuration(error.to_string()))?;
+        let dictation = dictation::DictationControl::open(root)?;
         let discord = DiscordControl::open(root)
             .map_err(|error| NodeError::Configuration(error.to_string()))?;
         let uploads = Uploads::open(host.home());
@@ -194,6 +199,7 @@ impl HostControl {
         Ok(Self {
             host,
             observer,
+            dictation,
             discord,
             tasks,
             uploads,
@@ -283,6 +289,7 @@ impl HostControl {
             }
             Operation::ProfileRead => profile::read(host, principal).await,
             Operation::MemoryRead => memory::read(host, principal).await,
+            Operation::DictationToken => dictation::token(&self.dictation, host).await,
             Operation::ProfileReplace => {
                 let edit = decode(
                     body,

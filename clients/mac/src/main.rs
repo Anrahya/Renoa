@@ -4,6 +4,7 @@ mod app;
 mod chat;
 mod chats;
 mod device;
+mod dictation;
 mod face;
 mod home;
 mod icons;

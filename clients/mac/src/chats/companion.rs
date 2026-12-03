@@ -150,7 +150,7 @@ impl Chats {
         let transcript = self.transcript();
         let working = transcript.is_some_and(Transcript::working);
         let speaking = transcript.is_some_and(Transcript::speaking);
-        let typing = !self.composer.read(cx).value().trim().is_empty();
+        let typing = !self.composer.read(cx).value().trim().is_empty() || self.dictation.active();
         self.companion.resolved_mood(working, speaking, typing)
     }
 

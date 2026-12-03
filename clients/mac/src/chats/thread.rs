@@ -78,15 +78,24 @@ impl Chats {
         let empty = chosen.is_some() && self.rows() == 0 && !working;
         let typing = !self.composer.read(cx).value().trim().is_empty();
         let sendable = self.linked && typing;
-        let failed = task_id.and_then(|task_id| {
-            self.unsent
-                .contains(&task_id)
-                .then_some("Your message didn't send. Try again.")
-                .or_else(|| self.stop_notices.get(&task_id).copied())
-        });
+        let failed = task_id
+            .and_then(|task_id| {
+                self.unsent
+                    .contains(&task_id)
+                    .then_some("Your message didn't send. Try again.".to_owned())
+                    .or_else(|| self.stop_notices.get(&task_id).map(|s| (*s).to_owned()))
+            })
+            .or_else(|| self.dictation.notice.clone());
         let notice = failed
             .map(|failed| (failed, palette.danger))
-            .or_else(|| (working && sendable).then_some((STEER_HINT, palette.secondary)));
+            .or_else(|| {
+                self.dictation
+                    .status_hint()
+                    .map(|hint| (hint, palette.secondary))
+            })
+            .or_else(|| {
+                (working && sendable).then_some((STEER_HINT.to_owned(), palette.secondary))
+            });
         // Rows read the chat as they are drawn; only the visible ones are.
         let chats = cx.entity().downgrade();
         let speaking = agent.clone();
@@ -138,7 +147,7 @@ impl Chats {
                     Mood::Talking
                 } else if working {
                     Mood::Working
-                } else if typing {
+                } else if typing || self.dictation.active() {
                     Mood::Listening
                 } else {
                     Mood::Resting

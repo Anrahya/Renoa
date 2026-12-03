@@ -29,6 +29,8 @@ impl Chats {
 
     /// Shows Home, read afresh.
     pub(super) fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_dictation(cx);
+        self.dictation.notice = None;
         self.sheet = None;
         self.jumping = None;
         self.on_home = true;
@@ -71,6 +73,7 @@ impl Chats {
         if index >= self.agents.len() {
             return;
         }
+        self.cancel_dictation(cx);
         self.user_picked = true;
         self.on_home = false;
         self.select(index, window, cx);

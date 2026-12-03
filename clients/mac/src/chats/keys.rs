@@ -23,7 +23,8 @@ actions!(
         OpenMemory,
         OpenApps,
         OpenSettings,
-        ToggleSidebar
+        ToggleSidebar,
+        ToggleDictation
     ]
 );
 
@@ -51,6 +52,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(command!("shift-a"), OpenApps, None),
         KeyBinding::new(command!(","), OpenSettings, None),
         KeyBinding::new(command!("b"), ToggleSidebar, None),
+        KeyBinding::new(command!("d"), ToggleDictation, None),
     ]);
 }
 
@@ -69,6 +71,8 @@ pub enum Move {
     Close,
     /// Shows or hides the sidebar.
     ToggleSidebar,
+    /// Starts or stops live microphone dictation into the composer.
+    Dictate,
     /// Moves the switcher to the chat opened before, or back up the list with
     /// Shift, while Ctrl stays held.
     Cycle {
@@ -129,6 +133,7 @@ impl Chats {
     pub(super) fn answer_keys(&self, root: Div, cx: &mut Context<Self>) -> Div {
         let mut root = root;
         let page = self.profile_task().is_some();
+        let dictate = self.can_dictate();
         for (moved, listen) in [
             (Move::Home, listen::<GoHome> as Listen),
             (Move::Jump, listen::<JumpTo>),
@@ -138,10 +143,12 @@ impl Chats {
             (Move::Sheet(Page::Apps), listen::<OpenApps>),
             (Move::Sheet(Page::Settings), listen::<OpenSettings>),
             (Move::ToggleSidebar, listen::<ToggleSidebar>),
+            (Move::Dictate, listen::<ToggleDictation>),
         ] {
-            if moved != Move::Profile || page {
-                root = listen(root, moved, cx);
+            if (moved == Move::Profile && !page) || (moved == Move::Dictate && !dictate) {
+                continue;
             }
+            root = listen(root, moved, cx);
         }
         // Ctrl coming up opens the chat the Ctrl+Tab walk reached.
         root.on_modifiers_changed(cx.listener(

@@ -3,7 +3,7 @@
 use gpui_kit::{
     ClickEvent, Context, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
     PathBuilder, PathStyle, StatefulInteractiveElement as _, StrokeOptions, Styled as _,
-    TestSupportExt as _, Window, canvas, component::input::Input, div, point,
+    TestSupportExt as _, Window, canvas, component::input::Textarea, div, point,
     prelude::FluentBuilder as _,
 };
 use lyon_tessellation::{LineCap, LineJoin};
@@ -11,7 +11,10 @@ use renoa_protocol::CommandId;
 use renoa_rcp_wire::TaskId;
 use tokio::sync::oneshot;
 
-use super::Chats;
+use super::{
+    Chats,
+    dictate::{DictatePhase, paint_dictation_halo, paint_dictation_sheen},
+};
 use crate::{
     chat::Transcript,
     link::{Command, StopOutcome, StopProblem},
@@ -35,52 +38,118 @@ impl Chats {
         let stopping = running.is_some_and(|id| self.stopping.contains(&id));
         let stoppable = self.linked && running.is_some() && !stopping;
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let dictate_phase = self.dictation.phase;
+        let dictate_active = self.dictation.active();
+        let dictate_listening = dictate_phase == DictatePhase::Listening;
+        let dictate_level = self.dictation.smooth_level;
+        let dictate_elapsed = self.dictation.elapsed_secs();
+        let dictatable = self.linked && self.chosen_task().is_some();
 
         div()
             .w_full()
             .mt(u(6.))
             .mb(u(16.))
-            .flex()
-            .items_end()
-            .gap(u(10.))
-            .pl(u(18.))
-            .pr(u(7.))
-            .py(u(7.))
-            .rounded(u(23.))
-            .bg(palette.composer)
-            .border_1()
-            .border_color(if focused {
-                palette.outline_strong
-            } else {
-                palette.outline
+            .relative()
+            .when(dictate_active, |wrapper| {
+                wrapper.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            paint_dictation_halo(
+                                bounds,
+                                dictate_elapsed,
+                                dictate_level,
+                                dictate_listening,
+                                palette,
+                                window,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset(u(-3.)),
+                )
             })
-            .shadow_md()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(u(32.))
+                    .w_full()
+                    .relative()
                     .flex()
-                    .items_center()
-                    .child(
-                        div().w_full().child(
-                            Input::new(&self.composer)
-                                .id("composer")
-                                .aria_label("Message")
-                                .appearance(false),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(u(6.))
-                    .when(running.is_some(), |controls| {
-                        controls.child(stop_button(stoppable, stopping, palette, cx))
+                    .items_end()
+                    .gap(u(10.))
+                    .pl(u(18.))
+                    .pr(u(7.))
+                    .py(u(7.))
+                    .rounded(u(23.))
+                    .bg(palette.composer)
+                    .border_1()
+                    .border_color(if dictate_listening {
+                        palette.clay.opacity(0.55)
+                    } else if dictate_active {
+                        palette.clay.opacity(0.35)
+                    } else if focused {
+                        palette.outline_strong
+                    } else {
+                        palette.outline
                     })
-                    .child(send_button(sendable, palette, cx)),
+                    .shadow_md()
+                    .when(dictate_active, |bar| {
+                        bar.child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, _| {
+                                    paint_dictation_sheen(
+                                        bounds,
+                                        dictate_elapsed,
+                                        dictate_level,
+                                        dictate_listening,
+                                        palette,
+                                        window,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(u(32.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("composer")
+                                    .w_full()
+                                    .py(u(3.))
+                                    .test_support()
+                                    .child(
+                                        Textarea::new(&self.composer)
+                                            .aria_label("Message")
+                                            .appearance(false)
+                                            .bordered(false),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(u(6.))
+                            .when(running.is_some(), |controls| {
+                                controls.child(stop_button(stoppable, stopping, palette, cx))
+                            })
+                            .child(mic_button(
+                                dictate_phase,
+                                dictate_level,
+                                dictatable,
+                                palette,
+                                cx,
+                            ))
+                            .child(send_button(sendable, palette, cx)),
+                    ),
             )
     }
 
@@ -95,6 +164,8 @@ impl Chats {
         if text.is_empty() || !self.linked {
             return;
         }
+        self.cancel_dictation(cx);
+        self.dictation.notice = None;
         let _ = self.commands.send(Command::Send {
             task_id,
             text,
@@ -208,6 +279,92 @@ fn stop_button(
         .child(div().size(u(10.)).rounded(u(2.)).bg(glyph))
 }
 
+/// The round microphone button beside Send for live Vertex dictation (`⌘D` / `Ctrl+D`).
+fn mic_button(
+    phase: DictatePhase,
+    level: f32,
+    enabled: bool,
+    palette: Palette,
+    cx: &Context<Chats>,
+) -> impl IntoElement + use<> {
+    let active = phase != DictatePhase::Idle;
+    let listening = phase == DictatePhase::Listening;
+    let (fill, stroke) = if listening {
+        (palette.clay, palette.background)
+    } else if active {
+        (palette.clay.opacity(0.45), palette.background)
+    } else if enabled {
+        (palette.chat_agent, palette.text)
+    } else {
+        (palette.chat_agent, palette.secondary.opacity(0.6))
+    };
+    let ring_alpha = if listening {
+        0.22 + (level.clamp(0.0, 1.0) * 0.45)
+    } else {
+        0.0
+    };
+    div()
+        .id("dictate")
+        .size(u(32.))
+        .flex_none()
+        .rounded_full()
+        .bg(fill)
+        .when(listening, |button| {
+            button
+                .border_2()
+                .border_color(palette.clay.opacity(ring_alpha))
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(enabled || active, |button| {
+            button
+                .cursor_pointer()
+                .hover(|button| button.opacity(0.84))
+                .on_click(cx.listener(|this: &mut Chats, _: &ClickEvent, window, cx| {
+                    this.toggle_dictation(window, cx);
+                }))
+        })
+        .test_support()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let rem = window.rem_size();
+                    let at = |x: f32, y: f32| {
+                        point(
+                            bounds.origin.x + u(x).to_pixels(rem),
+                            bounds.origin.y + u(y).to_pixels(rem),
+                        )
+                    };
+                    let style = StrokeOptions::default()
+                        .with_line_width(f32::from(u(1.65).to_pixels(rem)))
+                        .with_line_cap(LineCap::Round)
+                        .with_line_join(LineJoin::Round);
+                    // Microphone capsule (top rounded body)
+                    let mut mic = PathBuilder::fill().with_style(PathStyle::Stroke(style));
+                    mic.move_to(at(5.0, 3.8));
+                    mic.line_to(at(5.0, 7.2));
+                    mic.cubic_bezier_to(at(5.0, 8.6), at(9.0, 8.6), at(9.0, 7.2));
+                    mic.line_to(at(9.0, 3.8));
+                    mic.cubic_bezier_to(at(9.0, 2.2), at(5.0, 2.2), at(5.0, 3.8));
+                    // U-cradle
+                    mic.move_to(at(3.1, 6.8));
+                    mic.cubic_bezier_to(at(3.1, 10.6), at(10.9, 10.6), at(10.9, 6.8));
+                    // Stem and base
+                    mic.move_to(at(7.0, 10.1));
+                    mic.line_to(at(7.0, 12.2));
+                    mic.move_to(at(4.9, 12.2));
+                    mic.line_to(at(9.1, 12.2));
+                    if let Ok(path) = mic.build() {
+                        window.paint_path(path, stroke);
+                    }
+                },
+            )
+            .size(u(14.)),
+        )
+}
+
 /// The round send button: ink when there is something to send, muted when not.
 fn send_button(sendable: bool, palette: Palette, cx: &Context<Chats>) -> impl IntoElement + use<> {
     let (fill, arrow) = if sendable {
@@ -225,9 +382,13 @@ fn send_button(sendable: bool, palette: Palette, cx: &Context<Chats>) -> impl In
         .items_center()
         .justify_center()
         .when(sendable, |button| {
-            button.cursor_pointer().hover(|button| button.opacity(0.84))
+            button
+                .cursor_pointer()
+                .hover(|button| button.opacity(0.84))
+                .on_click(
+                    cx.listener(|this: &mut Chats, _, window, cx| this.send(true, window, cx)),
+                )
         })
-        .on_click(cx.listener(|this: &mut Chats, _, window, cx| this.send(true, window, cx)))
         .test_support()
         .child(
             canvas(

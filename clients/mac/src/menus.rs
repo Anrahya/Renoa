@@ -11,7 +11,7 @@ use crate::theme;
 
 use crate::chats::keys::{
     self, AboutAgent, GoHome, JumpTo, OpenApps, OpenMemory, OpenRoutines, OpenSettings,
-    ToggleSidebar, command,
+    ToggleDictation, ToggleSidebar, command,
 };
 
 actions!(
@@ -99,6 +99,8 @@ fn menus() -> Vec<Menu> {
             MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
             MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Dictate", ToggleDictation),
         ]),
         Menu::new("View").items([
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
