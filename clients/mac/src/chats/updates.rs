@@ -105,10 +105,18 @@ impl Chats {
                     self.unsent.insert(task_id);
                     // Give the text back, ahead of anything the owner typed since.
                     if self.chosen_task() == Some(task_id) {
+                        self.cancel_dictation(cx);
                         let typed = self.composer.read(cx).value().to_string();
                         let restored = joined(text, &typed);
-                        self.composer
-                            .update(cx, |composer, cx| composer.set_value(restored, window, cx));
+                        let end = super::dictate::end_position(&restored);
+                        let focus_composer =
+                            !self.on_home && self.sheet.is_none() && self.jumping.is_none();
+                        self.composer.update(cx, |composer, cx| {
+                            composer.set_value(restored, window, cx);
+                            if focus_composer {
+                                composer.set_cursor_position(end, window, cx);
+                            }
+                        });
                     } else {
                         let draft = self.drafts.remove(&task_id).unwrap_or_default();
                         self.drafts.insert(task_id, joined(text, &draft));

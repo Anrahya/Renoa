@@ -163,6 +163,7 @@ impl Chats {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_dictation(cx);
         self.jumping = None;
         self.sheets_opened += 1;
         self.sheet = Some(Shown {
@@ -220,6 +221,7 @@ impl Chats {
     }
 
     pub(super) fn open_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_dictation(cx);
         self.sheet = None;
         let mut places: Vec<Place> = self
             .agents
@@ -284,7 +286,13 @@ impl Chats {
                 self.recent.cancel();
                 cx.notify();
             }
-            Move::Close if self.sheet.is_none() && self.jumping.is_none() => return false,
+            Move::Close if self.sheet.is_none() && self.jumping.is_none() => {
+                if self.dictation.active() {
+                    self.stop_dictation(cx);
+                    return true;
+                }
+                return false;
+            }
             Move::Close => self.close(window, cx),
             Move::Jump => self.open_jump(window, cx),
             Move::Sheet(page) => self.open_sheet(page, window, cx),
@@ -301,6 +309,12 @@ impl Chats {
                 None => return false,
             },
             Move::ToggleSidebar => self.toggle_sidebar(window, cx),
+            Move::Dictate => {
+                if self.sheet.is_some() || self.jumping.is_some() || self.on_home {
+                    return false;
+                }
+                self.toggle_dictation(window, cx);
+            }
             // The switcher shows the walk; letting go of Ctrl opens its chat.
             Move::Cycle { back } => {
                 if self.recent.step(back).is_none() {

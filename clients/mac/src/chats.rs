@@ -9,7 +9,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
     component::{
-        input::{InputEvent, InputState},
+        input::{InputEvent, TextareaState},
         message_scroller::MessageScrollerState,
     },
     div,
@@ -81,7 +81,7 @@ pub struct Chats {
     failed_shares: HashMap<(TaskId, usize), BTreeSet<Uuid>>,
     /// Compact agent-exchange pills currently expanded in place, per `(task_id, row_index)`.
     expanded_exchanges: HashSet<(TaskId, usize)>,
-    composer: Entity<InputState>,
+    composer: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     /// Whether the scroller's last row is the agent at work.
     shown_working: bool,
@@ -113,6 +113,8 @@ pub struct Chats {
     setup_links: connect::SetupLinks,
     /// Toggleable right-side interactive Companion / Live Stage panel.
     companion: companion::Companion,
+    /// Active live microphone dictation state for the open composer.
+    dictation: dictate::DictateState,
 }
 
 impl EventEmitter<SignedOut> for Chats {}
@@ -126,7 +128,13 @@ impl Chats {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Message")
+                .soft_wrap(true)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+        });
         let home = cx.new(|cx| Home::new(commands.clone(), Vec::new(), cx));
         let _home_events = cx.subscribe_in(&home, window, Self::on_home);
         // The keys reach the chats through whatever has focus inside them,
@@ -136,14 +144,17 @@ impl Chats {
         cx.subscribe_in(
             &composer,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
                     shift: false,
                     secondary,
-                } = event
-                {
+                } => {
                     this.send(!secondary, window, cx);
                 }
+                InputEvent::Change => {
+                    this.on_composer_change(cx);
+                }
+                _ => {}
             },
         )
         .detach();
@@ -217,6 +228,7 @@ impl Chats {
             recent: recent::Recent::default(),
             setup_links: connect::SetupLinks::default(),
             companion: companion::Companion::default(),
+            dictation: dictate::DictateState::default(),
         }
     }
 
@@ -273,18 +285,22 @@ impl Chats {
         let Some(agent) = self.agents.get(index) else {
             return;
         };
-        let task_id = app_chat_task_id(agent.node_id, agent.target.as_str());
+        let node_id = agent.node_id;
+        let target = agent.target.clone();
+        let name: SharedString = agent.name.clone().into();
+        let task_id = app_chat_task_id(node_id, target.as_str());
         if self.chosen_task() == Some(task_id) {
             return;
         }
+        self.cancel_dictation(cx);
+        self.dictation.notice = None;
         let after = self.transcripts.get(&task_id).and_then(Transcript::through);
         let _ = self.commands.send(Command::Follow {
             task_id,
-            node_id: agent.node_id,
-            target: agent.target.clone(),
+            node_id,
+            target,
             after,
         });
-        let name = agent.name.clone().into();
         let typed = self.composer.read(cx).value().to_string();
         let mut draft = self.drafts.remove(&task_id).unwrap_or_default();
         match self.chosen_task() {
@@ -296,8 +312,14 @@ impl Chats {
             None => draft = joined(draft, &typed),
         }
         self.chosen = Some(Chosen { task_id, name });
-        self.composer
-            .update(cx, |composer, cx| composer.set_value(draft, window, cx));
+        let end = dictate::end_position(&draft);
+        let focus_composer = !self.on_home && self.sheet.is_none() && self.jumping.is_none();
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(draft, window, cx);
+            if focus_composer {
+                composer.set_cursor_position(end, window, cx);
+            }
+        });
         let rows = self.rows();
         self.shown_working = self.transcript().is_some_and(Transcript::working);
         self.scroller
@@ -435,6 +457,7 @@ fn joined(first: String, then: &str) -> String {
 mod companion;
 mod composer;
 mod connect;
+mod dictate;
 mod home;
 mod jump;
 pub(crate) mod keys;

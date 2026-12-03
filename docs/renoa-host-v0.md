@@ -645,6 +645,14 @@ corrects. The text is stripped of the tags Mnem reads (`[at …]`, `[on …]`,
 `YYYY-MM-DDTHH:MM` in the owner's zone. `total` counts every note in the notebook.
 An owner with no notebook reads `{"notes": [], "total": 0}`, and none is created.
 
+`POST /v1/host/dictation/token` mints a short-lived Vertex AI OAuth2 access token
+from the owner-only `credentials/vertex-service-account.json` key on the Host,
+caching it in memory until five minutes before expiry, and returns
+`{access_token, project_id, location, model, ws_url, vocabulary}` so surfaces can
+stream live microphone audio directly to `gemini-3.5-transcribe-live` without
+holding the service-account key. It returns `404 dictation_unconfigured` when no
+service-account key is installed.
+
 `GET /v1/host/agents/{id}/apps` lists every Host connection with a complete catalog
 as `{apps}`, each `{connection, name, endpoint, on}`: the plugin that serves
 it, if one is installed, and whether that agent can use it now. `POST

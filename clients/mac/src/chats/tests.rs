@@ -666,6 +666,7 @@ fn each_key_settings_lists_does_what_it_says(cx: &mut TestAppContext) {
         "⌘⇧A" => crate::chats::keys::command!("shift-a"),
         "⌘," => crate::chats::keys::command!(","),
         "⌘B" => crate::chats::keys::command!("b"),
+        "⌘D" => crate::chats::keys::command!("d"),
         "⌃Tab" => "ctrl-tab",
         "Esc" => "escape",
         other => panic!("Settings lists {other}, which this test does not press"),
@@ -692,6 +693,18 @@ fn each_key_settings_lists_does_what_it_says(cx: &mut TestAppContext) {
                 .advance_clock(std::time::Duration::from_secs(1));
             cx.run_until_parked();
             assert!(open(cx), "{what}: {keys} brings it back");
+            continue;
+        }
+        if what == "Dictate" {
+            updates.send(Update::Linked(true)).unwrap();
+            cx.run_until_parked();
+            let active =
+                |cx: &mut TestAppContext| chats.read_with(cx, |chats, _| chats.dictation.active());
+            assert!(!active(cx));
+            act(&|window, cx| window.press(pressed(keys), cx), cx);
+            assert!(active(cx), "{what}: {keys} starts dictation");
+            act(&|window, cx| window.press("escape", cx), cx);
+            assert!(!active(cx), "Esc cancels pending dictation");
             continue;
         }
         if what == "Close a sheet" {
@@ -1722,4 +1735,205 @@ fn companion_stage_toggles_pokes_and_previews_voice_moods(cx: &mut TestAppContex
     .unwrap();
     cx.run_until_parked();
     chats.read_with(cx, |chats, _| assert!(!chats.companion.is_open()));
+}
+
+#[gpui_kit::test]
+fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppContext) {
+    let (window, chats, mut asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    let task_id = app_chat_task_id(node_id, "renoa");
+    updates.send(Update::Linked(true)).expect("send linked");
+    updates
+        .send(Update::Agents(vec![agent(node_id, "Renoa")]))
+        .expect("send agents");
+    cx.run_until_parked();
+    while chat_command(&mut asked).is_ok() {}
+
+    // Shift+Enter inserts a newline; Enter submits the full multiline draft.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer", cx);
+        window.input("Line one", cx);
+        window.press("shift-enter", cx);
+        window.input("Line two", cx);
+    })
+    .expect("type multiline draft");
+    cx.run_until_parked();
+    chats.read_with(cx, |chats, cx| {
+        assert_eq!(
+            chats.composer.read(cx).value().as_ref(),
+            "Line one\nLine two"
+        );
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .expect("submit multiline draft");
+    cx.run_until_parked();
+    let Ok(Command::Send {
+        text, steer: true, ..
+    }) = chat_command(&mut asked)
+    else {
+        panic!("Enter must submit a multiline composer draft");
+    };
+    assert_eq!(text, "Line one\nLine two");
+
+    // Clicking the mic button requests a Host-minted Vertex token and enters Connecting.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("dictate", cx);
+    })
+    .expect("click dictate button");
+    cx.run_until_parked();
+    let mut token_hold = None;
+    while let Ok(command) = asked.try_recv() {
+        if let Command::Host(call) = command
+            && call.path == "/v1/host/dictation/token"
+        {
+            token_hold = Some(call.answered);
+            break;
+        }
+    }
+    assert!(
+        token_hold.is_some(),
+        "dictation must request POST /v1/host/dictation/token from the Host"
+    );
+
+    // Feed live VERBATIM events and verify multi-segment accumulation + end cursor + halo render.
+    let generation = chats.read_with(cx, |chats, _| chats.dictation.generation());
+    cx.update_window(window, |_, window, cx| {
+        chats.update(cx, |chats, cx| {
+            assert!(chats.apply_dictation_event(
+                generation,
+                task_id,
+                crate::dictation::DictationEvent::Listening,
+                window,
+                cx,
+            ));
+            assert!(chats.apply_dictation_event(
+                generation,
+                task_id,
+                crate::dictation::DictationEvent::Level(0.65),
+                window,
+                cx,
+            ));
+            assert!(chats.apply_dictation_event(
+                generation,
+                task_id,
+                crate::dictation::DictationEvent::Committed("First sentence.".to_owned()),
+                window,
+                cx,
+            ));
+        });
+        // A no-op Forward Delete at the end of the draft must NOT cancel dictation.
+        window.press("delete", cx);
+        chats.update(cx, |chats, cx| {
+            assert!(chats.apply_dictation_event(
+                generation,
+                task_id,
+                crate::dictation::DictationEvent::Committed("Second sentence.".to_owned()),
+                window,
+                cx,
+            ));
+            assert!(chats.apply_dictation_event(
+                generation,
+                task_id,
+                crate::dictation::DictationEvent::Interim("still speaking".to_owned()),
+                window,
+                cx,
+            ));
+        });
+        window.render_frame(cx);
+    })
+    .expect("apply dictation events");
+    chats.read_with(cx, |chats, cx| {
+        let composer = chats.composer.read(cx);
+        let expected = "First sentence. Second sentence. still speaking";
+        assert_eq!(composer.value().as_ref(), expected);
+        assert_eq!(
+            composer.cursor(),
+            expected.len(),
+            "dictation must keep the cursor at the end so multiline input scrolls down"
+        );
+    });
+
+    // Stopped returns to Idle while keeping the dictated text intact.
+    cx.update_window(window, |_, window, cx| {
+        chats.update(cx, |chats, cx| {
+            assert!(!chats.apply_dictation_event(
+                generation,
+                task_id,
+                crate::dictation::DictationEvent::Stopped,
+                window,
+                cx,
+            ));
+        });
+        window.render_frame(cx);
+    })
+    .expect("stop dictation");
+    chats.read_with(cx, |chats, cx| {
+        assert!(!chats.dictation.active());
+        assert_eq!(
+            chats.composer.read(cx).value().as_ref(),
+            "First sentence. Second sentence. still speaking"
+        );
+    });
+    drop(token_hold);
+
+    // Manually editing the composer while dictating cancels dictation so later
+    // transcript events never overwrite the user's edit.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("dictate", cx);
+    })
+    .expect("restart dictation");
+    cx.run_until_parked();
+    let mut token_hold_2 = None;
+    while let Ok(command) = asked.try_recv() {
+        if let Command::Host(call) = command
+            && call.path == "/v1/host/dictation/token"
+        {
+            token_hold_2 = Some(call.answered);
+            break;
+        }
+    }
+    let generation_2 = chats.read_with(cx, |chats, _| chats.dictation.generation());
+    cx.update_window(window, |_, window, cx| {
+        chats.update(cx, |chats, cx| {
+            assert!(chats.apply_dictation_event(
+                generation_2,
+                task_id,
+                crate::dictation::DictationEvent::Listening,
+                window,
+                cx,
+            ));
+        });
+        window.input(" (edited)", cx);
+    })
+    .expect("type manual edit during dictation");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        chats.update(cx, |chats, cx| {
+            assert!(
+                !chats.apply_dictation_event(
+                    generation_2,
+                    task_id,
+                    crate::dictation::DictationEvent::Committed("stale chunk".to_owned()),
+                    window,
+                    cx,
+                ),
+                "stale dictation events after a manual edit must be ignored"
+            );
+        });
+    })
+    .expect("reject stale chunk after manual edit");
+    chats.read_with(cx, |chats, cx| {
+        assert!(!chats.dictation.active());
+        assert_eq!(
+            chats.composer.read(cx).value().as_ref(),
+            "First sentence. Second sentence. still speaking (edited)"
+        );
+    });
+    drop(token_hold_2);
 }

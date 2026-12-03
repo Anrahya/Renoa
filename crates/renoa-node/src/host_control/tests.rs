@@ -21,6 +21,7 @@ fn name(operation: &Operation) -> &'static str {
         Operation::ProfileRead => "profile_read",
         Operation::ProfileReplace => "profile_replace",
         Operation::MemoryRead => "memory_read",
+        Operation::DictationToken => "dictation_token",
         Operation::DiscordStatus => "discord_status",
         Operation::DiscordInspect => "discord_inspect",
         Operation::DiscordConnect => "discord_connect",
@@ -82,6 +83,11 @@ fn routes() -> Vec<(HostMethod, String, &'static str)> {
         (Get, "/v1/host/profile".to_owned(), "profile_read"),
         (Put, "/v1/host/profile".to_owned(), "profile_replace"),
         (Get, "/v1/host/memory".to_owned(), "memory_read"),
+        (
+            Post,
+            "/v1/host/dictation/token".to_owned(),
+            "dictation_token",
+        ),
         (Get, "/v1/host/discord".to_owned(), "discord_status"),
         (
             Post,
@@ -160,6 +166,7 @@ fn every_operation_has_a_route_and_every_route_one_operation() {
         "profile_read",
         "profile_replace",
         "memory_read",
+        "dictation_token",
         "discord_status",
         "discord_inspect",
         "discord_connect",
@@ -194,6 +201,7 @@ fn a_known_path_with_another_method_is_refused_and_an_unknown_path_is_not_found(
     assert_eq!(status(Put, "/v1/host/agents/a/appearance"), 405);
     assert_eq!(status(Post, "/v1/host/agents/a/picture"), 405);
     assert_eq!(status(Get, "/v1/host/discord/inspection"), 405);
+    assert_eq!(status(Get, "/v1/host/dictation/token"), 405);
     assert_eq!(status(Get, "/v1/host/main-agent"), 405);
     assert_eq!(status(Post, "/v1/host/feed"), 405);
     assert_eq!(status(Get, "/v1/host/feed/seen"), 405);
