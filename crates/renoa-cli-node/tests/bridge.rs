@@ -5,6 +5,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use futures_util::{SinkExt as _, StreamExt as _};
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
 use renoa_cli_node::{
     CliNode,
     config::{HarnessKind, NodeConfig, TargetConfig},
@@ -12,13 +17,17 @@ use renoa_cli_node::{
 };
 use renoa_control::{Coordinator, PeerIdentity};
 use renoa_protocol::{
-    CommandId, CommandInput, ExecutionEventKind, ExecutionTerminal, LiveActivity, PrincipalId,
-    SurfaceRef, TargetRef,
+    CommandEnvelope, CommandId, CommandInput, ExecutionEventKind, ExecutionTerminal, LiveActivity,
+    PrincipalId, SurfaceRef, TargetRef,
 };
 use renoa_rcp_client::{Connection, Events, SurfaceEvent, connect, enroll as enroll_surface};
-use renoa_rcp_wire::{DeviceCredentials, NodeId, TaskEventKind, TaskId, app_chat_task_id};
+use renoa_rcp_wire::{
+    ClientMessage, DeviceCredential, DeviceCredentials, DeviceId, JSON_WS_VERSION, NodeId,
+    ServerMessage, TaskEventKind, TaskId, app_chat_task_id,
+};
 use tempfile::TempDir;
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{net::TcpListener, process::Command as TokioCommand, time::timeout};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
 struct HarnessFixture {
@@ -892,4 +901,330 @@ printf '{"type":"result","is_error":false,"session_id":"big-1","result":"bytes=%
     })
     .await
     .expect("large prompt test timed out");
+}
+
+#[tokio::test]
+async fn cancelled_enrollment_cleans_up_and_allows_retry() {
+    timeout(Duration::from_secs(15), async {
+        let fixture = HarnessFixture::start().await;
+        let token = fixture
+            .coordinator
+            .create_node_enrollment(
+                fixture.node_id,
+                fixture.principal_id,
+                SystemTime::now() + Duration::from_secs(60),
+            )
+            .await
+            .expect("create node enrollment");
+        let enroll_path = fixture.dir.path().join("enroll.json");
+        fs::write(
+            &enroll_path,
+            serde_json::to_vec(&serde_json::json!({ "token": token })).expect("json"),
+        )
+        .expect("write enrollment");
+        fs::set_permissions(&enroll_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        let out_dir = fixture.dir.path().join("creds-out");
+        fs::create_dir_all(&out_dir).expect("create creds dir");
+        let output_path = out_dir.join("device.json");
+
+        // Accept TCP and stall the WebSocket handshake so the subprocess is
+        // actively connecting after reserving its destination.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled listener");
+        let stalled_addr = stalled_listener.local_addr().expect("stalled addr");
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let stalled_server = tokio::spawn(async move {
+            let (stream, _) = stalled_listener.accept().await.expect("accept");
+            let _ = connected_tx.send(());
+            // Hold connection open until test cancels or drops.
+            std::future::pending::<()>().await;
+            drop(stream);
+        });
+
+        let bin = env!("CARGO_BIN_EXE_renoa-cli-node");
+        let mut child = TokioCommand::new(bin)
+            .args([
+                "enroll",
+                &format!("ws://{stalled_addr}/connect"),
+                enroll_path.to_str().expect("enroll utf8"),
+                output_path.to_str().expect("output utf8"),
+            ])
+            .spawn()
+            .expect("spawn enroll subprocess");
+
+        connected_rx.await.expect("subprocess connected");
+        let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
+        kill(Pid::from_raw(pid), Signal::SIGINT).expect("send SIGINT");
+        let status = child.wait().await.expect("wait interrupted enroll");
+        assert!(
+            !status.success(),
+            "interrupted enrollment should exit non-zero"
+        );
+        stalled_server.abort();
+
+        // Neither the final output file nor any temporary reservation file may remain.
+        assert!(!output_path.exists(), "destination file must not be left");
+        let leftovers: Vec<_> = fs::read_dir(&out_dir)
+            .expect("read out_dir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "interrupted enrollment left residue: {leftovers:?}"
+        );
+
+        // Retrying with the same token and destination must succeed.
+        let retry_status = TokioCommand::new(bin)
+            .args([
+                "enroll",
+                &fixture.endpoint,
+                enroll_path.to_str().expect("enroll utf8"),
+                output_path.to_str().expect("output utf8"),
+            ])
+            .status()
+            .await
+            .expect("spawn retry enroll");
+        assert!(retry_status.success(), "retry enrollment must succeed");
+        assert!(enroll::load_credentials(&output_path).is_ok());
+
+        fixture.stop().await;
+    })
+    .await
+    .expect("cancelled enrollment test timed out");
+}
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "mock coordinator replay handshake across two sessions"
+)]
+async fn reconnect_during_unacked_command_replay_stays_online() {
+    timeout(Duration::from_secs(15), async {
+        let dir = TempDir::new().expect("temp dir");
+        let workspace = dir.path().join("desk");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let release = dir.path().join("release");
+
+        let mock_cli = write_script(
+            &dir.path().join("replay-claude.sh"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+while [[ ! -f "{}" ]]; do sleep 0.02; done
+echo '{{"type":"result","is_error":false,"session_id":"replay-1","result":"replayed ok"}}'
+"#,
+                release.display()
+            ),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock coordinator");
+        let addr = listener.local_addr().expect("local addr");
+        let endpoint = format!("ws://{addr}/connect");
+
+        let task_id = TaskId::new();
+        let command_id = CommandId::new();
+        let command = CommandEnvelope {
+            command_id,
+            principal_id: PrincipalId::new(),
+            surface: SurfaceRef::new("test-phone"),
+            target: TargetRef::new("cli:replay"),
+            input: CommandInput::from_text("ping"),
+            origin: None,
+        };
+
+        let server_command = command.clone();
+        let server_release = release.clone();
+        let mock_server = tokio::spawn(async move {
+            // Session 1: deliver Execute, wait for AcknowledgeExecution, drop BEFORE confirming.
+            let (tcp1, _) = listener.accept().await.expect("accept session 1");
+            let mut ws1 = accept_async(tcp1).await.expect("ws1 handshake");
+            let auth1 = ws1.next().await.expect("auth1").expect("auth1 ok");
+            assert!(matches!(
+                serde_json::from_str::<ClientMessage>(auth1.to_text().expect("text")).expect("parse"),
+                ClientMessage::Authenticate { .. }
+            ));
+            ws1.send(Message::Text(
+                serde_json::to_string(&ServerMessage::Authenticated {
+                    version: JSON_WS_VERSION,
+                })
+                .expect("json")
+                .into(),
+            ))
+            .await
+            .expect("send authenticated");
+            let adv1 = ws1.next().await.expect("adv1").expect("adv1 ok");
+            assert!(matches!(
+                serde_json::from_str::<ClientMessage>(adv1.to_text().expect("text")).expect("parse"),
+                ClientMessage::AdvertiseTargets { .. }
+            ));
+            ws1.send(Message::Text(
+                serde_json::to_string(&ServerMessage::Execute {
+                    task_id,
+                    command: server_command.clone(),
+                })
+                .expect("json")
+                .into(),
+            ))
+            .await
+            .expect("send execute 1");
+            let ack1 = ws1.next().await.expect("ack1").expect("ack1 ok");
+            assert!(matches!(
+                serde_json::from_str::<ClientMessage>(ack1.to_text().expect("text")).expect("parse"),
+                ClientMessage::AcknowledgeExecution { command_id: id, .. } if id == command_id
+            ));
+            // Drop without sending ExecutionAcknowledged so the bridge must replay on reconnect.
+            drop(ws1);
+
+            // Session 2: immediately queue replayed Execute after AdvertiseTargets,
+            // mirroring renoa-control's activate_device ordering. Hold off releasing
+            // the CLI until after the replayed Execute has been processed.
+            let (tcp2, _) = listener.accept().await.expect("accept session 2");
+            let mut ws2 = accept_async(tcp2).await.expect("ws2 handshake");
+            let _ = ws2.next().await.expect("auth2").expect("auth2 ok");
+            ws2.send(Message::Text(
+                serde_json::to_string(&ServerMessage::Authenticated {
+                    version: JSON_WS_VERSION,
+                })
+                .expect("json")
+                .into(),
+            ))
+            .await
+            .expect("send authenticated 2");
+            let _ = ws2.next().await.expect("adv2").expect("adv2 ok");
+            ws2.send(Message::Text(
+                serde_json::to_string(&ServerMessage::Execute {
+                    task_id,
+                    command: server_command,
+                })
+                .expect("json")
+                .into(),
+            ))
+            .await
+            .expect("send replayed execute");
+
+            // Give the bridge time to process the replayed Execute before
+            // sending ExecutionAcknowledged for the initial reconnect ack,
+            // reproducing the exact coordinator replay race.
+            let first_ack = ws2.next().await.expect("ack2").expect("ack2 ok");
+            assert!(matches!(
+                serde_json::from_str::<ClientMessage>(first_ack.to_text().expect("text")).expect("parse"),
+                ClientMessage::AcknowledgeExecution { command_id: id, .. } if id == command_id
+            ));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ws2.send(Message::Text(
+                serde_json::to_string(&ServerMessage::ExecutionAcknowledged { command_id })
+                    .expect("json")
+                    .into(),
+            ))
+            .await
+            .expect("send ack confirmation");
+            fs::write(&server_release, b"go").expect("release mock cli");
+
+            let mut ack_count = 1usize;
+            let mut saw_assistant = false;
+            let mut saw_completed = false;
+            while let Some(frame) = ws2.next().await {
+                let frame = frame.expect("ws2 frame");
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                match serde_json::from_str::<ClientMessage>(&text).expect("parse client msg") {
+                    ClientMessage::AcknowledgeExecution { command_id: id, .. } => {
+                        assert_eq!(id, command_id);
+                        ack_count += 1;
+                        ws2.send(Message::Text(
+                            serde_json::to_string(&ServerMessage::ExecutionAcknowledged {
+                                command_id: id,
+                            })
+                            .expect("json")
+                            .into(),
+                        ))
+                        .await
+                        .expect("send duplicate ack confirmation");
+                    }
+                    ClientMessage::PublishExecutionEvents {
+                        command_id: id,
+                        events,
+                        ..
+                    } => {
+                        assert_eq!(id, command_id);
+                        let last_seq = events.last().expect("non-empty batch").sequence;
+                        for ev in &events {
+                            if let ExecutionEventKind::AssistantMessage { text } = &ev.kind
+                                && text == "replayed ok"
+                            {
+                                saw_assistant = true;
+                            }
+                            if matches!(
+                                ev.kind,
+                                ExecutionEventKind::ExecutionTerminated {
+                                    terminal: ExecutionTerminal::Completed
+                                }
+                            ) {
+                                saw_completed = true;
+                            }
+                        }
+                        ws2.send(Message::Text(
+                            serde_json::to_string(&ServerMessage::ExecutionEventsAccepted {
+                                command_id: id,
+                                through_execution_sequence: last_seq,
+                            })
+                            .expect("json")
+                            .into(),
+                        ))
+                        .await
+                        .expect("send events accepted");
+                        if saw_completed {
+                            break;
+                        }
+                    }
+                    ClientMessage::PublishLiveActivity { .. } => {}
+                    other => panic!("unexpected client message on reconnect: {other:?}"),
+                }
+            }
+            assert_eq!(ack_count, 1, "must acknowledge replayed command strictly once");
+            assert!(saw_assistant, "must publish assistant message");
+            assert!(saw_completed, "must publish terminal completion");
+            // Keep session alive briefly so any spurious protocol error surfaces.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ws2
+        });
+
+        let config = NodeConfig {
+            endpoint,
+            targets: vec![TargetConfig {
+                id: "cli:replay".to_owned(),
+                name: "Replay CLI".to_owned(),
+                purpose: None,
+                harness: HarnessKind::ClaudeCode,
+                binary: Some(mock_cli),
+                workspace,
+                model: None,
+                turbo: false,
+                extra_args: vec![],
+            }],
+        };
+        let creds = DeviceCredentials {
+            device_id: DeviceId::new(),
+            credential: DeviceCredential::new("test-secret-credential"),
+        };
+        let node = CliNode::open(config, creds, &dir.path().join("state")).expect("open node");
+        let shutdown = CancellationToken::new();
+        let node_handle = tokio::spawn(node.run(shutdown.clone()));
+
+        let _ws2 = mock_server.await.expect("mock server");
+        assert!(
+            !node_handle.is_finished(),
+            "bridge must remain online after command replay"
+        );
+        shutdown.cancel();
+        node_handle.await.expect("join").expect("clean shutdown");
+    })
+    .await
+    .expect("reconnect replay test timed out");
 }

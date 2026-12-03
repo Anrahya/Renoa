@@ -99,7 +99,13 @@ async fn run() -> Result<(), NodeError> {
             enrollment,
             output,
         } => {
-            enroll::enroll(&endpoint, &enrollment, &output).await?;
+            let result = tokio::select! {
+                res = enroll::enroll(&endpoint, &enrollment, &output) => res,
+                () = wait_for_shutdown_signal() => {
+                    Err(NodeError::Transport("enrollment interrupted".to_owned()))
+                }
+            };
+            result?;
             println!("{{\"status\":\"enrolled\"}}");
             Ok(())
         }
