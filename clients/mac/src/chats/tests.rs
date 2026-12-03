@@ -1876,4 +1876,60 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
         );
     });
     drop(token_hold);
+
+    // Manually editing the composer while dictating cancels dictation so later
+    // transcript events never overwrite the user's edit.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("dictate", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut token_hold_2 = None;
+    while let Ok(command) = asked.try_recv() {
+        if let Command::Host(call) = command
+            && call.path == "/v1/host/dictation/token"
+        {
+            token_hold_2 = Some(call.answered);
+            break;
+        }
+    }
+    let generation_2 = chats.read_with(cx, |chats, _| chats.dictation.generation());
+    cx.update_window(window, |_, window, cx| {
+        chats.update(cx, |chats, cx| {
+            assert!(chats.apply_dictation_event(
+                generation_2,
+                task_id,
+                crate::dictation::DictationEvent::Listening,
+                window,
+                cx,
+            ));
+        });
+        window.input(" (edited)", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        chats.update(cx, |chats, cx| {
+            assert!(
+                !chats.apply_dictation_event(
+                    generation_2,
+                    task_id,
+                    crate::dictation::DictationEvent::Committed("stale chunk".to_owned()),
+                    window,
+                    cx,
+                ),
+                "stale dictation events after a manual edit must be ignored"
+            );
+        });
+    })
+    .unwrap();
+    chats.read_with(cx, |chats, cx| {
+        assert!(!chats.dictation.active());
+        assert_eq!(
+            chats.composer.read(cx).value().as_ref(),
+            "First sentence. Second sentence. still speaking (edited)"
+        );
+    });
+    drop(token_hold_2);
 }

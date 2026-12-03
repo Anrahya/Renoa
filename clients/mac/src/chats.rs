@@ -144,14 +144,17 @@ impl Chats {
         cx.subscribe_in(
             &composer,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
                     shift: false,
                     secondary,
-                } = event
-                {
+                } => {
                     this.send(!secondary, window, cx);
                 }
+                InputEvent::Change if this.dictation.active() => {
+                    this.cancel_dictation(cx);
+                }
+                _ => {}
             },
         )
         .detach();

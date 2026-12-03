@@ -12,7 +12,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose};
-use renoa_local::LocalHost;
+use renoa_local::{LocalHost, MAX_AGENT_PAGE};
 use reqwest::{Url, redirect::Policy};
 use ring::{
     digest::{SHA256, digest},
@@ -254,10 +254,18 @@ async fn build_vocabulary(host: &LocalHost) -> Vec<String> {
     for term in BASE_VOCABULARY {
         push_term(&mut terms, &mut seen, term);
     }
-    if let Ok(page) = host.list_agent_definitions(None, 50).await {
+    let mut cursor = None;
+    while terms.len() < MAX_VOCABULARY_TERMS {
+        let Ok(page) = host.list_agent_definitions(cursor, MAX_AGENT_PAGE).await else {
+            break;
+        };
         for agent in page.agents {
             push_term(&mut terms, &mut seen, &agent.name);
         }
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next);
     }
     terms
 }

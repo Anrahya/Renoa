@@ -10,10 +10,15 @@ use std::{
 use aws_lc_rs::{encoding::AsDer as _, rsa};
 use axum::{Router, routing::post};
 use base64::{Engine as _, engine::general_purpose};
-use renoa_local::{LocalHost, LocalHostAdapters, LocalModelConfiguration, ModelProvider};
+use renoa_local::{
+    AgentCreateRequest, AgentCreationOrigin, AgentCreator, AgentPresetId, LocalHost,
+    LocalHostAdapters, LocalModelConfiguration, ModelProvider,
+};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::{DictationControl, TokenError, token, validate_token_uri};
 
@@ -64,6 +69,38 @@ async fn world_readable_service_account_is_refused() {
     assert!(matches!(control.mint().await, Err(TokenError::Config(_))));
 }
 
+async fn test_host_with_agent(dir: &std::path::Path, name: &str) -> LocalHost {
+    let bridge = dir.join("model.mjs");
+    fs::write(&bridge, "").expect("write bridge stub");
+    let host = LocalHost::new(
+        dir,
+        LocalModelConfiguration::new(
+            &bridge,
+            vec![ModelProvider::Xai],
+            ModelProvider::Xai,
+            "fixture-model",
+            dir.join("credentials/models.sqlite3"),
+        ),
+        LocalHostAdapters::default(),
+    )
+    .expect("open host");
+    host.create_agent(
+        AgentCreator::System {
+            component: "dictation-test".to_owned(),
+        },
+        AgentCreationOrigin::Provisioning,
+        AgentCreateRequest::from_preset(
+            Uuid::new_v4(),
+            AgentPresetId::new("renoa.coding.alpha.v3").expect("alpha preset"),
+            name,
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("create agent");
+    host
+}
+
 #[tokio::test]
 async fn mints_caches_rotates_and_serves_host_token_reply() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -93,20 +130,7 @@ async fn mints_caches_rotates_and_serves_host_token_reply() {
     });
 
     let dir = TempDir::new().expect("temp dir");
-    let bridge = dir.path().join("model.mjs");
-    fs::write(&bridge, "").expect("write bridge stub");
-    let host = LocalHost::new(
-        dir.path(),
-        LocalModelConfiguration::new(
-            &bridge,
-            vec![ModelProvider::Xai],
-            ModelProvider::Xai,
-            "fixture-model",
-            dir.path().join("credentials/models.sqlite3"),
-        ),
-        LocalHostAdapters::default(),
-    )
-    .expect("open host");
+    let host = test_host_with_agent(dir.path(), "Elita").await;
     let control = DictationControl::open(dir.path()).expect("open control");
 
     // Unconfigured Host returns 404 dictation_unconfigured.
@@ -149,6 +173,10 @@ async fn mints_caches_rotates_and_serves_host_token_reply() {
     );
     let vocab = json1["vocabulary"].as_array().expect("vocabulary array");
     assert!(vocab.iter().any(|v| v == "Renoa"));
+    assert!(
+        vocab.iter().any(|v| v == "Elita"),
+        "live Host agent names must be included in dictation vocabulary"
+    );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // Second call hits the in-memory cache.
