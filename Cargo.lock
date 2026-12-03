@@ -2487,6 +2487,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "renoa-cli-node"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "nix",
+ "renoa-control",
+ "renoa-protocol",
+ "renoa-rcp-client",
+ "renoa-rcp-wire",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "renoa-control"
 version = "0.1.0"
 dependencies = [

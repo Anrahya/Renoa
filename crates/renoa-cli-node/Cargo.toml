@@ -1,0 +1,33 @@
+[package]
+name = "renoa-cli-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "renoa-cli-node"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+futures-util.workspace = true
+nix.workspace = true
+renoa-protocol = { path = "../renoa-protocol", version = "0.1.0" }
+renoa-rcp-wire = { path = "../renoa-rcp-wire", version = "0.1.0" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+renoa-control = { path = "../renoa-control", version = "0.1.0" }
+renoa-rcp-client = { path = "../renoa-rcp-client", version = "0.1.0" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

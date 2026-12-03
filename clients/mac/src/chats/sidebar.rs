@@ -351,7 +351,12 @@ impl Chats {
             .or_else(|| self.agents.first());
         let primary =
             main.is_some_and(|main| main.node_id == agent.node_id && main.target == agent.target);
-        (self.looks.get(&task_id).copied(), primary)
+        let look = self
+            .looks
+            .get(&task_id)
+            .copied()
+            .or_else(|| crate::face::look::fallback_for_target(agent.target.as_str()));
+        (look, primary)
     }
 }
 
