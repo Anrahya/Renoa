@@ -151,8 +151,8 @@ impl Chats {
                 } => {
                     this.send(!secondary, window, cx);
                 }
-                InputEvent::Change if this.dictation.active() => {
-                    this.cancel_dictation(cx);
+                InputEvent::Change => {
+                    this.on_composer_change(cx);
                 }
                 _ => {}
             },

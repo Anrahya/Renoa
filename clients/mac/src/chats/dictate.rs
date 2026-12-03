@@ -45,6 +45,7 @@ pub(super) struct DictateState {
     prefix: String,
     committed: String,
     interim: String,
+    rendered: String,
     handle: Option<DictationHandle>,
     _worker: Option<Task<()>>,
     _anim: Option<Task<()>>,
@@ -86,6 +87,7 @@ impl DictateState {
         self.prefix.clear();
         self.committed.clear();
         self.interim.clear();
+        self.rendered.clear();
         self._worker = None;
         self._anim = None;
     }
@@ -123,6 +125,19 @@ impl Chats {
         cx.notify();
     }
 
+    /// Cancels active dictation if the user actually modified the composer text.
+    ///
+    /// No-op keystrokes such as Forward Delete at the end of the draft still emit
+    /// `InputEvent::Change` without altering the text, so compare against the last
+    /// value rendered by the dictation session.
+    pub(super) fn on_composer_change(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.active()
+            && self.composer.read(cx).value().as_ref() != self.dictation.rendered
+        {
+            self.cancel_dictation(cx);
+        }
+    }
+
     /// Immediately aborts any in-flight dictation without altering the composer.
     pub(super) fn cancel_dictation(&mut self, cx: &mut Context<Self>) {
         if !self.dictation.active() && self.dictation.handle.is_none() {
@@ -152,6 +167,7 @@ impl Chats {
         self.dictation.notice = None;
         self.dictation.task_id = Some(task_id);
         self.dictation.prefix = self.composer.read(cx).value().to_string();
+        self.dictation.rendered = self.dictation.prefix.clone();
         self.dictation.committed.clear();
         self.dictation.interim.clear();
 
@@ -314,6 +330,7 @@ impl Chats {
             &self.dictation.committed,
             &self.dictation.interim,
         );
+        self.dictation.rendered = value.clone();
         let end = end_position(&value);
         self.composer.update(cx, |composer, cx| {
             composer.set_value(value, window, cx);

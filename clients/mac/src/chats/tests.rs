@@ -1825,6 +1825,10 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
                 window,
                 cx,
             ));
+        });
+        // A no-op Forward Delete at the end of the draft must NOT cancel dictation.
+        window.press("delete", cx);
+        chats.update(cx, |chats, cx| {
             assert!(chats.apply_dictation_event(
                 generation,
                 task_id,
