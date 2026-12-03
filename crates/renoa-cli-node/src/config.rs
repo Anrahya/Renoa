@@ -7,8 +7,44 @@ use std::{
 
 use renoa_protocol::{TargetCard, TargetRef};
 use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 
 use crate::NodeError;
+
+/// Validates that `endpoint` uses `wss://`, or `ws://` strictly on loopback.
+///
+/// # Errors
+///
+/// Returns [`NodeError::Configuration`] for malformed URLs, unsupported
+/// schemes, or non-loopback plaintext `ws://` endpoints.
+pub fn validate_endpoint(endpoint: &str) -> Result<(), NodeError> {
+    let parsed = Url::parse(endpoint).map_err(|error| {
+        NodeError::Configuration(format!(
+            "invalid coordinator endpoint `{endpoint}`: {error}"
+        ))
+    })?;
+    match parsed.scheme() {
+        "wss" => Ok(()),
+        "ws" => {
+            let is_loopback = match parsed.host() {
+                Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+                Some(Host::Ipv4(addr)) => addr.is_loopback(),
+                Some(Host::Ipv6(addr)) => addr.is_loopback(),
+                None => false,
+            };
+            if is_loopback {
+                Ok(())
+            } else {
+                Err(NodeError::Configuration(format!(
+                    "plaintext ws:// endpoint `{endpoint}` is allowed only for loopback; use wss:// for remote coordinators"
+                )))
+            }
+        }
+        scheme => Err(NodeError::Configuration(format!(
+            "coordinator endpoint `{endpoint}` must use wss:// (or loopback ws://), not `{scheme}://`"
+        ))),
+    }
+}
 
 /// Top-level JSON configuration file passed to `renoa-cli-node serve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,11 +150,7 @@ impl NodeConfig {
     /// Returns [`NodeError::Configuration`] on invalid endpoint, duplicate/invalid
     /// target IDs, missing workspace directories, or invalid target cards.
     pub fn validate(&self) -> Result<(), NodeError> {
-        if self.endpoint.trim().is_empty() {
-            return Err(NodeError::Configuration(
-                "coordinator endpoint must not be empty".to_owned(),
-            ));
-        }
+        validate_endpoint(&self.endpoint)?;
         if self.targets.is_empty() {
             return Err(NodeError::Configuration(
                 "at least one target must be configured".to_owned(),

@@ -173,9 +173,10 @@ async fn handle_server(
 ) -> Result<(), NodeError> {
     match message {
         ServerMessage::Execute { task_id, command } => {
-            let cmd_id = command.command_id;
             runtime.store.admit_command(task_id, command).await?;
-            in_flight.admission.remove(&cmd_id);
+            // Preserve any in-flight admission acknowledgement for this command
+            // so a replay arriving before the coordinator's confirmation does
+            // not emit a duplicate acknowledgement.
             running.schedule_pending(Arc::clone(runtime)).await?;
             send_pending(socket, runtime, live, in_flight).await?;
         }

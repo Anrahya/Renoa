@@ -181,14 +181,13 @@ async fn claude_and_agy_targets_advertise_stream_resume_and_reset() {
             r#"#!/usr/bin/env bash
 set -euo pipefail
 resume=""
-prompt=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --resume) resume="$2"; shift 2 ;;
-    --) shift; prompt="$1"; break ;;
     *) shift ;;
   esac
 done
+prompt="$(cat)"
 echo '{"type":"system","subtype":"init","session_id":"claude-sess-1"}'
 echo '{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"WebSearch"}}}'
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude "}}}'
@@ -202,7 +201,6 @@ printf '{"type":"result","is_error":false,"session_id":"claude-sess-1","result":
             r#"#!/usr/bin/env bash
 set -euo pipefail
 conv=""
-prompt=""
 next_conv=0
 for arg in "$@"; do
   if [[ "$next_conv" == "1" ]]; then
@@ -212,9 +210,9 @@ for arg in "$@"; do
   fi
   case "$arg" in
     --conversation) next_conv=1 ;;
-    --print=*) prompt="${arg#--print=}" ;;
   esac
 done
+prompt="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.readline())["message"]["content"], end="")')"
 echo '{"event":"init","conversation_id":"agy-conv-1"}'
 echo '{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":1,"state":"ACTIVE","step_type":"search_web"}}'
 echo '{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Gemini "}}'
@@ -503,6 +501,38 @@ fn config_validation_rejects_reserved_prefix_and_missing_workspace() {
         }],
     };
     assert!(missing_dir.validate().is_err());
+
+    let remote_plaintext = NodeConfig {
+        endpoint: "ws://renoa.live/connect".to_owned(),
+        targets: vec![TargetConfig {
+            id: "cli:ok".to_owned(),
+            name: "Ok".to_owned(),
+            purpose: None,
+            harness: HarnessKind::Agy,
+            binary: None,
+            workspace: temp.path().to_path_buf(),
+            model: None,
+            turbo: false,
+            extra_args: vec![],
+        }],
+    };
+    assert!(remote_plaintext.validate().is_err());
+
+    let remote_tls = NodeConfig {
+        endpoint: "wss://renoa.live/connect".to_owned(),
+        targets: vec![TargetConfig {
+            id: "cli:ok".to_owned(),
+            name: "Ok".to_owned(),
+            purpose: None,
+            harness: HarnessKind::Agy,
+            binary: None,
+            workspace: temp.path().to_path_buf(),
+            model: None,
+            turbo: false,
+            extra_args: vec![],
+        }],
+    };
+    assert!(remote_tls.validate().is_ok());
 }
 
 #[tokio::test]
@@ -659,4 +689,207 @@ echo '{{"event":"result","result":{{"conversation_id":"count-1","status":"SUCCES
     })
     .await
     .expect("idempotency test timed out");
+}
+
+#[tokio::test]
+async fn invalid_enrollment_output_path_preserves_one_use_token() {
+    timeout(Duration::from_secs(10), async {
+        let fixture = HarnessFixture::start().await;
+        let token = fixture
+            .coordinator
+            .create_node_enrollment(
+                fixture.node_id,
+                fixture.principal_id,
+                SystemTime::now() + Duration::from_secs(60),
+            )
+            .await
+            .expect("create node enrollment");
+        let enroll_path = fixture.dir.path().join("enroll.json");
+        fs::write(
+            &enroll_path,
+            serde_json::to_vec(&serde_json::json!({ "token": token })).expect("json"),
+        )
+        .expect("write enrollment");
+        fs::set_permissions(&enroll_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        // Parent path is a regular file, not a directory.
+        let blocking_file = fixture.dir.path().join("not-a-dir");
+        fs::write(&blocking_file, b"occupied").expect("write blocking file");
+        let bad_output = blocking_file.join("device.json");
+        assert!(
+            enroll::enroll(&fixture.endpoint, &enroll_path, &bad_output)
+                .await
+                .is_err()
+        );
+
+        // Token must still be unconsumed and succeed with a valid path.
+        let good_output = fixture.dir.path().join("valid-device.json");
+        enroll::enroll(&fixture.endpoint, &enroll_path, &good_output)
+            .await
+            .expect("enrollment succeeds with preserved token");
+        assert!(enroll::load_credentials(&good_output).is_ok());
+
+        fixture.stop().await;
+    })
+    .await
+    .expect("enrollment preservation test timed out");
+}
+
+#[tokio::test]
+async fn second_bridge_open_is_rejected_without_disrupting_active_turn() {
+    timeout(Duration::from_secs(10), async {
+        let fixture = HarnessFixture::start().await;
+        let workspace = fixture.dir.path().join("desk");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let state_dir = fixture.dir.path().join("state");
+        let started = fixture.dir.path().join("started");
+        let release = fixture.dir.path().join("release");
+
+        let gated_cli = write_script(
+            &fixture.dir.path().join("gated-claude.sh"),
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+echo '{{"type":"system","subtype":"init","session_id":"lock-1"}}'
+touch "{}"
+while [[ ! -f "{}" ]]; do sleep 0.02; done
+echo '{{"type":"result","is_error":false,"session_id":"lock-1","result":"first bridge won"}}'
+"#,
+                started.display(),
+                release.display()
+            ),
+        );
+
+        let config = NodeConfig {
+            endpoint: fixture.endpoint.clone(),
+            targets: vec![TargetConfig {
+                id: "cli:gated".to_owned(),
+                name: "Gated CLI".to_owned(),
+                purpose: None,
+                harness: HarnessKind::ClaudeCode,
+                binary: Some(gated_cli),
+                workspace,
+                model: None,
+                turbo: false,
+                extra_args: vec![],
+            }],
+        };
+
+        let creds = fixture.enroll_cli_node().await;
+        let node = CliNode::open(config.clone(), creds.clone(), &state_dir).expect("first open");
+        let node_shutdown = CancellationToken::new();
+        let node_handle = tokio::spawn(node.run(node_shutdown.clone()));
+
+        let (surface, mut events) = fixture.connect_surface().await;
+        wait_for_targets(&surface, 1).await;
+
+        let task_id = TaskId::new();
+        surface
+            .open_task(task_id, fixture.node_id, TargetRef::new("cli:gated"))
+            .await
+            .expect("open task");
+        surface.attach(task_id, None).await.expect("attach");
+
+        let cmd = CommandId::new();
+        surface
+            .submit(task_id, cmd, CommandInput::from_text("hold"))
+            .await
+            .expect("submit");
+        for _ in 0..80 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(started.exists(), "first turn never started");
+
+        // Second open on the same state directory must be refused without failing the first turn.
+        assert!(CliNode::open(config, creds, &state_dir).is_err());
+
+        fs::write(&release, b"go").expect("release first turn");
+        let (ev, _) = collect_turn(&mut events, cmd).await;
+        assert!(ev.contains(&ExecutionEventKind::AssistantMessage {
+            text: "first bridge won".to_owned(),
+        }));
+        assert!(matches!(
+            ev.last(),
+            Some(ExecutionEventKind::ExecutionTerminated {
+                terminal: ExecutionTerminal::Completed
+            })
+        ));
+
+        node_shutdown.cancel();
+        node_handle.await.expect("join").expect("clean shutdown");
+        fixture.stop().await;
+    })
+    .await
+    .expect("state lock test timed out");
+}
+
+#[tokio::test]
+async fn large_prompt_above_arg_max_travels_over_stdin() {
+    timeout(Duration::from_secs(10), async {
+        let fixture = HarnessFixture::start().await;
+        let workspace = fixture.dir.path().join("desk");
+        fs::create_dir_all(&workspace).expect("workspace");
+
+        let echo_len_cli = write_script(
+            &fixture.dir.path().join("len-claude.sh"),
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+len="$(wc -c | tr -d ' ')"
+printf '{"type":"result","is_error":false,"session_id":"big-1","result":"bytes=%s"}\n' "$len"
+"#,
+        );
+
+        let config = NodeConfig {
+            endpoint: fixture.endpoint.clone(),
+            targets: vec![TargetConfig {
+                id: "cli:big".to_owned(),
+                name: "Big Prompt CLI".to_owned(),
+                purpose: None,
+                harness: HarnessKind::ClaudeCode,
+                binary: Some(echo_len_cli),
+                workspace,
+                model: None,
+                turbo: false,
+                extra_args: vec![],
+            }],
+        };
+
+        let creds = fixture.enroll_cli_node().await;
+        let node =
+            CliNode::open(config, creds, &fixture.dir.path().join("state")).expect("open CLI node");
+        let node_shutdown = CancellationToken::new();
+        let node_handle = tokio::spawn(node.run(node_shutdown.clone()));
+
+        let (surface, mut events) = fixture.connect_surface().await;
+        wait_for_targets(&surface, 1).await;
+
+        let task_id = TaskId::new();
+        surface
+            .open_task(task_id, fixture.node_id, TargetRef::new("cli:big"))
+            .await
+            .expect("open task");
+        surface.attach(task_id, None).await.expect("attach");
+
+        // 160 KiB exceeds Linux's 128 KiB single-argument limit.
+        let big_prompt = "a".repeat(160 * 1024);
+        let cmd = CommandId::new();
+        surface
+            .submit(task_id, cmd, CommandInput::from_text(big_prompt))
+            .await
+            .expect("submit 160 KiB prompt");
+        let (ev, _) = collect_turn(&mut events, cmd).await;
+        assert!(ev.contains(&ExecutionEventKind::AssistantMessage {
+            text: format!("bytes={}", 160 * 1024),
+        }));
+
+        node_shutdown.cancel();
+        node_handle.await.expect("join").expect("clean shutdown");
+        fixture.stop().await;
+    })
+    .await
+    .expect("large prompt test timed out");
 }

@@ -22,6 +22,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 tokio-util.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

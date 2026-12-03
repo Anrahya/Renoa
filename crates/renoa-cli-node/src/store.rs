@@ -33,13 +33,15 @@ pub(crate) struct CommandRecord {
 #[derive(Clone)]
 pub(crate) struct CliStore {
     path: Arc<PathBuf>,
+    _state_lock: Arc<std::fs::File>,
 }
 
 impl CliStore {
     pub(crate) fn open(path: &Path) -> Result<Self, NodeError> {
-        initialize(path)?;
+        let lock = initialize(path)?;
         Ok(Self {
             path: Arc::new(path.to_path_buf()),
+            _state_lock: Arc::new(lock),
         })
     }
 

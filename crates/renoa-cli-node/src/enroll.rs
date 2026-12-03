@@ -17,7 +17,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
-use crate::NodeError;
+use crate::{NodeError, config::validate_endpoint};
 
 const MAX_ENROLLMENT_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -30,24 +30,24 @@ struct EnrollmentDocument {
 /// Claims a coordinator node enrollment token and writes the issued device
 /// credentials to a new `0600` file at `output_path`.
 ///
+/// Validates the endpoint, reads the enrollment file, and reserves the `0600`
+/// destination file before contacting the coordinator so local path errors
+/// never consume a one-use enrollment token or leave residue behind.
+///
 /// # Errors
 ///
-/// Fails if `output_path` already exists (including as a dangling symlink),
-/// the enrollment file is unreadable or malformed, or the coordinator rejects
-/// enrollment.
+/// Fails if the endpoint is invalid, `output_path` cannot be reserved as a new
+/// owner-only file, the enrollment file is unreadable or malformed, or the
+/// coordinator rejects enrollment.
 pub async fn enroll(
     endpoint: &str,
     enrollment_path: &Path,
     output_path: &Path,
 ) -> Result<(), NodeError> {
-    if fs::symlink_metadata(output_path).is_ok() {
-        return Err(NodeError::Configuration(format!(
-            "credentials output `{}` already exists",
-            output_path.display()
-        )));
-    }
+    validate_endpoint(endpoint)?;
     let bytes = read_private_file(enrollment_path)?;
     let doc: EnrollmentDocument = serde_json::from_slice(&bytes)?;
+    let mut reserved = ReservedSecretFile::reserve(output_path)?;
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_ENROLLMENT_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_ENROLLMENT_MESSAGE_BYTES));
@@ -100,7 +100,9 @@ pub async fn enroll(
         }
     };
 
-    write_credentials(output_path, &credentials)?;
+    let mut encoded = serde_json::to_vec(&credentials)?;
+    encoded.push(b'\n');
+    reserved.commit(&encoded)?;
     let _ = socket.close(None).await;
     Ok(())
 }
@@ -157,23 +159,83 @@ fn in_systemd_credentials_dir(path: &Path) -> bool {
     std::env::var_os("CREDENTIALS_DIRECTORY").is_some_and(|dir| path.starts_with(Path::new(&dir)))
 }
 
-fn write_credentials(path: &Path, credentials: &DeviceCredentials) -> Result<(), NodeError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+struct ReservedSecretFile {
+    path: std::path::PathBuf,
+    file: Option<fs::File>,
+    committed: bool,
+}
+
+impl ReservedSecretFile {
+    fn reserve(path: &Path) -> Result<Self, NodeError> {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(NodeError::Configuration(format!(
+                "credentials output `{}` already exists",
+                path.display()
+            )));
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            match fs::metadata(parent) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(NodeError::Configuration(format!(
+                        "credentials output parent `{}` is not a directory",
+                        parent.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(parent).map_err(|create_err| {
+                        NodeError::Configuration(format!(
+                            "cannot create credentials directory `{}`: {create_err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                Err(error) => {
+                    return Err(NodeError::Configuration(format!(
+                        "invalid credentials output parent `{}`: {error}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| {
+                NodeError::Configuration(format!(
+                    "cannot reserve credentials output `{}`: {error}",
+                    path.display()
+                ))
+            })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file: Some(file),
+            committed: false,
+        })
     }
-    let mut encoded = serde_json::to_vec(credentials)?;
-    encoded.push(b'\n');
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    if let Err(error) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error.into());
+
+    fn commit(&mut self, bytes: &[u8]) -> Result<(), NodeError> {
+        let Some(mut file) = self.file.take() else {
+            return Err(NodeError::Configuration(
+                "reserved credentials file already consumed".to_owned(),
+            ));
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        self.committed = true;
+        Ok(())
     }
-    Ok(())
+}
+
+impl Drop for ReservedSecretFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.file.take();
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }

@@ -12,7 +12,7 @@ use nix::{
 };
 use renoa_protocol::normalize_activity;
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader},
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     process::{Child, Command},
     sync::mpsc,
 };
@@ -92,18 +92,21 @@ pub async fn run_turn(
     if cancel.is_cancelled() {
         return Err(TurnFailure::Cancelled);
     }
-    let (args, mut parser) = match target.harness {
+    let (args, stdin_payload, mut parser) = match target.harness {
         HarnessKind::ClaudeCode => (
             claude::build_args(target, request),
+            claude::encode_stdin(&request.prompt),
             StreamParser::Claude(claude::ClaudeParser::default()),
         ),
         HarnessKind::Agy => (
             agy::build_args(target, request),
+            agy::encode_stdin(&request.prompt),
             StreamParser::Agy(agy::AgyParser::default()),
         ),
     };
 
-    let (mut child, child_pid, stdout, stderr) = spawn_harness_child(target, &args)?;
+    let (mut child, child_pid, stdin, stdout, stderr) = spawn_harness_child(target, &args)?;
+    let stdin_task = tokio::spawn(write_and_close_stdin(stdin, stdin_payload));
     let stderr_task = tokio::spawn(read_bounded_stderr(stderr));
     let mut reader = BufReader::new(stdout);
     let mut line_buf = Vec::new();
@@ -113,6 +116,7 @@ pub async fn run_turn(
         line_buf.clear();
         tokio::select! {
             () = cancel.cancelled() => {
+                stdin_task.abort();
                 terminate_process_group(&mut child, child_pid).await;
                 stderr_task.abort();
                 return Err(TurnFailure::Cancelled);
@@ -127,6 +131,7 @@ pub async fn run_turn(
                             parsed_events.clear();
                             parser.parse_line(trimmed, &mut parsed_events);
                             if !forward_events(&sink, &mut parsed_events, &cancel).await {
+                                stdin_task.abort();
                                 terminate_process_group(&mut child, child_pid).await;
                                 stderr_task.abort();
                                 return Err(TurnFailure::Cancelled);
@@ -134,6 +139,7 @@ pub async fn run_turn(
                         }
                     }
                     Err(error) => {
+                        stdin_task.abort();
                         terminate_process_group(&mut child, child_pid).await;
                         stderr_task.abort();
                         return Err(TurnFailure::Failed(format!("failed reading CLI stdout: {error}")));
@@ -145,11 +151,13 @@ pub async fn run_turn(
 
     let status = tokio::select! {
         () = cancel.cancelled() => {
+            stdin_task.abort();
             terminate_process_group(&mut child, child_pid).await;
             stderr_task.abort();
             return Err(TurnFailure::Cancelled);
         }
         status = child.wait() => {
+            stdin_task.abort();
             status.map_err(|error| TurnFailure::Failed(format!("failed waiting for CLI: {error}")))?
         }
     };
@@ -178,6 +186,7 @@ fn spawn_harness_child(
     (
         Child,
         Option<u32>,
+        tokio::process::ChildStdin,
         tokio::process::ChildStdout,
         tokio::process::ChildStderr,
     ),
@@ -187,7 +196,7 @@ fn spawn_harness_child(
     command
         .args(args)
         .current_dir(&target.workspace)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -199,6 +208,10 @@ fn spawn_harness_child(
         ))
     })?;
     let pid = child.id();
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| TurnFailure::Failed("child stdin was not piped".to_owned()))?;
     let stdout = child
         .stdout
         .take()
@@ -207,7 +220,12 @@ fn spawn_harness_child(
         .stderr
         .take()
         .ok_or_else(|| TurnFailure::Failed("child stderr was not piped".to_owned()))?;
-    Ok((child, pid, stdout, stderr))
+    Ok((child, pid, stdin, stdout, stderr))
+}
+
+async fn write_and_close_stdin(mut stdin: tokio::process::ChildStdin, payload: Vec<u8>) {
+    let _ = stdin.write_all(&payload).await;
+    let _ = stdin.shutdown().await;
 }
 
 async fn forward_events(

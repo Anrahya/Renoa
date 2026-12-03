@@ -1,8 +1,8 @@
 //! SQLite schema, private permissions, and startup recovery for interrupted turns.
 
 use std::{
-    fs,
-    os::unix::fs::PermissionsExt as _,
+    fs::{self, File, OpenOptions, TryLockError},
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -46,18 +46,38 @@ CREATE TABLE IF NOT EXISTS execution_events (
 );
 ";
 
-pub(super) fn initialize(path: &Path) -> Result<(), NodeError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
+pub(super) fn initialize(path: &Path) -> Result<File, NodeError> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    let lock = acquire_state_lock(&parent.join("cli-node.lock"))?;
     let mut conn = open_conn(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     conn.execute_batch(SCHEMA).map_err(store_err)?;
     fail_interrupted_executions(&mut conn)?;
-    Ok(())
+    Ok(lock)
+}
+
+fn acquire_state_lock(lock_path: &Path) -> Result<File, NodeError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    fs::set_permissions(lock_path, fs::Permissions::from_mode(0o600))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(NodeError::Configuration(format!(
+            "state directory `{}` is already locked by another renoa-cli-node process",
+            lock_path.parent().unwrap_or(lock_path).display()
+        ))),
+        Err(TryLockError::Error(error)) => Err(NodeError::Io(error)),
+    }
 }
 
 pub(super) fn open_conn(path: &Path) -> Result<Connection, NodeError> {

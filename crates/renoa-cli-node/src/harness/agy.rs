@@ -9,10 +9,17 @@ use crate::{
     },
 };
 
-/// Builds the argument vector for one headless Antigravity CLI turn.
+/// Builds the argument vector for one headless Antigravity CLI turn using
+/// `stream-json` over stdin so prompts never appear in process arguments or
+/// hit `ARG_MAX`.
 #[must_use]
 pub fn build_args(target: &TargetConfig, request: &TurnRequest) -> Vec<String> {
-    let mut args = vec!["--output-format".to_owned(), "stream-json".to_owned()];
+    let mut args = vec![
+        "--input-format".to_owned(),
+        "stream-json".to_owned(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+    ];
     if target.turbo {
         args.push("--dangerously-skip-permissions".to_owned());
     }
@@ -25,8 +32,19 @@ pub fn build_args(target: &TargetConfig, request: &TurnRequest) -> Vec<String> {
         args.push(conversation_id.clone());
     }
     args.extend(target.extra_args.iter().cloned());
-    args.push(format!("--print={}", request.prompt));
     args
+}
+
+/// Encodes one `user` NDJSON turn line for `agy --input-format stream-json`.
+#[must_use]
+pub fn encode_stdin(prompt: &str) -> Vec<u8> {
+    let mut line = serde_json::json!({
+        "event": "user",
+        "message": { "content": prompt },
+    })
+    .to_string();
+    line.push('\n');
+    line.into_bytes()
 }
 
 #[derive(Default)]

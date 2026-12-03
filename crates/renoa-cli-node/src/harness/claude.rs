@@ -9,7 +9,9 @@ use crate::{
     },
 };
 
-/// Builds the argument vector for one headless Claude Code turn.
+/// Builds the argument vector for one headless Claude Code turn. The prompt
+/// itself travels on stdin so it never appears in process arguments or hits
+/// `ARG_MAX`.
 #[must_use]
 pub fn build_args(target: &TargetConfig, request: &TurnRequest) -> Vec<String> {
     let mut args = vec![
@@ -31,9 +33,13 @@ pub fn build_args(target: &TargetConfig, request: &TurnRequest) -> Vec<String> {
         args.push(session_id.clone());
     }
     args.extend(target.extra_args.iter().cloned());
-    args.push("--".to_owned());
-    args.push(request.prompt.clone());
     args
+}
+
+/// Encodes the prompt written to Claude Code's stdin.
+#[must_use]
+pub fn encode_stdin(prompt: &str) -> Vec<u8> {
+    prompt.as_bytes().to_vec()
 }
 
 #[derive(Default)]
