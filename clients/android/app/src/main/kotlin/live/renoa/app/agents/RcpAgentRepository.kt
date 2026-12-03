@@ -258,7 +258,8 @@ class RcpAgentRepository(
                     val state = if (ask != null && room.journal.state.homeRank > AgentState.Wants.homeRank) AgentState.Wants else room.journal.state
                     AgentSummary(
                         id, room.target.name, purpose = hostId?.let(profiles::purpose).orEmpty(), state = state,
-                        glance = room.journal.glance.copy(ask = ask), look = hostId?.let(profiles::look),
+                        glance = room.journal.glance.copy(ask = ask),
+                        look = hostId?.let(profiles::look) ?: fallbackLookForTarget(room.target.target),
                     )
                 }
             // A Host that names no agent, or one not on this roster, marks no one, so the first stands in.

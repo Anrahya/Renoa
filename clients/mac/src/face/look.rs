@@ -125,6 +125,43 @@ pub const PLAIN: Look = Look {
     tuft: false,
 };
 
+/// Default chibi appearance for non-Host targets (such as external CLI bridge
+/// targets) that have no Host-managed appearance endpoint.
+#[must_use]
+pub fn fallback_for_target(target: &str) -> Option<Look> {
+    if target.starts_with("agent:") {
+        return None;
+    }
+    let lower = target.to_ascii_lowercase();
+    if lower.contains("gemini") || lower.contains("agy") {
+        return Some(Look {
+            hair_front: HairFront::SidePart,
+            hair_back: HairBack::None,
+            hair_colour: HairColour::Ink,
+            skin: Skin::Fair,
+            eyes: Eyes::Sparkle,
+            cheeks: Cheeks::Blush,
+            wear: Wear::Headphones,
+            tile: Tile::Cobalt,
+            tuft: true,
+        });
+    }
+    if lower.contains("claude") {
+        return Some(Look {
+            hair_front: HairFront::Fringe,
+            hair_back: HairBack::None,
+            hair_colour: HairColour::Auburn,
+            skin: Skin::Fair,
+            eyes: Eyes::Round,
+            cheeks: Cheeks::Blush,
+            wear: Wear::Glasses,
+            tile: Tile::Clay,
+            tuft: false,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use serde::de::DeserializeOwned;
@@ -169,5 +206,18 @@ mod tests {
             "cat_ears",
         ]);
         every::<Tile>(&["clay", "cobalt", "ochre"]);
+    }
+
+    #[test]
+    fn non_host_cli_targets_get_themed_chibi_looks() {
+        let gemini = super::fallback_for_target("cli:gemini-analyst").expect("gemini look");
+        assert_eq!(gemini.tile, Tile::Cobalt);
+        assert_eq!(gemini.eyes, Eyes::Sparkle);
+
+        let claude = super::fallback_for_target("cli:claude-analyst").expect("claude look");
+        assert_eq!(claude.tile, Tile::Clay);
+        assert_eq!(claude.hair_colour, HairColour::Auburn);
+
+        assert_eq!(super::fallback_for_target("agent:gemini"), None);
     }
 }

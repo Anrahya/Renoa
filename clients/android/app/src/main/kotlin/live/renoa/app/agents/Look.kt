@@ -92,3 +92,39 @@ enum class Tile {
     @SerialName("cobalt") Cobalt,
     @SerialName("ochre") Ochre,
 }
+
+/**
+ * Default chibi appearance for non-Host targets (such as external CLI bridge targets) that have
+ * no Host-managed appearance endpoint.
+ */
+internal fun fallbackLookForTarget(target: String): Look? {
+    if (target.startsWith(AGENT_TARGET)) return null
+    val lower = target.lowercase()
+    return when {
+        "gemini" in lower || "agy" in lower ->
+            Look(
+                hairFront = HairFront.SidePart,
+                hairBack = HairBack.None,
+                hairColour = HairColour.Ink,
+                skin = Skin.Fair,
+                eyes = Eyes.Sparkle,
+                cheeks = Cheeks.Blush,
+                wear = Wear.Headphones,
+                tile = Tile.Cobalt,
+                tuft = true,
+            )
+        "claude" in lower ->
+            Look(
+                hairFront = HairFront.Fringe,
+                hairBack = HairBack.None,
+                hairColour = HairColour.Auburn,
+                skin = Skin.Fair,
+                eyes = Eyes.Round,
+                cheeks = Cheeks.Blush,
+                wear = Wear.Glasses,
+                tile = Tile.Clay,
+                tuft = false,
+            )
+        else -> null
+    }
+}
