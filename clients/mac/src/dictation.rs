@@ -1,12 +1,15 @@
 //! Live streaming dictation over Vertex AI (`gemini-3.5-transcribe-live`) in `VERBATIM` mode.
 
 pub(crate) mod audio;
+mod transcript;
+
+pub(crate) use transcript::{append_committed, compose_text};
 
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose};
 use futures_util::{SinkExt as _, StreamExt as _};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -28,6 +31,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Bounded capacity for dictation UI events; loudness meter samples drop on backpressure.
+pub(crate) const EVENT_CHANNEL_CAPACITY: usize = 64;
 
 /// Short-lived Vertex AI dictation session parameters returned by `POST /v1/host/dictation/token`.
 #[derive(Clone, Deserialize)]
@@ -81,14 +87,14 @@ impl Drop for DictationHandle {
 /// Starts a live dictation session on the shared Tokio runtime.
 pub(crate) fn start(
     token: DictationToken,
-    events: mpsc::UnboundedSender<DictationEvent>,
+    events: mpsc::Sender<DictationEvent>,
 ) -> DictationHandle {
     let (stop_tx, stop_rx) = oneshot::channel();
     let task = crate::link::runtime().spawn(async move {
         if let Err(error) = run_session(token, stop_rx, &events).await {
-            let _ = events.send(DictationEvent::Error(error));
+            let _ = events.send(DictationEvent::Error(error)).await;
         }
-        let _ = events.send(DictationEvent::Stopped);
+        let _ = events.send(DictationEvent::Stopped).await;
     });
     DictationHandle {
         stop_tx: Some(stop_tx),
@@ -96,119 +102,88 @@ pub(crate) fn start(
     }
 }
 
-/// Appends a finalized `VERBATIM` transcription segment to the committed buffer.
-///
-/// In `VERBATIM` mode, Vertex AI emits each finalized utterance as a delta in
-/// `serverContent.inputTranscription.text`. Punctuation-leading, opening-bracket,
-/// and CJK boundaries join without spurious ASCII spaces.
-pub(crate) fn append_committed(committed: &mut String, segment: &str) {
-    let trimmed = segment.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if committed.is_empty() {
-        committed.push_str(trimmed);
-        return;
-    }
-    if needs_space_between(committed, trimmed) {
-        committed.push(' ');
-    }
-    committed.push_str(trimmed);
+#[derive(Serialize)]
+struct SetupEnvelope<'a> {
+    setup: SetupBody<'a>,
 }
 
-/// Combines existing composer text (`prefix`), accumulated finalized `VERBATIM`
-/// transcript (`committed`), and the current live hypothesis (`interim`).
-pub(crate) fn compose_text(prefix: &str, committed: &str, interim: &str) -> String {
-    let dictated = merge_dictated(committed.trim(), interim.trim());
-    match (prefix.is_empty(), dictated.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => prefix.to_owned(),
-        (true, false) => dictated,
-        (false, false) => {
-            if needs_space_between(prefix, &dictated) {
-                format!("{prefix} {dictated}")
-            } else {
-                format!("{prefix}{dictated}")
-            }
-        }
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetupBody<'a> {
+    model: String,
+    generation_config: GenerationConfig,
+    input_audio_transcription: AudioTranscriptionConfig<'a>,
 }
 
-fn merge_dictated(committed: &str, interim: &str) -> String {
-    match (committed.is_empty(), interim.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => committed.to_owned(),
-        (true, false) => interim.to_owned(),
-        (false, false) => {
-            if let Some(rest) = interim.strip_prefix(committed)
-                && (rest.is_empty()
-                    || rest.starts_with(char::is_whitespace)
-                    || starts_with_attaching_punctuation(rest))
-            {
-                interim.to_owned()
-            } else if needs_space_between(committed, interim) {
-                format!("{committed} {interim}")
-            } else {
-                format!("{committed}{interim}")
-            }
-        }
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerationConfig {
+    response_modalities: [&'static str; 1],
 }
 
-fn needs_space_between(left: &str, right: &str) -> bool {
-    let Some(prev) = left.chars().next_back() else {
-        return false;
-    };
-    let Some(next) = right.chars().next() else {
-        return false;
-    };
-    if prev.is_whitespace() || next.is_whitespace() {
-        return false;
-    }
-    if matches!(prev, '(' | '[' | '{' | '“' | '‘') || starts_with_attaching_punctuation(right) {
-        return false;
-    }
-    !(is_cjk(prev) && is_cjk(next))
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioTranscriptionConfig<'a> {
+    mode: &'static str,
+    language_codes: [&'static str; 0],
+    custom_vocabulary: &'a [String],
 }
 
-fn starts_with_attaching_punctuation(text: &str) -> bool {
-    text.chars().next().is_some_and(|ch| {
-        matches!(
-            ch,
-            ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '"' | '”' | '\'' | '’'
-        )
-    })
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioFrameEnvelope<'a> {
+    realtime_input: RealtimeAudio<'a>,
 }
 
-fn is_cjk(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xFF00..=0xFFEF
-    )
+#[derive(Serialize)]
+struct RealtimeAudio<'a> {
+    audio: AudioPayload<'a>,
 }
 
-fn setup_message(token: &DictationToken) -> serde_json::Value {
-    let model_resource = format!(
-        "projects/{}/locations/{}/publishers/google/models/{}",
-        token.project_id, token.location, token.model
-    );
-    serde_json::json!({
-        "setup": {
-            "model": model_resource,
-            "generationConfig": { "responseModalities": ["TEXT"] },
-            "inputAudioTranscription": {
-                "mode": "VERBATIM",
-                "languageCodes": [],
-                "customVocabulary": token.vocabulary,
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioPayload<'a> {
+    data: &'a str,
+    mime_type: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioEndEnvelope {
+    realtime_input: RealtimeAudioEnd,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RealtimeAudioEnd {
+    audio_stream_end: bool,
+}
+
+fn encode_setup_message(token: &DictationToken) -> Result<String, String> {
+    let envelope = SetupEnvelope {
+        setup: SetupBody {
+            model: format!(
+                "projects/{}/locations/{}/publishers/google/models/{}",
+                token.project_id, token.location, token.model
+            ),
+            generation_config: GenerationConfig {
+                response_modalities: ["TEXT"],
             },
-        }
-    })
+            input_audio_transcription: AudioTranscriptionConfig {
+                mode: "VERBATIM",
+                language_codes: [],
+                custom_vocabulary: &token.vocabulary,
+            },
+        },
+    };
+    serde_json::to_string(&envelope)
+        .map_err(|error| format!("Failed to serialize dictation setup: {error}"))
 }
 
 async fn run_session(
     token: DictationToken,
     mut stop_rx: oneshot::Receiver<()>,
-    events: &mpsc::UnboundedSender<DictationEvent>,
+    events: &mpsc::Sender<DictationEvent>,
 ) -> Result<(), String> {
     if !token.ws_url.starts_with("wss://") {
         return Err("Dictation endpoint must use wss://".to_owned());
@@ -232,19 +207,19 @@ async fn run_session(
         .map_err(|_| "Timed out connecting to Vertex AI dictation.".to_owned())?
         .map_err(|error| format!("Could not connect to Vertex AI dictation: {error}"))?;
 
-    let setup = setup_message(&token);
-    timeout(
-        SEND_TIMEOUT,
-        socket.send(Message::Text(setup.to_string().into())),
-    )
-    .await
-    .map_err(|_| "Timed out configuring Vertex AI dictation.".to_owned())?
-    .map_err(|error| format!("Failed to configure dictation session: {error}"))?;
+    let setup_json = encode_setup_message(&token)?;
+    timeout(SEND_TIMEOUT, socket.send(Message::Text(setup_json.into())))
+        .await
+        .map_err(|_| "Timed out configuring Vertex AI dictation.".to_owned())?
+        .map_err(|error| format!("Failed to configure dictation session: {error}"))?;
 
     wait_for_setup_complete(&mut socket).await?;
 
     let mut mic = MicStream::start()?;
-    let _ = events.send(DictationEvent::Listening);
+    if events.send(DictationEvent::Listening).await.is_err() {
+        mic.stop().await;
+        return Ok(());
+    }
 
     let mut saw_audio = false;
     loop {
@@ -258,23 +233,21 @@ async fn run_session(
                 match chunk? {
                     Some(pcm) => {
                         saw_audio = true;
-                        let _ = events.send(DictationEvent::Level(pcm.level));
+                        let _ = events.try_send(DictationEvent::Level(pcm.level));
                         let encoded = general_purpose::STANDARD.encode(&pcm.bytes);
-                        let frame = serde_json::json!({
-                            "realtimeInput": {
-                                "audio": {
-                                    "data": encoded,
-                                    "mimeType": "audio/pcm;rate=16000",
-                                }
-                            }
-                        });
-                        timeout(
-                            SEND_TIMEOUT,
-                            socket.send(Message::Text(frame.to_string().into())),
-                        )
-                        .await
-                        .map_err(|_| "Timed out sending audio to Vertex AI.".to_owned())?
-                        .map_err(|error| format!("Dictation connection lost: {error}"))?;
+                        let frame = serde_json::to_string(&AudioFrameEnvelope {
+                            realtime_input: RealtimeAudio {
+                                audio: AudioPayload {
+                                    data: &encoded,
+                                    mime_type: "audio/pcm;rate=16000",
+                                },
+                            },
+                        })
+                        .map_err(|error| format!("Failed to encode audio frame: {error}"))?;
+                        timeout(SEND_TIMEOUT, socket.send(Message::Text(frame.into())))
+                            .await
+                            .map_err(|_| "Timed out sending audio to Vertex AI.".to_owned())?
+                            .map_err(|error| format!("Dictation connection lost: {error}"))?;
                     }
                     None => {
                         mic.stop().await;
@@ -283,7 +256,7 @@ async fn run_session(
                 }
             }
             incoming = socket.next() => {
-                if !handle_incoming(incoming, events)? {
+                if matches!(parse_incoming(incoming, events).await?, StreamStep::Closed) {
                     mic.stop().await;
                     return Ok(());
                 }
@@ -292,12 +265,13 @@ async fn run_session(
     }
 
     if saw_audio {
-        let end = serde_json::json!({ "realtimeInput": { "audioStreamEnd": true } });
-        let _ = timeout(
-            SEND_TIMEOUT,
-            socket.send(Message::Text(end.to_string().into())),
-        )
-        .await;
+        if let Ok(end) = serde_json::to_string(&AudioEndEnvelope {
+            realtime_input: RealtimeAudioEnd {
+                audio_stream_end: true,
+            },
+        }) {
+            let _ = timeout(SEND_TIMEOUT, socket.send(Message::Text(end.into()))).await;
+        }
         let deadline = Instant::now() + FINALIZE_TIMEOUT;
         while let Ok(incoming) = timeout(
             deadline.saturating_duration_since(Instant::now()),
@@ -305,7 +279,10 @@ async fn run_session(
         )
         .await
         {
-            if !handle_incoming_finalizing(incoming, events)? {
+            if !matches!(
+                parse_incoming(incoming, events).await?,
+                StreamStep::Continue
+            ) {
                 break;
             }
         }
@@ -317,6 +294,12 @@ async fn run_session(
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetupReply {
+    setup_complete: Option<IgnoredAny>,
+}
+
 async fn wait_for_setup_complete(socket: &mut WsStream) -> Result<(), String> {
     let deadline = Instant::now() + SETUP_TIMEOUT;
     loop {
@@ -326,16 +309,16 @@ async fn wait_for_setup_complete(socket: &mut WsStream) -> Result<(), String> {
         }
         match timeout(remaining, socket.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
-                let parsed: serde_json::Value = serde_json::from_str(&text)
+                let parsed: SetupReply = serde_json::from_str(&text)
                     .map_err(|error| format!("Invalid Vertex setup reply: {error}"))?;
-                if parsed.get("setupComplete").is_some() {
+                if parsed.setup_complete.is_some() {
                     return Ok(());
                 }
             }
             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                let parsed: SetupReply = serde_json::from_slice(&bytes)
                     .map_err(|error| format!("Invalid Vertex setup reply: {error}"))?;
-                if parsed.get("setupComplete").is_some() {
+                if parsed.setup_complete.is_some() {
                     return Ok(());
                 }
             }
@@ -380,24 +363,16 @@ struct TranscriptionFragment {
     text: String,
 }
 
-fn handle_incoming(
-    incoming: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-    events: &mpsc::UnboundedSender<DictationEvent>,
-) -> Result<bool, String> {
-    parse_incoming(incoming, events).map(|(open, _)| open)
+enum StreamStep {
+    Continue,
+    TurnDone,
+    Closed,
 }
 
-fn handle_incoming_finalizing(
+async fn parse_incoming(
     incoming: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-    events: &mpsc::UnboundedSender<DictationEvent>,
-) -> Result<bool, String> {
-    parse_incoming(incoming, events).map(|(open, done)| open && !done)
-}
-
-fn parse_incoming(
-    incoming: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-    events: &mpsc::UnboundedSender<DictationEvent>,
-) -> Result<(bool, bool), String> {
+    events: &mpsc::Sender<DictationEvent>,
+) -> Result<StreamStep, String> {
     let reply = match incoming {
         Some(Ok(Message::Text(text))) => serde_json::from_str::<LiveReply>(&text),
         Some(Ok(Message::Binary(bytes))) => serde_json::from_slice::<LiveReply>(&bytes),
@@ -411,25 +386,39 @@ fn parse_incoming(
             };
             return Err(format!("Vertex AI closed dictation: {reason}"));
         }
-        Some(Ok(Message::Close(_))) | None => return Ok((false, true)),
+        Some(Ok(Message::Close(_))) | None => return Ok(StreamStep::Closed),
         Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
-            return Ok((true, false));
+            return Ok(StreamStep::Continue);
         }
         Some(Err(error)) => return Err(format!("Dictation stream error: {error}")),
     };
     let Ok(reply) = reply else {
-        return Ok((true, false));
+        return Ok(StreamStep::Continue);
     };
     let Some(content) = reply.server_content else {
-        return Ok((true, false));
+        return Ok(StreamStep::Continue);
     };
-    if let Some(interim) = content.interim_input_transcription {
-        let _ = events.send(DictationEvent::Interim(interim.text));
+    if let Some(interim) = content.interim_input_transcription
+        && events
+            .send(DictationEvent::Interim(interim.text))
+            .await
+            .is_err()
+    {
+        return Ok(StreamStep::Closed);
     }
-    if let Some(finalized) = content.input_transcription {
-        let _ = events.send(DictationEvent::Committed(finalized.text));
+    if let Some(finalized) = content.input_transcription
+        && events
+            .send(DictationEvent::Committed(finalized.text))
+            .await
+            .is_err()
+    {
+        return Ok(StreamStep::Closed);
     }
-    Ok((true, content.generation_complete || content.turn_complete))
+    if content.generation_complete || content.turn_complete {
+        Ok(StreamStep::TurnDone)
+    } else {
+        Ok(StreamStep::Continue)
+    }
 }
 
 #[cfg(test)]

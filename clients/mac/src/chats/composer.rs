@@ -38,10 +38,10 @@ impl Chats {
         let stopping = running.is_some_and(|id| self.stopping.contains(&id));
         let stoppable = self.linked && running.is_some() && !stopping;
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
-        let dictate_phase = self.dictation.phase;
+        let dictate_phase = self.dictation.phase();
         let dictate_active = self.dictation.active();
         let dictate_listening = dictate_phase == DictatePhase::Listening;
-        let dictate_level = self.dictation.smooth_level;
+        let dictate_level = self.dictation.smooth_level();
         let dictate_elapsed = self.dictation.elapsed_secs();
         let dictatable = self.linked && self.chosen_task().is_some();
 

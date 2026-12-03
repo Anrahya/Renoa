@@ -150,67 +150,58 @@ impl RoundedRect {
 
     fn sample(&self, t: f32) -> Point<Pixels> {
         let mut d = t.rem_euclid(1.0) * self.perimeter;
-        let (x, y) = if d <= self.straight_w {
-            (self.left + self.radius + d, self.top)
+        if d <= self.straight_w {
+            return point(px(self.left + self.radius + d), px(self.top));
+        }
+        d -= self.straight_w;
+        if d <= self.corner && self.corner > 0.0 {
+            let angle = -FRAC_PI_2 + (d / self.corner) * FRAC_PI_2;
+            return point(
+                px(self.left + self.width - self.radius + self.radius * angle.cos()),
+                px(self.top + self.radius + self.radius * angle.sin()),
+            );
+        }
+        d = (d - self.corner).max(0.0);
+        if d <= self.straight_h {
+            return point(px(self.left + self.width), px(self.top + self.radius + d));
+        }
+        d -= self.straight_h;
+        if d <= self.corner && self.corner > 0.0 {
+            let angle = (d / self.corner) * FRAC_PI_2;
+            return point(
+                px(self.left + self.width - self.radius + self.radius * angle.cos()),
+                px(self.top + self.height - self.radius + self.radius * angle.sin()),
+            );
+        }
+        d = (d - self.corner).max(0.0);
+        if d <= self.straight_w {
+            return point(
+                px(self.left + self.width - self.radius - d),
+                px(self.top + self.height),
+            );
+        }
+        d -= self.straight_w;
+        if d <= self.corner && self.corner > 0.0 {
+            let angle = FRAC_PI_2 + (d / self.corner) * FRAC_PI_2;
+            return point(
+                px(self.left + self.radius + self.radius * angle.cos()),
+                px(self.top + self.height - self.radius + self.radius * angle.sin()),
+            );
+        }
+        d = (d - self.corner).max(0.0);
+        if d <= self.straight_h {
+            return point(px(self.left), px(self.top + self.height - self.radius - d));
+        }
+        d = (d - self.straight_h).max(0.0);
+        let angle = if self.corner > 0.0 {
+            PI + (d / self.corner).min(1.0) * FRAC_PI_2
         } else {
-            d -= self.straight_w;
-            if d <= self.corner && self.corner > 0.0 {
-                let angle = -FRAC_PI_2 + (d / self.corner) * FRAC_PI_2;
-                (
-                    self.left + self.width - self.radius + self.radius * angle.cos(),
-                    self.top + self.radius + self.radius * angle.sin(),
-                )
-            } else {
-                d = (d - self.corner).max(0.0);
-                if d <= self.straight_h {
-                    (self.left + self.width, self.top + self.radius + d)
-                } else {
-                    d -= self.straight_h;
-                    if d <= self.corner && self.corner > 0.0 {
-                        let angle = (d / self.corner) * FRAC_PI_2;
-                        (
-                            self.left + self.width - self.radius + self.radius * angle.cos(),
-                            self.top + self.height - self.radius + self.radius * angle.sin(),
-                        )
-                    } else {
-                        d = (d - self.corner).max(0.0);
-                        if d <= self.straight_w {
-                            (
-                                self.left + self.width - self.radius - d,
-                                self.top + self.height,
-                            )
-                        } else {
-                            d -= self.straight_w;
-                            if d <= self.corner && self.corner > 0.0 {
-                                let angle = FRAC_PI_2 + (d / self.corner) * FRAC_PI_2;
-                                (
-                                    self.left + self.radius + self.radius * angle.cos(),
-                                    self.top + self.height - self.radius
-                                        + self.radius * angle.sin(),
-                                )
-                            } else {
-                                d = (d - self.corner).max(0.0);
-                                if d <= self.straight_h {
-                                    (self.left, self.top + self.height - self.radius - d)
-                                } else {
-                                    d = (d - self.straight_h).max(0.0);
-                                    let angle = if self.corner > 0.0 {
-                                        PI + (d / self.corner).min(1.0) * FRAC_PI_2
-                                    } else {
-                                        PI
-                                    };
-                                    (
-                                        self.left + self.radius + self.radius * angle.cos(),
-                                        self.top + self.radius + self.radius * angle.sin(),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            PI
         };
-        point(px(x), px(y))
+        point(
+            px(self.left + self.radius + self.radius * angle.cos()),
+            px(self.top + self.radius + self.radius * angle.sin()),
+        )
     }
 
     fn stroke_loop(&self, width: f32, color: Hsla, window: &mut Window) {

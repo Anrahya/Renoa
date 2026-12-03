@@ -94,7 +94,6 @@ const RECORDERS: &[(&str, &[&str])] = &[];
 impl MicStream {
     /// Starts capturing audio from the default system microphone.
     pub(crate) fn start() -> Result<Self, String> {
-        let mut last_error = None;
         for (program, args) in RECORDERS {
             let mut command = Command::new(program);
             command
@@ -119,9 +118,7 @@ impl MicStream {
                         header_checked: false,
                     });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    last_error = Some(error);
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(format!(
                         "Could not start {program} for microphone input: {error}"
@@ -134,7 +131,6 @@ impl MicStream {
         } else {
             "Install PipeWire (`pw-record`) or `alsa-utils` (`arecord`) to enable microphone dictation."
         };
-        let _ = last_error;
         Err(format!("No microphone recorder found. {hint}"))
     }
 
@@ -275,7 +271,10 @@ pub(crate) fn pcm_level(bytes: &[u8]) -> f32 {
     if count == 0 {
         return 0.0;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "normalized RMS is in [0.0, 1.0]"
+    )]
     let rms = (sum_sq / count as f64).sqrt() as f32;
     // Typical conversational speech sits around RMS 0.02..0.25.
     (rms * 4.5).clamp(0.0, 1.0)

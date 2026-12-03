@@ -1,4 +1,4 @@
-use super::{DictationToken, append_committed, compose_text, setup_message};
+use super::{DictationToken, append_committed, compose_text, encode_setup_message};
 
 #[test]
 fn setup_message_uses_verbatim_mode_and_vocabulary() {
@@ -10,7 +10,8 @@ fn setup_message_uses_verbatim_mode_and_vocabulary() {
         ws_url: "wss://aiplatform.googleapis.com/ws/test".to_owned(),
         vocabulary: vec!["Renoa".to_owned(), "Elita".to_owned()],
     };
-    let setup = setup_message(&token);
+    let raw = encode_setup_message(&token).expect("encode setup message");
+    let setup: serde_json::Value = serde_json::from_str(&raw).expect("parse setup JSON");
     assert_eq!(
         setup["setup"]["inputAudioTranscription"]["mode"],
         serde_json::json!("VERBATIM")

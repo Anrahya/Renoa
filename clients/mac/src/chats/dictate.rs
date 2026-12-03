@@ -14,7 +14,8 @@ pub(super) use halo::{paint_dictation_halo, paint_dictation_sheen};
 use super::{Chats, keys};
 use crate::{
     dictation::{
-        self, DictationEvent, DictationHandle, DictationToken, append_committed, compose_text,
+        self, DictationEvent, DictationHandle, DictationToken, EVENT_CHANNEL_CAPACITY,
+        append_committed, compose_text,
     },
     link::{
         Command,
@@ -33,15 +34,14 @@ pub(super) enum DictatePhase {
     Finalizing,
 }
 
-#[derive(Default)]
-pub(super) struct DictateState {
-    pub(super) phase: DictatePhase,
-    pub(super) level: f32,
-    pub(super) smooth_level: f32,
-    pub(super) notice: Option<String>,
-    started_at: Option<Instant>,
-    generation: u64,
-    task_id: Option<TaskId>,
+/// Active-only dictation state; dropping it cancels the Tokio recorder/socket
+/// handle, UI worker, and animation ticker together so idle holds zero live state.
+struct ActiveSession {
+    phase: DictatePhase,
+    level: f32,
+    smooth_level: f32,
+    started_at: Instant,
+    task_id: TaskId,
     prefix: String,
     committed: String,
     interim: String,
@@ -51,6 +51,13 @@ pub(super) struct DictateState {
     _anim: Option<Task<()>>,
 }
 
+#[derive(Default)]
+pub(super) struct DictateState {
+    pub(super) notice: Option<String>,
+    generation: u64,
+    session: Option<ActiveSession>,
+}
+
 impl DictateState {
     #[cfg(test)]
     pub(super) const fn generation(&self) -> u64 {
@@ -58,16 +65,29 @@ impl DictateState {
     }
 
     pub(super) const fn active(&self) -> bool {
-        !matches!(self.phase, DictatePhase::Idle)
+        self.session.is_some()
+    }
+
+    pub(super) fn phase(&self) -> DictatePhase {
+        self.session
+            .as_ref()
+            .map_or(DictatePhase::Idle, |session| session.phase)
+    }
+
+    pub(super) fn smooth_level(&self) -> f32 {
+        self.session
+            .as_ref()
+            .map_or(0.0, |session| session.smooth_level)
     }
 
     pub(super) fn elapsed_secs(&self) -> f32 {
-        self.started_at
-            .map_or(0.0, |started| started.elapsed().as_secs_f32())
+        self.session
+            .as_ref()
+            .map_or(0.0, |session| session.started_at.elapsed().as_secs_f32())
     }
 
     pub(super) fn status_hint(&self) -> Option<String> {
-        match self.phase {
+        match self.phase() {
             DictatePhase::Idle => None,
             DictatePhase::Connecting => Some("Starting dictation…".to_owned()),
             DictatePhase::Listening => Some(format!(
@@ -76,20 +96,6 @@ impl DictateState {
             )),
             DictatePhase::Finalizing => Some("Finishing dictation…".to_owned()),
         }
-    }
-
-    fn reset(&mut self) {
-        self.phase = DictatePhase::Idle;
-        self.level = 0.0;
-        self.smooth_level = 0.0;
-        self.started_at = None;
-        self.task_id = None;
-        self.prefix.clear();
-        self.committed.clear();
-        self.interim.clear();
-        self.rendered.clear();
-        self._worker = None;
-        self._anim = None;
     }
 }
 
@@ -104,7 +110,7 @@ impl Chats {
 
     /// Starts live dictation when idle, or stops & finalizes when listening.
     pub(super) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.dictation.phase {
+        match self.dictation.phase() {
             DictatePhase::Idle => self.start_dictation(window, cx),
             DictatePhase::Listening => self.stop_dictation(cx),
             DictatePhase::Connecting | DictatePhase::Finalizing => self.cancel_dictation(cx),
@@ -113,13 +119,16 @@ impl Chats {
 
     /// Stops active dictation and waits briefly for the final verbatim segment.
     pub(super) fn stop_dictation(&mut self, cx: &mut Context<Self>) {
-        if self.dictation.phase != DictatePhase::Listening {
+        let Some(session) = self.dictation.session.as_mut() else {
+            return;
+        };
+        if session.phase != DictatePhase::Listening {
             self.cancel_dictation(cx);
             return;
         }
-        self.dictation.phase = DictatePhase::Finalizing;
-        self.dictation.level = 0.0;
-        if let Some(handle) = self.dictation.handle.as_mut() {
+        session.phase = DictatePhase::Finalizing;
+        session.level = 0.0;
+        if let Some(handle) = session.handle.as_mut() {
             handle.stop();
         }
         cx.notify();
@@ -131,23 +140,27 @@ impl Chats {
     /// `InputEvent::Change` without altering the text, so compare against the last
     /// value rendered by the dictation session.
     pub(super) fn on_composer_change(&mut self, cx: &mut Context<Self>) {
-        if self.dictation.active()
-            && self.composer.read(cx).value().as_ref() != self.dictation.rendered
-        {
+        let changed = self
+            .dictation
+            .session
+            .as_ref()
+            .is_some_and(|session| self.composer.read(cx).value().as_ref() != session.rendered);
+        if changed {
             self.cancel_dictation(cx);
         }
     }
 
     /// Immediately aborts any in-flight dictation without altering the composer.
     pub(super) fn cancel_dictation(&mut self, cx: &mut Context<Self>) {
-        if !self.dictation.active() && self.dictation.handle.is_none() {
+        if self.dictation.session.is_none() {
             return;
         }
         self.dictation.generation = self.dictation.generation.wrapping_add(1);
-        if let Some(handle) = self.dictation.handle.take() {
+        if let Some(mut session) = self.dictation.session.take()
+            && let Some(handle) = session.handle.take()
+        {
             handle.cancel();
         }
-        self.dictation.reset();
         cx.notify();
     }
 
@@ -160,16 +173,23 @@ impl Chats {
         }
         self.dictation.generation = self.dictation.generation.wrapping_add(1);
         let generation = self.dictation.generation;
-        self.dictation.phase = DictatePhase::Connecting;
-        self.dictation.level = 0.0;
-        self.dictation.smooth_level = 0.0;
-        self.dictation.started_at = Some(Instant::now());
         self.dictation.notice = None;
-        self.dictation.task_id = Some(task_id);
-        self.dictation.prefix = self.composer.read(cx).value().to_string();
-        self.dictation.rendered = self.dictation.prefix.clone();
-        self.dictation.committed.clear();
-        self.dictation.interim.clear();
+        let prefix = self.composer.read(cx).value().to_string();
+        let rendered = prefix.clone();
+        self.dictation.session = Some(ActiveSession {
+            phase: DictatePhase::Connecting,
+            level: 0.0,
+            smooth_level: 0.0,
+            started_at: Instant::now(),
+            task_id,
+            prefix,
+            committed: String::new(),
+            interim: String::new(),
+            rendered,
+            handle: None,
+            _worker: None,
+            _anim: None,
+        });
 
         let (answered, rx) = oneshot::channel();
         if self
@@ -208,21 +228,27 @@ impl Chats {
                 }
             };
 
-            let (tx, mut events) = mpsc::unbounded_channel();
+            let (tx, mut events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
             let started = this.update(cx, |this, cx| {
-                if this.dictation.generation != generation
-                    || this.dictation.task_id != Some(task_id)
+                let stale = this.dictation.generation != generation
                     || this.chosen_task() != Some(task_id)
                     || this.on_home
                     || this.sheet.is_some()
-                    || this.jumping.is_some()
-                {
+                    || this.jumping.is_some();
+                if stale {
                     if this.dictation.generation == generation {
                         this.cancel_dictation(cx);
                     }
                     return false;
                 }
-                this.dictation.handle = Some(dictation::start(token, tx));
+                let Some(session) = this.dictation.session.as_mut() else {
+                    return false;
+                };
+                if session.task_id != task_id {
+                    this.cancel_dictation(cx);
+                    return false;
+                }
+                session.handle = Some(dictation::start(token, tx));
                 true
             });
             if !matches!(started, Ok(true)) {
@@ -248,16 +274,19 @@ impl Chats {
             loop {
                 cx.background_executor().timer(ANIM_FRAME).await;
                 let keep_going = this.update(cx, |this, cx| {
-                    if this.dictation.generation != generation || !this.dictation.active() {
+                    if this.dictation.generation != generation {
                         return false;
                     }
-                    let target = this.dictation.level.clamp(0.0, 1.0);
-                    let rate = if target > this.dictation.smooth_level {
+                    let Some(session) = this.dictation.session.as_mut() else {
+                        return false;
+                    };
+                    let target = session.level.clamp(0.0, 1.0);
+                    let rate = if target > session.smooth_level {
                         0.32
                     } else {
                         0.16
                     };
-                    this.dictation.smooth_level += (target - this.dictation.smooth_level) * rate;
+                    session.smooth_level += (target - session.smooth_level) * rate;
                     cx.notify();
                     true
                 });
@@ -266,8 +295,10 @@ impl Chats {
                 }
             }
         });
-        self.dictation._worker = Some(worker);
-        self.dictation._anim = Some(anim);
+        if let Some(session) = self.dictation.session.as_mut() {
+            session._worker = Some(worker);
+            session._anim = Some(anim);
+        }
         cx.notify();
     }
 
@@ -292,30 +323,38 @@ impl Chats {
         }
         match event {
             DictationEvent::Listening => {
-                self.dictation.phase = DictatePhase::Listening;
+                let Some(session) = self.dictation.session.as_mut() else {
+                    return false;
+                };
+                session.phase = DictatePhase::Listening;
                 self.composer
                     .update(cx, |composer, cx| composer.focus(window, cx));
             }
             DictationEvent::Level(level) => {
-                if self.dictation.phase == DictatePhase::Listening {
-                    self.dictation.level = level;
+                if let Some(session) = self.dictation.session.as_mut()
+                    && session.phase == DictatePhase::Listening
+                {
+                    session.level = level;
                 }
             }
             DictationEvent::Interim(text) => {
-                self.dictation.interim = text;
+                if let Some(session) = self.dictation.session.as_mut() {
+                    session.interim = text;
+                }
                 self.sync_dictated_composer(window, cx);
             }
             DictationEvent::Committed(text) => {
-                append_committed(&mut self.dictation.committed, &text);
-                self.dictation.interim.clear();
+                if let Some(session) = self.dictation.session.as_mut() {
+                    append_committed(&mut session.committed, &text);
+                    session.interim.clear();
+                }
                 self.sync_dictated_composer(window, cx);
             }
             DictationEvent::Error(message) => {
                 self.dictation.notice = Some(message);
             }
             DictationEvent::Stopped => {
-                self.dictation.handle = None;
-                self.dictation.reset();
+                self.dictation.session = None;
                 cx.notify();
                 return false;
             }
@@ -325,12 +364,11 @@ impl Chats {
     }
 
     fn sync_dictated_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = compose_text(
-            &self.dictation.prefix,
-            &self.dictation.committed,
-            &self.dictation.interim,
-        );
-        self.dictation.rendered = value.clone();
+        let Some(session) = self.dictation.session.as_mut() else {
+            return;
+        };
+        let value = compose_text(&session.prefix, &session.committed, &session.interim);
+        session.rendered = value.clone();
         let end = end_position(&value);
         self.composer.update(cx, |composer, cx| {
             composer.set_value(value, window, cx);
@@ -342,10 +380,11 @@ impl Chats {
         if self.dictation.generation != generation {
             return;
         }
-        if let Some(handle) = self.dictation.handle.take() {
+        if let Some(mut session) = self.dictation.session.take()
+            && let Some(handle) = session.handle.take()
+        {
             handle.cancel();
         }
-        self.dictation.reset();
         self.dictation.notice = Some(message.to_owned());
         cx.notify();
     }

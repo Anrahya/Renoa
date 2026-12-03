@@ -1742,10 +1742,10 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
     let (window, chats, mut asked, updates) = open(cx);
     let node_id = NodeId::new();
     let task_id = app_chat_task_id(node_id, "renoa");
-    updates.send(Update::Linked(true)).unwrap();
+    updates.send(Update::Linked(true)).expect("send linked");
     updates
         .send(Update::Agents(vec![agent(node_id, "Renoa")]))
-        .unwrap();
+        .expect("send agents");
     cx.run_until_parked();
     while chat_command(&mut asked).is_ok() {}
 
@@ -1757,7 +1757,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
         window.press("shift-enter", cx);
         window.input("Line two", cx);
     })
-    .unwrap();
+    .expect("type multiline draft");
     cx.run_until_parked();
     chats.read_with(cx, |chats, cx| {
         assert_eq!(
@@ -1769,7 +1769,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
     cx.update_window(window, |_, window, cx| {
         window.press("enter", cx);
     })
-    .unwrap();
+    .expect("submit multiline draft");
     cx.run_until_parked();
     let Ok(Command::Send {
         text, steer: true, ..
@@ -1784,7 +1784,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
         window.render_frame(cx);
         window.click("dictate", cx);
     })
-    .unwrap();
+    .expect("click dictate button");
     cx.run_until_parked();
     let mut token_hold = None;
     while let Ok(command) = asked.try_recv() {
@@ -1846,7 +1846,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
         });
         window.render_frame(cx);
     })
-    .unwrap();
+    .expect("apply dictation events");
     chats.read_with(cx, |chats, cx| {
         let composer = chats.composer.read(cx);
         let expected = "First sentence. Second sentence. still speaking";
@@ -1871,7 +1871,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
         });
         window.render_frame(cx);
     })
-    .unwrap();
+    .expect("stop dictation");
     chats.read_with(cx, |chats, cx| {
         assert!(!chats.dictation.active());
         assert_eq!(
@@ -1887,7 +1887,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
         window.render_frame(cx);
         window.click("dictate", cx);
     })
-    .unwrap();
+    .expect("restart dictation");
     cx.run_until_parked();
     let mut token_hold_2 = None;
     while let Ok(command) = asked.try_recv() {
@@ -1911,7 +1911,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
         });
         window.input(" (edited)", cx);
     })
-    .unwrap();
+    .expect("type manual edit during dictation");
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         chats.update(cx, |chats, cx| {
@@ -1927,7 +1927,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
             );
         });
     })
-    .unwrap();
+    .expect("reject stale chunk after manual edit");
     chats.read_with(cx, |chats, cx| {
         assert!(!chats.dictation.active());
         assert_eq!(

@@ -2,33 +2,27 @@
 //! live dictation (`gemini-3.5-transcribe-live`), keeping the GCP service account
 //! key on the Host only.
 
+mod credentials;
+
 use std::{
     collections::HashSet,
     fmt,
-    fs::{self, File},
-    io::Read as _,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose};
 use renoa_local::{LocalHost, MAX_AGENT_PAGE};
-use reqwest::{Url, redirect::Policy};
-use ring::{
-    digest::{SHA256, digest},
-    rand::SystemRandom,
-    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
-};
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::bridge::NodeError;
 
 use super::reply::{NOT_FOUND, Reply, UNAVAILABLE, log};
+use credentials::{key_digest, load_service_account, sign_service_account_jwt, validate_token_uri};
 
 const SERVICE_ACCOUNT_FILE: &str = "vertex-service-account.json";
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
-const ALLOWED_TOKEN_HOST: &str = "oauth2.googleapis.com";
 const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 const VERTEX_LOCATION: &str = "global";
 const VERTEX_MODEL: &str = "gemini-3.5-transcribe-live";
@@ -36,7 +30,6 @@ const VERTEX_WS_URL: &str = "wss://aiplatform.googleapis.com/ws/google.cloud.aip
 const TOKEN_LIFETIME_SECS: u64 = 3600;
 const REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 const TOKEN_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CREDENTIAL_BYTES: u64 = 64 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_VOCABULARY_TERMS: usize = 100;
 const MAX_TERM_CHARS: usize = 64;
@@ -68,19 +61,15 @@ impl fmt::Debug for CachedToken {
 }
 
 #[derive(Deserialize)]
-struct ServiceAccount {
-    client_email: String,
-    private_key: String,
-    project_id: String,
-    #[serde(default)]
-    token_uri: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct TokenExchangeResponse {
     access_token: String,
     #[serde(default)]
     expires_in: Option<u64>,
+}
+
+struct MintedToken {
+    project_id: String,
+    access_token: String,
 }
 
 #[derive(Serialize)]
@@ -123,8 +112,13 @@ impl DictationControl {
         })
     }
 
-    async fn mint(&self) -> Result<(String, String), TokenError> {
-        let account = load_service_account(&self.credential_path)?;
+    async fn mint(&self) -> Result<MintedToken, TokenError> {
+        let path = self.credential_path.clone();
+        let account = tokio::task::spawn_blocking(move || load_service_account(&path))
+            .await
+            .map_err(|error| {
+                TokenError::Config(format!("credential load task failed: {error}"))
+            })??;
         let token_uri = account
             .token_uri
             .as_deref()
@@ -141,10 +135,20 @@ impl DictationControl {
             && cached.key_fingerprint == key_fingerprint
             && now_ms.saturating_add(REFRESH_MARGIN_MS) < cached.expires_at_ms
         {
-            return Ok((cached.project_id.clone(), cached.access_token.clone()));
+            return Ok(MintedToken {
+                project_id: cached.project_id.clone(),
+                access_token: cached.access_token.clone(),
+            });
         }
 
-        let assertion = sign_service_account_jwt(&account, &token_uri, now_ms / 1000)?;
+        let project_id = account.project_id.clone();
+        let client_email = account.client_email.clone();
+        let uri_for_sign = token_uri.clone();
+        let assertion = tokio::task::spawn_blocking(move || {
+            sign_service_account_jwt(&account, &uri_for_sign, now_ms / 1000)
+        })
+        .await
+        .map_err(|error| TokenError::Config(format!("JWT signing task failed: {error}")))??;
         let form = format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
         );
@@ -181,13 +185,16 @@ impl DictationControl {
         let expires_at_ms = now_ms.saturating_add(lifetime_secs.saturating_mul(1000));
 
         *guard = Some(CachedToken {
-            project_id: account.project_id.clone(),
-            client_email: account.client_email,
+            project_id: project_id.clone(),
+            client_email,
             key_fingerprint,
             access_token: parsed.access_token.clone(),
             expires_at_ms,
         });
-        Ok((account.project_id, parsed.access_token))
+        Ok(MintedToken {
+            project_id,
+            access_token: parsed.access_token,
+        })
     }
 }
 
@@ -221,7 +228,10 @@ async fn read_bounded(
 
 pub(super) async fn token(control: &DictationControl, host: &LocalHost) -> Reply {
     match control.mint().await {
-        Ok((project_id, access_token)) => {
+        Ok(MintedToken {
+            project_id,
+            access_token,
+        }) => {
             let vocabulary = build_vocabulary(host).await;
             Reply::json(&DictationTokenReply {
                 access_token,
@@ -284,181 +294,6 @@ fn push_term(terms: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
     if seen.insert(trimmed.to_ascii_lowercase()) {
         terms.push(trimmed.to_owned());
     }
-}
-
-fn load_service_account(path: &Path) -> Result<ServiceAccount, TokenError> {
-    let link_meta = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(TokenError::Missing);
-        }
-        Err(error) => {
-            return Err(TokenError::Config(format!(
-                "cannot stat {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    if !link_meta.file_type().is_file() {
-        return Err(TokenError::Config(format!(
-            "{} must be a regular file",
-            path.display()
-        )));
-    }
-    let file = File::open(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            TokenError::Missing
-        } else {
-            TokenError::Config(format!("cannot open {}: {error}", path.display()))
-        }
-    })?;
-    let opened_meta = file
-        .metadata()
-        .map_err(|error| TokenError::Config(format!("cannot fstat {}: {error}", path.display())))?;
-    if !opened_meta.file_type().is_file() {
-        return Err(TokenError::Config(format!(
-            "{} must be a regular file",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
-            return Err(TokenError::Config(format!(
-                "{} changed while opening",
-                path.display()
-            )));
-        }
-        let mode = opened_meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(TokenError::Config(format!(
-                "{} has mode {mode:04o}; service account keys must be owner-only (0600)",
-                path.display()
-            )));
-        }
-    }
-    if opened_meta.len() > MAX_CREDENTIAL_BYTES {
-        return Err(TokenError::Config(format!(
-            "{} exceeds maximum credential size",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_CREDENTIAL_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| TokenError::Config(format!("cannot read {}: {error}", path.display())))?;
-    if bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
-        return Err(TokenError::Config(format!(
-            "{} exceeds maximum credential size",
-            path.display()
-        )));
-    }
-    let account: ServiceAccount = serde_json::from_slice(&bytes)
-        .map_err(|error| TokenError::Config(format!("invalid service account JSON: {error}")))?;
-    if account.client_email.trim().is_empty() || !is_valid_project_id(&account.project_id) {
-        return Err(TokenError::Config(
-            "service account JSON is missing a valid client_email or project_id".to_owned(),
-        ));
-    }
-    Ok(account)
-}
-
-fn is_valid_project_id(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    (6..=30).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && (bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
-}
-
-fn validate_token_uri(uri: &str) -> Result<(), TokenError> {
-    let parsed = Url::parse(uri)
-        .map_err(|_| TokenError::Config("service account token_uri is not a valid URL".into()))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(TokenError::Config(
-            "service account token_uri must not contain credentials".to_owned(),
-        ));
-    }
-    let host = parsed.host_str().unwrap_or_default();
-    if parsed.scheme() == "https" && host.eq_ignore_ascii_case(ALLOWED_TOKEN_HOST) {
-        return Ok(());
-    }
-    #[cfg(test)]
-    if parsed.scheme() == "http" && matches!(host, "127.0.0.1" | "localhost") {
-        return Ok(());
-    }
-    Err(TokenError::Config(format!(
-        "service account token_uri must use https://{ALLOWED_TOKEN_HOST}"
-    )))
-}
-
-fn key_digest(private_key: &str) -> [u8; 32] {
-    let hash = digest(&SHA256, private_key.as_bytes());
-    let mut out = [0_u8; 32];
-    out.copy_from_slice(hash.as_ref());
-    out
-}
-
-fn sign_service_account_jwt(
-    account: &ServiceAccount,
-    token_uri: &str,
-    now_secs: u64,
-) -> Result<String, TokenError> {
-    let der = decode_pkcs8_pem(&account.private_key)?;
-    let key = RsaKeyPair::from_pkcs8(&der)
-        .map_err(|_| TokenError::Config("invalid RSA PKCS#8 private_key".to_owned()))?;
-    let header = general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
-    let claims = serde_json::json!({
-        "iss": account.client_email,
-        "scope": VERTEX_SCOPE,
-        "aud": token_uri,
-        "iat": now_secs,
-        "exp": now_secs.saturating_add(TOKEN_LIFETIME_SECS),
-    });
-    let claims_b64 = general_purpose::URL_SAFE_NO_PAD.encode(
-        serde_json::to_vec(&claims)
-            .map_err(|error| TokenError::Config(format!("cannot encode JWT claims: {error}")))?,
-    );
-    let signing_input = format!("{header}.{claims_b64}");
-    let mut signature = vec![0_u8; key.public().modulus_len()];
-    let rng = SystemRandom::new();
-    key.sign(
-        &RSA_PKCS1_SHA256,
-        &rng,
-        signing_input.as_bytes(),
-        &mut signature,
-    )
-    .map_err(|_| TokenError::Config("failed to sign service account JWT".to_owned()))?;
-    let sig_b64 = general_purpose::URL_SAFE_NO_PAD.encode(&signature);
-    Ok(format!("{signing_input}.{sig_b64}"))
-}
-
-fn decode_pkcs8_pem(pem: &str) -> Result<Vec<u8>, TokenError> {
-    let mut body = String::new();
-    let mut inside = false;
-    for line in pem.lines().map(str::trim) {
-        if line == "-----BEGIN PRIVATE KEY-----" {
-            inside = true;
-            continue;
-        }
-        if line == "-----END PRIVATE KEY-----" {
-            break;
-        }
-        if inside {
-            body.push_str(line);
-        }
-    }
-    if body.is_empty() {
-        return Err(TokenError::Config(
-            "service account private_key is missing a PKCS#8 PEM block".to_owned(),
-        ));
-    }
-    general_purpose::STANDARD
-        .decode(body)
-        .map_err(|error| TokenError::Config(format!("invalid private_key base64: {error}")))
 }
 
 fn unix_now_ms() -> Result<u64, TokenError> {
