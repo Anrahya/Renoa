@@ -1,7 +1,7 @@
 use std::{env, ffi::OsString, path::PathBuf, process::ExitCode};
 
 use renoa_cli_node::{CliNode, NodeError, config::NodeConfig, enroll};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "usage:
@@ -84,10 +84,11 @@ async fn run() -> Result<(), NodeError> {
             let config = NodeConfig::load(&config)?;
             let credentials = enroll::load_credentials(&credentials)?;
             let node = CliNode::open(config, credentials, &state_directory)?;
+            let mut signals = ShutdownSignals::install()?;
             let shutdown = CancellationToken::new();
             let stop = shutdown.clone();
             let signal_task = tokio::spawn(async move {
-                wait_for_shutdown_signal().await;
+                signals.wait().await;
                 stop.cancel();
             });
             let result = node.run(shutdown).await;
@@ -99,11 +100,13 @@ async fn run() -> Result<(), NodeError> {
             enrollment,
             output,
         } => {
+            let mut signals = ShutdownSignals::install()?;
             let result = tokio::select! {
-                res = enroll::enroll(&endpoint, &enrollment, &output) => res,
-                () = wait_for_shutdown_signal() => {
+                biased;
+                () = signals.wait() => {
                     Err(NodeError::Transport("enrollment interrupted".to_owned()))
                 }
+                res = enroll::enroll(&endpoint, &enrollment, &output) => res,
             };
             result?;
             println!("{{\"status\":\"enrolled\"}}");
@@ -112,16 +115,30 @@ async fn run() -> Result<(), NodeError> {
     }
 }
 
-async fn wait_for_shutdown_signal() {
-    let mut sigterm = signal(SignalKind::terminate()).ok();
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = async {
-            if let Some(ref mut stream) = sigterm {
-                stream.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {}
+struct ShutdownSignals {
+    sigint: Signal,
+    sigterm: Option<Signal>,
+}
+
+impl ShutdownSignals {
+    fn install() -> Result<Self, NodeError> {
+        let sigint = signal(SignalKind::interrupt()).map_err(|error| {
+            NodeError::Configuration(format!("cannot install SIGINT handler: {error}"))
+        })?;
+        let sigterm = signal(SignalKind::terminate()).ok();
+        Ok(Self { sigint, sigterm })
+    }
+
+    async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.sigint.recv() => {}
+            () = async {
+                if let Some(ref mut stream) = self.sigterm {
+                    stream.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
     }
 }

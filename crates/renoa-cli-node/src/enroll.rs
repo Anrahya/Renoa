@@ -5,8 +5,6 @@ use std::{
     io::Write as _,
     os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
 };
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -105,7 +103,7 @@ pub async fn enroll(
     let mut encoded = serde_json::to_vec(&credentials)?;
     encoded.push(b'\n');
     reserved.commit(&encoded)?;
-    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
+    drop(socket);
     Ok(())
 }
 
@@ -161,85 +159,69 @@ fn in_systemd_credentials_dir(path: &Path) -> bool {
     std::env::var_os("CREDENTIALS_DIRECTORY").is_some_and(|dir| path.starts_with(Path::new(&dir)))
 }
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
 struct ReservedSecretFile {
-    output_path: PathBuf,
-    temp_path: PathBuf,
+    path: PathBuf,
     file: Option<fs::File>,
-    temp_removed: bool,
+    committed: bool,
 }
 
 impl ReservedSecretFile {
-    fn reserve(output_path: &Path) -> Result<Self, NodeError> {
-        let raw_bytes = output_path.as_os_str().as_encoded_bytes();
-        let Some(file_name) = output_path
-            .file_name()
-            .filter(|_| !raw_bytes.ends_with(b"/"))
-        else {
+    fn reserve(path: &Path) -> Result<Self, NodeError> {
+        let raw_bytes = path.as_os_str().as_encoded_bytes();
+        if path.file_name().is_none() || raw_bytes.ends_with(b"/") {
             return Err(NodeError::Configuration(format!(
                 "credentials output `{}` must name a file",
-                output_path.display()
-            )));
-        };
-        if fs::symlink_metadata(output_path).is_ok() {
-            return Err(NodeError::Configuration(format!(
-                "credentials output `{}` already exists",
-                output_path.display()
+                path.display()
             )));
         }
-        let parent = match output_path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                match fs::metadata(parent) {
-                    Ok(meta) if meta.is_dir() => {}
-                    Ok(_) => {
-                        return Err(NodeError::Configuration(format!(
-                            "credentials output parent `{}` is not a directory",
-                            parent.display()
-                        )));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        fs::create_dir_all(parent).map_err(|create_err| {
-                            NodeError::Configuration(format!(
-                                "cannot create credentials directory `{}`: {create_err}",
-                                parent.display()
-                            ))
-                        })?;
-                    }
-                    Err(error) => {
-                        return Err(NodeError::Configuration(format!(
-                            "invalid credentials output parent `{}`: {error}",
-                            parent.display()
-                        )));
-                    }
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(NodeError::Configuration(format!(
+                "credentials output `{}` already exists",
+                path.display()
+            )));
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            match fs::metadata(parent) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(NodeError::Configuration(format!(
+                        "credentials output parent `{}` is not a directory",
+                        parent.display()
+                    )));
                 }
-                parent
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(parent).map_err(|create_err| {
+                        NodeError::Configuration(format!(
+                            "cannot create credentials directory `{}`: {create_err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                Err(error) => {
+                    return Err(NodeError::Configuration(format!(
+                        "invalid credentials output parent `{}`: {error}",
+                        parent.display()
+                    )));
+                }
             }
-            _ => Path::new("."),
-        };
-        let temp_name = format!(
-            ".{}.enroll-{}-{}.tmp",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        );
-        let temp_path = parent.join(temp_name);
+        }
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&temp_path)
+            .open(path)
             .map_err(|error| {
                 NodeError::Configuration(format!(
                     "cannot reserve credentials output `{}`: {error}",
-                    output_path.display()
+                    path.display()
                 ))
             })?;
         Ok(Self {
-            output_path: output_path.to_path_buf(),
-            temp_path,
+            path: path.to_path_buf(),
             file: Some(file),
-            temp_removed: false,
+            committed: false,
         })
     }
 
@@ -251,24 +233,16 @@ impl ReservedSecretFile {
         };
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        fs::hard_link(&self.temp_path, &self.output_path).map_err(|error| {
-            NodeError::Configuration(format!(
-                "cannot publish credentials output `{}`: {error}",
-                self.output_path.display()
-            ))
-        })?;
-        let _ = fs::remove_file(&self.temp_path);
-        self.temp_removed = true;
+        self.committed = true;
         Ok(())
     }
 }
 
 impl Drop for ReservedSecretFile {
     fn drop(&mut self) {
-        self.file.take();
-        if !self.temp_removed {
-            let _ = fs::remove_file(&self.temp_path);
+        if !self.committed {
+            self.file.take();
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
