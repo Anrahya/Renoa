@@ -179,6 +179,29 @@ impl Chats {
         cx.notify();
     }
 
+    /// Sends an inline visual action reply directly into the open chat without
+    /// clobbering any unsent draft currently in the composer.
+    pub(super) fn send_quick_reply(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = text.trim().to_owned();
+        let Some(task_id) = self.chosen_task() else {
+            return;
+        };
+        if text.is_empty() || !self.linked {
+            return;
+        }
+        self.cancel_dictation(cx);
+        self.dictation.notice = None;
+        let _ = self.commands.send(Command::Send {
+            task_id,
+            text,
+            steer: true,
+            sent: None,
+        });
+        self.unsent.remove(&task_id);
+        self.stop_notices.remove(&task_id);
+        cx.notify();
+    }
+
     pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
         let Some(task_id) = self.chosen_task() else {
             return;

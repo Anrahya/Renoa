@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 aws-lc-rs = "1.19.0"
 base64 = "0.22.1"
+# Pure-Rust port of Obsidian's Pele (MIT): renders inline diagrams natively to SVG.
+bezel-mermaid = "0.2.35"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 futures-util = "0.3.33"
 gpui-kit = "0.9.0"

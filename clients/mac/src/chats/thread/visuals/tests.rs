@@ -1,0 +1,148 @@
+use gpui_kit::rgb;
+
+use super::{
+    diagram::compile_diagram,
+    parse::{Segment, VisualSpec, split_reply},
+};
+use crate::theme::Palette;
+
+fn test_palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            background: rgb(0x111312).into(),
+            sidebar: rgb(0x0c0e0d).into(),
+            selected: rgb(0x212523).into(),
+            hover: rgb(0x1c201e).into(),
+            text: rgb(0xeceee9).into(),
+            text_soft: rgb(0xd0d4ce).into(),
+            secondary: rgb(0x8e948d).into(),
+            chat_agent: rgb(0x212523).into(),
+            chat_user: rgb(0x1d211f).into(),
+            composer: rgb(0x181b19).into(),
+            outline: rgb(0x2a2f2c).into(),
+            outline_strong: rgb(0x3a403c).into(),
+            frosted: rgb(0x181b19).into(),
+            attention: rgb(0xe3a94d).into(),
+            attention_wash: rgb(0x2a2419).into(),
+            attention_border: rgb(0x4d3f24).into(),
+            danger: rgb(0xec8379).into(),
+            clay: rgb(0xe27b63).into(),
+            cobalt: rgb(0x7298de).into(),
+            ochre: rgb(0xd9a24b).into(),
+            scrim: rgb(0x000000).into(),
+            card: rgb(0x181b19).into(),
+            surface_raised: rgb(0x252927).into(),
+            group: rgb(0x191d1b).into(),
+            divider: rgb(0x242825).into(),
+            selection: rgb(0x32466a).into(),
+        }
+    } else {
+        Palette {
+            background: rgb(0xf5f6f3).into(),
+            sidebar: rgb(0xeceee9).into(),
+            selected: rgb(0xe1e4dd).into(),
+            hover: rgb(0xebede8).into(),
+            text: rgb(0x14161a).into(),
+            text_soft: rgb(0x343940).into(),
+            secondary: rgb(0x63686e).into(),
+            chat_agent: rgb(0xe8ebe5).into(),
+            chat_user: rgb(0xe9ece6).into(),
+            composer: rgb(0xffffff).into(),
+            outline: rgb(0xd9dcd6).into(),
+            outline_strong: rgb(0xbcc0b8).into(),
+            frosted: rgb(0xf5f6f3).into(),
+            attention: rgb(0x9e6814).into(),
+            attention_wash: rgb(0xf5efe3).into(),
+            attention_border: rgb(0xd9c39b).into(),
+            danger: rgb(0xb3321e).into(),
+            clay: rgb(0xc4553f).into(),
+            cobalt: rgb(0x3b61ac).into(),
+            ochre: rgb(0xb37b22).into(),
+            scrim: rgb(0x14161a).into(),
+            card: rgb(0xffffff).into(),
+            surface_raised: rgb(0xffffff).into(),
+            group: rgb(0xf0f1ee).into(),
+            divider: rgb(0xe2e4de).into(),
+            selection: rgb(0xd6e1f2).into(),
+        }
+    }
+}
+
+#[test]
+fn splits_interleaved_markdown_visuals_and_pele_diagrams() {
+    let reply = "Before prose.\n\n```renoa-visual\n{\"kind\":\"metrics\",\"title\":\"Stats\",\"items\":[{\"label\":\"Credits\",\"value\":\"$3,254\",\"delta\":\"-1.4%\",\"spark\":[10,9,8]}]}\n```\n\nMiddle note.\n\n```diagram\nflowchart LR\n  A[Mic] --> B[Host] --> C[Vertex]\n```\n\nAfter prose.";
+    let segments = split_reply(reply, false);
+    assert_eq!(segments.len(), 5);
+    assert_eq!(segments[0], Segment::Markdown("Before prose.".to_owned()));
+    assert!(matches!(
+        &segments[1],
+        Segment::Visual(block) if matches!(block.spec, VisualSpec::Metrics(_))
+    ));
+    assert_eq!(segments[2], Segment::Markdown("Middle note.".to_owned()));
+    assert!(matches!(
+        &segments[3],
+        Segment::Visual(block) if matches!(block.spec, VisualSpec::Diagram(_))
+    ));
+    assert_eq!(segments[4], Segment::Markdown("After prose.".to_owned()));
+}
+
+#[test]
+fn streaming_unclosed_visual_shows_placeholder_and_malformed_falls_back_to_markdown() {
+    let streaming = "Working on it:\n\n```renoa-visual\n{\"kind\":\"area\",\"x\":[\"Mon\"";
+    let segments = split_reply(streaming, true);
+    assert_eq!(segments.len(), 2);
+    assert_eq!(
+        segments[1],
+        Segment::Streaming {
+            label: "Rendering visual…"
+        }
+    );
+
+    let malformed =
+        "Bad visual:\n\n```renoa-visual\n{\"kind\":\"area\",\"x\":[\"Mon\"],\"series\":[]}\n```";
+    let settled = split_reply(malformed, false);
+    assert_eq!(settled.len(), 1);
+    assert!(matches!(&settled[0], Segment::Markdown(md) if md.contains("```renoa-visual")));
+}
+
+#[test]
+fn inner_code_fence_inside_markdown_block_is_not_misparsed_as_visual() {
+    let example = "Example:\n\n````markdown\n```renoa-visual\n{\"kind\":\"metrics\",\"items\":[{\"label\":\"A\",\"value\":\"1\"}]}\n```\n````";
+    let segments = split_reply(example, false);
+    assert_eq!(segments.len(), 1);
+    assert!(matches!(&segments[0], Segment::Markdown(_)));
+}
+
+#[test]
+fn pele_compiles_flowchart_in_graphite_and_paper_palettes_and_rejects_garbage() {
+    let src = "flowchart LR\n  A[Desktop] --> B[Host]\n  B --> C[Vertex AI]";
+    let dark = compile_diagram(src, test_palette(true)).expect("compile dark pele diagram");
+    let light = compile_diagram(src, test_palette(false)).expect("compile light pele diagram");
+    assert_eq!(dark.kind_label(), "flowchart");
+    assert_eq!(light.kind_label(), "flowchart");
+    assert!(
+        compile_diagram("definitely not a diagram", test_palette(true)).is_none(),
+        "unsupported diagram text must return None so caller falls back to markdown"
+    );
+}
+
+#[test]
+fn rejects_cyclic_sankey_and_invalid_radar_values() {
+    let cyclic_sankey = "```renoa-visual\n{\"kind\":\"sankey\",\"flows\":[{\"from\":\"A\",\"to\":\"B\",\"value\":10},{\"from\":\"B\",\"to\":\"A\",\"value\":5}]}\n```";
+    let segments = split_reply(cyclic_sankey, false);
+    assert_eq!(segments.len(), 1);
+    assert!(
+        matches!(&segments[0], Segment::Markdown(_)),
+        "cyclic sankey must fall back to markdown instead of rendering empty"
+    );
+
+    let negative_radar = "```renoa-visual\n{\"kind\":\"radar\",\"axes\":[\"A\",\"B\",\"C\"],\"series\":[{\"name\":\"S\",\"values\":[-1,2,3]}]}\n```";
+    let segments = split_reply(negative_radar, false);
+    assert_eq!(segments.len(), 1);
+    assert!(matches!(&segments[0], Segment::Markdown(_)));
+
+    let zero_radar = "```renoa-visual\n{\"kind\":\"radar\",\"axes\":[\"A\",\"B\",\"C\"],\"series\":[{\"name\":\"S\",\"values\":[0,0,0]}]}\n```";
+    let segments = split_reply(zero_radar, false);
+    assert_eq!(segments.len(), 1);
+    assert!(matches!(&segments[0], Segment::Markdown(_)));
+}
