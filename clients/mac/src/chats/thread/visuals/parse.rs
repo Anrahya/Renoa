@@ -88,12 +88,20 @@ pub(crate) fn split_reply(text: &str, streaming: bool) -> Vec<Segment> {
 
         // Skip over non-visual fenced code blocks verbatim (including inside list items)
         // so inner triple backticks inside a ```markdown example are never misparsed.
-        if let Some((fence_ch, fence_len, indented)) = parse_any_fence_open(line) {
+        if let Some((fence_ch, fence_len, list_indent)) = parse_any_fence_open(line) {
             md_buf.push_str(line);
             idx += 1;
             while idx < lines.len() {
-                md_buf.push_str(lines[idx]);
-                let closing = is_fence_close(lines[idx], fence_ch, fence_len, indented);
+                let next = lines[idx];
+                let closing = is_fence_close(next, fence_ch, fence_len, list_indent.is_some());
+                if !closing
+                    && let Some(min_indent) = list_indent
+                    && !next.trim().is_empty()
+                    && leading_indent(next) < min_indent
+                {
+                    break;
+                }
+                md_buf.push_str(next);
                 idx += 1;
                 if closing {
                     break;
@@ -157,27 +165,41 @@ fn parse_visual_fence_open(line: &str) -> Option<(char, usize, FenceKind)> {
     Some((ch, len, kind))
 }
 
-fn parse_any_fence_open(line: &str) -> Option<(char, usize, bool)> {
+fn parse_any_fence_open(line: &str) -> Option<(char, usize, Option<usize>)> {
     if let Some((ch, len, _)) = split_fence_open(line) {
-        return Some((ch, len, false));
+        return Some((ch, len, None));
     }
-    let stripped = strip_list_marker(line)?;
+    let (content_indent, stripped) = strip_list_marker(line)?;
     let (ch, len, _) = split_fence_open(stripped)?;
-    Some((ch, len, true))
+    Some((ch, len, Some(content_indent)))
 }
 
-fn strip_list_marker(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches(' ');
+fn leading_indent(line: &str) -> usize {
+    let mut cols = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4 - (cols % 4),
+            _ => break,
+        }
+    }
+    cols
+}
+
+fn strip_list_marker(line: &str) -> Option<(usize, &str)> {
+    let lead_bytes = line.bytes().take_while(|&b| b == b' ').count();
+    let trimmed = &line[lead_bytes..];
     for prefix in ["- ", "* ", "+ "] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return Some(rest);
+            return Some((lead_bytes + prefix.len(), rest));
         }
     }
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
     if digits > 0 {
-        return trimmed[digits..]
+        let rest = trimmed[digits..]
             .strip_prefix(". ")
-            .or_else(|| trimmed[digits..].strip_prefix(") "));
+            .or_else(|| trimmed[digits..].strip_prefix(") "))?;
+        return Some((lead_bytes + digits + 2, rest));
     }
     None
 }

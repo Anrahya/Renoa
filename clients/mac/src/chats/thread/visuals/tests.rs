@@ -175,3 +175,25 @@ fn rejects_multi_series_and_duplicate_label_bars_and_preserves_indented_code_and
         [Segment::Markdown(_)]
     ));
 }
+
+#[test]
+fn unclosed_list_fence_stops_on_dedent_so_later_visual_renders() {
+    let reply = "- ```sh\n  echo hi\n\n```renoa-visual\n{\"kind\":\"metrics\",\"items\":[{\"label\":\"Latency\",\"value\":\"42 ms\"}]}\n```\n";
+    let segments = split_reply(reply, false);
+    assert_eq!(segments.len(), 2);
+    assert!(matches!(&segments[0], Segment::Markdown(md) if md.contains("echo hi")));
+    assert!(matches!(
+        &segments[1],
+        Segment::Visual(block) if matches!(&block.spec, VisualSpec::Metrics(_))
+    ));
+
+    // A lazily dedented closing fence on a list-item code block should close it
+    // cleanly rather than opening a fresh top-level fence that swallows later cards.
+    let lazy_close = "- ```sh\n  echo hi\n```\n\n```renoa-visual\n{\"kind\":\"metrics\",\"items\":[{\"label\":\"Uptime\",\"value\":\"99.9%\"}]}\n```\n";
+    let segments = split_reply(lazy_close, false);
+    assert_eq!(segments.len(), 2);
+    assert!(matches!(
+        &segments[1],
+        Segment::Visual(block) if matches!(&block.spec, VisualSpec::Metrics(_))
+    ));
+}
