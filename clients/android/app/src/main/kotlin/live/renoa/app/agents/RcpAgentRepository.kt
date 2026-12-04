@@ -65,16 +65,9 @@ class RcpAgentRepository(
     private val here: () -> ZoneId = { ZoneId.systemDefault() },
     private val clock: TimeSource = TimeSource.Monotonic,
     private val home: SavedHome? = null,
+    private val chats: SavedChats? = null,
     private val onConnected: suspend () -> Unit = {},
 ) : AgentRepository {
-    private class Room(val target: TargetSummary, val taskId: Uuid) {
-        val journal = ChatJournal()
-        val conversation = MutableStateFlow(Conversation())
-
-        /** Set once [RcpSurface.attach] returned; from then on [RcpSurface.connect] re-attaches it. */
-        var attached = false
-    }
-
     /** The Host's answer to which agent is main: [id] is its Host agent id, or null when the Host has no agent. */
     private class MainAnswer(val id: Uuid?)
 
@@ -82,7 +75,7 @@ class RcpAgentRepository(
     private var main: MainAnswer? = null
 
     private val lock = Any()
-    private val rooms = LinkedHashMap<String, Room>()
+    private val rooms = LinkedHashMap<String, ChatRoom>()
 
     /** The attached agents. The screens see [shown], which keeps the last launch's until the first roster check answers. */
     private val roster = MutableStateFlow<List<AgentSummary>>(emptyList())
@@ -130,6 +123,11 @@ class RcpAgentRepository(
      */
     fun start() {
         scope.launch { shown.keep() }
+        chats?.let { store ->
+            scope.launch {
+                store.keep { taskId -> synchronized(lock) { rooms.values.firstOrNull { it.taskId == taskId }?.journal?.snapshot() } }
+            }
+        }
         scope.launch {
             var attempt = 0
             var refusals = 0
@@ -214,27 +212,44 @@ class RcpAgentRepository(
      */
     private suspend fun follow(targets: List<TargetSummary>) = following.withLock {
         for (target in targets) {
-            val room = synchronized(lock) { rooms.getOrPut(agentId(target)) { Room(target, chatTaskId(target.nodeId, target.target)) } }
+            val room = synchronized(lock) { rooms.getOrPut(agentId(target)) { ChatRoom(target, chatTaskId(target.nodeId, target.target)) } }
             if (room.attached) continue
+            if (synchronized(lock) { !room.hydrated.also { room.hydrated = true } }) {
+                chats?.hydrate(room.taskId, state) { cached ->
+                    synchronized(lock) {
+                        (room.journal.snapshot() == null).also { if (it) { room.journal.restore(cached); room.conversation.value = room.journal.conversation } }
+                    }
+                }
+            }
             // Sent before the app last closed: shown until its record arrives. Read once the room exists,
             // so a refusal from here on reaches the room and outlasts this read.
             val held = state.pendingCommands().filter { it.taskId == room.taskId }
             if (held.isNotEmpty()) update(room) { held.forEach { sending(it.commandId, it.text, it.attachments) } }
             try {
                 surface.openTask(room.taskId, target.nodeId, target.target)
-                surface.attach(room.taskId, live = { commandId, activity -> update(room) { live(commandId, activity) } }) { event ->
+                attachWithCursorRecovery(
+                    surface, state, chats, room.taskId,
+                    live = { commandId, activity -> update(room) { live(commandId, activity) } },
+                    onReset = { update(room) { reset() } },
+                ) { event ->
                     update(room) { apply(event) }
+                    if (synchronized(lock) { room.attached }) persistSnapshot(room)
                 }
             } catch (refused: RcpException) {
                 if (refused.requestId == null) throw refused
                 continue
             }
             synchronized(lock) { room.attached = true }
+            persistSnapshot(room)
             publish()
         }
     }
 
-    private fun update(room: Room, change: ChatJournal.() -> Unit) {
+    private fun persistSnapshot(room: ChatRoom) {
+        chats?.enqueue(room.taskId)
+    }
+
+    private fun update(room: ChatRoom, change: ChatJournal.() -> Unit) {
         synchronized(lock) {
             room.journal.change()
             room.conversation.value = room.journal.conversation
@@ -308,7 +323,7 @@ class RcpAgentRepository(
     private fun onHost(agentId: String): Uuid = hostAgentId(agentId) ?: throw RepositoryException(Problem.NotFound, "$agentId is not an agent on the Host")
 
     /** The agent's chat, once it is followed. One Renoa lists whose chat could not be opened yet is [Problem.Unavailable]. */
-    private fun room(agentId: String): Room {
+    private fun room(agentId: String): ChatRoom {
         val room = synchronized(lock) { rooms[agentId]?.takeIf { it.attached } }
         return room ?: throw RepositoryException(notHeld(shown.heard.value && synchronized(lock) { agentId !in rooms }), "no agent $agentId")
     }
@@ -319,6 +334,9 @@ class RcpAgentRepository(
      */
     override fun conversation(agentId: String): Flow<Conversation> =
         flow {
+            if (synchronized(lock) { rooms[agentId]?.attached != true }) {
+                chats?.cachedConversation(agentId)?.let { emit(it) }
+            }
             combine(roster, shown.heard) { agents, heard -> agents.any { it.id == agentId } || (heard && synchronized(lock) { agentId !in rooms }) }.first { it }
             emitAll(room(agentId).conversation)
         }
@@ -406,6 +424,7 @@ class RcpAgentRepository(
     override suspend fun markSeen(agentId: String) {
         val room = room(agentId)
         synchronized(lock) { room.journal.markSeen() }
+        persistSnapshot(room)
         publish()
     }
 

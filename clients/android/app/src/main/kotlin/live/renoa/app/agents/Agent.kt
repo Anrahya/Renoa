@@ -71,6 +71,7 @@ data class Glance(
     val with: String? = null,
 )
 
+@Serializable
 enum class Speaker {
     Owner,
     Agent,
@@ -82,6 +83,7 @@ enum class Speaker {
     OtherAgent,
 }
 
+@Serializable
 enum class ExchangeKind {
     /** This chat's agent sent a message to [AgentExchange.peer] via `message_agent`. */
     Sent,
@@ -97,9 +99,11 @@ enum class ExchangeKind {
 }
 
 /** One folded reply turn inside an [AgentExchange]. */
+@Serializable
 data class ExchangeTurn(val text: String, val failed: Boolean = false)
 
 /** Compact summary and expandable thread of an agent-to-agent exchange. */
+@Serializable
 data class AgentExchange(
     val peer: String,
     val kind: ExchangeKind,
@@ -110,6 +114,7 @@ data class AgentExchange(
  * [notSent]: the app stopped sending the owner's message because Renoa could not take it.
  * [AgentRepository.retry] sends it again and [AgentRepository.discard] deletes it.
  */
+@Serializable
 data class ChatMessage(
     val id: String,
     val speaker: Speaker,

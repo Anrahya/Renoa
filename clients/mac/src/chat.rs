@@ -12,9 +12,10 @@ use renoa_protocol::{
 };
 pub use renoa_rcp_wire::app_chat_task_id;
 use renoa_rcp_wire::{TaskEvent, TaskEventKind};
+use serde::{Deserialize, Serialize};
 
 /// What kind of agent-to-agent exchange a compact pill represents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExchangeKind {
     /// This chat's agent sent a message to `peer` via `message_agent`.
     Sent,
@@ -28,14 +29,14 @@ pub enum ExchangeKind {
 }
 
 /// One folded reply turn inside an [`AgentExchange`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExchangeTurn {
     pub text: String,
     pub failed: bool,
 }
 
 /// Compact summary and expandable thread of an agent-to-agent exchange.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentExchange {
     pub peer: String,
     pub kind: ExchangeKind,
@@ -68,7 +69,7 @@ impl AgentExchange {
 }
 
 /// Who said a line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Speaker {
     Owner,
     /// The agent of this chat.
@@ -94,7 +95,7 @@ impl Speaker {
 }
 
 /// One line of a chat.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub speaker: Speaker,
     pub text: String,
@@ -443,5 +444,6 @@ fn failure_text(error: &str) -> &str {
     }
 }
 
+mod snapshot;
 #[cfg(test)]
 mod tests;

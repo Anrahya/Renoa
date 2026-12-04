@@ -1631,3 +1631,106 @@ async fn refused_attach_clears_pending_replay_and_retries_cleanly() {
     .await;
     assert_eq!((attaches[0].0, attaches[1].0), (0, 0));
 }
+
+#[tokio::test]
+async fn stale_cursor_attach_rejection_emits_reset_and_replays_from_zero() {
+    let (endpoints, heard) = coordinator(Arc::new(move |_, frame: &ClientMessage| match frame {
+        ClientMessage::Attach {
+            request_id,
+            task_id,
+            after_sequence,
+            ..
+        } => {
+            if let Some(cursor) = after_sequence {
+                vec![reply(&ServerMessage::Error {
+                    request_id: Some(*request_id),
+                    code: ErrorCode::InvalidMessage,
+                    message: format!("task cursor {cursor} is ahead of durable task history"),
+                })]
+            } else {
+                vec![
+                    reply(&ServerMessage::Attached {
+                        request_id: *request_id,
+                        task_id: *task_id,
+                        through_sequence: Some(1),
+                    }),
+                    reply(&ServerMessage::TaskEvent {
+                        event: said(*task_id, 0, CommandInput::from_text("fresh 0")),
+                    }),
+                    reply(&ServerMessage::TaskEvent {
+                        event: said(*task_id, 1, CommandInput::from_text("fresh 1")),
+                    }),
+                ]
+            }
+        }
+        other => chat_replies(other).expect("a chat frame"),
+    }))
+    .await;
+
+    let (commands, received) = mpsc::unbounded_channel();
+    let (sender, mut updates) = mpsc::unbounded_channel();
+    let credentials = DeviceCredentials {
+        device_id: DeviceId::new(),
+        credential: DeviceCredential::new("credential"),
+    };
+    tokio::spawn(session(
+        endpoints,
+        credentials,
+        Arc::new(MacKey::generate().expect("key")),
+        Arc::new(NoticeSecret::generate().expect("notice key")),
+        QUICK,
+        received,
+        sender,
+    ));
+    let task_id = TaskId::new();
+    commands
+        .send(Command::Follow {
+            task_id,
+            node_id: NodeId::new(),
+            target: TargetRef::new("renoa"),
+            after: Some(99),
+        })
+        .expect("follow with cached cursor");
+
+    let mut saw_reset = false;
+    let batch = timeout(Duration::from_secs(5), async {
+        loop {
+            match updates.recv().await {
+                Some(Update::ResetTask(reset_id)) => {
+                    assert_eq!(reset_id, task_id);
+                    saw_reset = true;
+                }
+                Some(Update::Events(events)) => return events,
+                Some(_) => {}
+                None => panic!("updates closed before replay"),
+            }
+        }
+    })
+    .await
+    .expect("stale cursor rejection must trigger ResetTask and full replay");
+    assert!(saw_reset, "must notify views with Update::ResetTask");
+    assert_eq!(
+        batch.iter().map(|event| event.sequence).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    let attaches = hear(&heard, 2, |frame| {
+        matches!(frame, ClientMessage::Attach { .. })
+    })
+    .await;
+    assert_eq!(attaches[0].0, 0);
+    assert_eq!(attaches[1].0, 0);
+    assert!(matches!(
+        attaches[0].1,
+        ClientMessage::Attach {
+            after_sequence: Some(99),
+            ..
+        }
+    ));
+    assert!(matches!(
+        attaches[1].1,
+        ClientMessage::Attach {
+            after_sequence: None,
+            ..
+        }
+    ));
+}

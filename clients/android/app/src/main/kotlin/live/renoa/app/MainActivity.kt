@@ -26,6 +26,7 @@ import live.renoa.app.agents.Link
 import live.renoa.app.connect.HeldSetupLinks
 import live.renoa.app.connect.turnsEnded
 import live.renoa.app.agents.RcpAgentRepository
+import live.renoa.app.agents.SavedChats
 import live.renoa.app.agents.SavedHome
 import live.renoa.app.agents.SavedOutbox
 import live.renoa.app.agents.agentAddress
@@ -56,6 +57,7 @@ class RenoaApplication : Application() {
     private var scope: CoroutineScope? = null
     private var outbox: SavedOutbox? = null
     private var home: SavedHome? = null
+    private var chats: SavedChats? = null
     private var network: ConnectivityManager.NetworkCallback? = null
     private var pushing: Pushing? = null
     private var setupLinks: HeldSetupLinks? = null
@@ -79,6 +81,7 @@ class RenoaApplication : Application() {
             val saved = checkNotNull(signedIn()) { "not signed in" }
             val state = SavedOutbox(outboxFile())
             val kept = SavedHome(homeFile(), owner(saved))
+            val keptChats = SavedChats(chatsDir(), owner(saved))
             val client = WebSocketRcpSurface(BuildConfig.RENOA_CONNECT, authentication(saved), state)
             val running = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val registration = pushing(saved).registration
@@ -88,7 +91,7 @@ class RenoaApplication : Application() {
                 running.launch { runCatching { links.connected() } }
                 registration.register(client)
             }
-            RcpAgentRepository(client, state, running, home = kept, onConnected = onConnected).also {
+            RcpAgentRepository(client, state, running, home = kept, chats = keptChats, onConnected = onConnected).also {
                 it.start()
                 // A setup link ends its turn, so a turn that ends may have left one.
                 running.launch { it.agents.turnsEnded().collect { runCatching { links.read() } } }
@@ -98,6 +101,7 @@ class RenoaApplication : Application() {
                 scope = running
                 outbox = state
                 home = kept
+                chats = keptChats
                 network = watchNetwork(getSystemService(ConnectivityManager::class.java), it::retryNow)
             }
         }
@@ -188,7 +192,7 @@ class RenoaApplication : Application() {
      * starts afresh with a new key.
      */
     suspend fun signOut() {
-        val (held, kept) =
+        val (held, kept, heldChats) =
             synchronized(this) {
                 scope?.cancel()
                 scope = null
@@ -200,9 +204,10 @@ class RenoaApplication : Application() {
                 val watching = network
                 network = null
                 runCatching { watching?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
-                (outbox to home).also {
+                Triple(outbox, home, chats).also {
                     outbox = null
                     home = null
+                    chats = null
                 }
             }
         val told =
@@ -218,6 +223,7 @@ class RenoaApplication : Application() {
         (held ?: SavedOutbox(outboxFile())).forget()
         // Forgetting drops whatever is kept, whoever it was kept for.
         (kept ?: SavedHome(homeFile(), owner = "")).forget()
+        (heldChats ?: SavedChats(chatsDir(), owner = "")).forget()
         (told ?: WakeCursors(wakeFile(), owner = "")).forget()
     }
 
@@ -254,6 +260,8 @@ class RenoaApplication : Application() {
     private fun outboxFile() = File(filesDir, "outbox")
 
     private fun homeFile() = File(filesDir, "home")
+
+    private fun chatsDir() = File(filesDir, "chats")
 
     private fun wakeFile() = File(filesDir, "wake")
 

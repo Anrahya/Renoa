@@ -1,13 +1,18 @@
 //! Update coalescing and batched transcript application for [`Chats`].
 
-use std::{future::poll_fn, ops::Range, task::Poll};
+use std::{collections::HashSet, future::poll_fn, ops::Range, task::Poll};
 
 use gpui_kit::{Context, Window};
 use renoa_protocol::ExecutionEventKind;
-use renoa_rcp_wire::{TaskEvent, TaskEventKind};
+use renoa_rcp_wire::{TaskEvent, TaskEventKind, TaskId};
 
 use super::{Chats, SignedOut, joined};
-use crate::{chat::app_chat_task_id, link::Update, notice::now_ms};
+use crate::{
+    cache::RosterSnapshot,
+    chat::{Transcript, app_chat_task_id},
+    link::Update,
+    notice::now_ms,
+};
 
 /// Caps how many queued updates one frame drains before yielding to render.
 pub(super) const MAX_UPDATES_PER_TICK: usize = 256;
@@ -38,6 +43,7 @@ impl Chats {
         cx: &mut Context<Self>,
     ) {
         let mut members_changed = false;
+        let mut roster_dirty = false;
         let mut changed = false;
 
         for update in updates {
@@ -58,6 +64,7 @@ impl Chats {
                     self.arrange_agents(window, cx);
                     self.forget_gone_chats();
                     members_changed = true;
+                    roster_dirty = true;
                     changed = true;
                 }
                 Update::Purpose {
@@ -67,6 +74,7 @@ impl Chats {
                 } => {
                     self.purposes
                         .insert(app_chat_task_id(node_id, &target), purpose.into());
+                    roster_dirty = true;
                     changed = true;
                 }
                 Update::Look {
@@ -76,12 +84,14 @@ impl Chats {
                 } => {
                     self.looks.insert(app_chat_task_id(node_id, &target), look);
                     members_changed = true;
+                    roster_dirty = true;
                     changed = true;
                 }
                 Update::Main(main) => {
                     self.main = main;
                     self.arrange_agents(window, cx);
                     members_changed = true;
+                    roster_dirty = true;
                     changed = true;
                 }
                 Update::Events(events) => {
@@ -123,13 +133,18 @@ impl Chats {
                     }
                     changed = true;
                 }
+                Update::ResetTask(task_id) => {
+                    self.reset_task(task_id, cx);
+                    changed = true;
+                }
                 Update::SetupLinks(links) => {
                     self.setup_links.set(links);
                     changed = true;
                 }
                 Update::SignedOut => {
+                    self.cache = None;
                     cx.emit(SignedOut);
-                    changed = true;
+                    return;
                 }
             }
         }
@@ -140,8 +155,79 @@ impl Chats {
             self.home
                 .update(cx, |home, cx| home.set_members(members, cx));
         }
+        if roster_dirty {
+            self.persist_roster();
+        }
         if changed {
             cx.notify();
+        }
+    }
+
+    pub(super) fn hydrate_from_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(roster) = self.cache.as_ref().and_then(|cache| cache.load_roster()) else {
+            return;
+        };
+        self.listed = roster.agents;
+        self.main = roster.main;
+        self.purposes = roster
+            .purposes
+            .into_iter()
+            .map(|(task_id, purpose)| (task_id, purpose.into()))
+            .collect();
+        self.looks = roster.looks;
+        self.arrange_agents(window, cx);
+        let members = self.members();
+        self.home
+            .update(cx, |home, cx| home.set_members(members, cx));
+    }
+
+    pub(super) fn hydrate_task_from_cache(&mut self, task_id: TaskId) {
+        if self.transcripts.contains_key(&task_id) {
+            return;
+        }
+        if let Some(snapshot) = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.load_transcript(task_id))
+        {
+            self.transcripts
+                .insert(task_id, Transcript::from_snapshot(snapshot));
+        }
+    }
+
+    fn persist_roster(&self) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        if self.listed.is_empty() {
+            return;
+        }
+        cache.save_roster(RosterSnapshot {
+            agents: self.listed.clone(),
+            main: self.main,
+            purposes: self
+                .purposes
+                .iter()
+                .map(|(&task_id, purpose)| (task_id, purpose.to_string()))
+                .collect(),
+            looks: self.looks.clone(),
+        });
+    }
+
+    fn reset_task(&mut self, task_id: TaskId, cx: &mut Context<Self>) {
+        // Keep an empty Transcript entry so re-selecting before the async unlink
+        // finishes never re-hydrates the stale snapshot from disk.
+        self.transcripts.insert(task_id, Transcript::default());
+        self.failed_shares.retain(|&(task, _), _| task != task_id);
+        self.expanded_exchanges.retain(|&(task, _)| task != task_id);
+        self.stop_notices.remove(&task_id);
+        if let Some(cache) = &self.cache {
+            cache.forget_task(task_id);
+        }
+        if self.chosen_task() == Some(task_id) {
+            self.shown_working = false;
+            self.scroller
+                .update(cx, |scroller, cx| scroller.reset(0, cx));
         }
     }
 
@@ -158,6 +244,7 @@ impl Chats {
             .saturating_sub(usize::from(self.shown_working));
         let mut any_applied = false;
         let mut chosen_touched = false;
+        let mut dirty_tasks: HashSet<TaskId> = HashSet::new();
         let mut remeasure: Option<Range<usize>> = None;
 
         for event in events {
@@ -175,6 +262,7 @@ impl Chats {
             let timed = transcript.apply(&event, now);
             if transcript.through() != before {
                 any_applied = true;
+                dirty_tasks.insert(event.task_id);
                 if chosen == Some(event.task_id) {
                     chosen_touched = true;
                     if let Some(timed) = timed {
@@ -189,6 +277,18 @@ impl Chats {
                             });
                         }
                     }
+                }
+            }
+        }
+
+        if let Some(cache) = &self.cache {
+            for task_id in dirty_tasks {
+                if let Some(snapshot) = self
+                    .transcripts
+                    .get(&task_id)
+                    .and_then(Transcript::snapshot)
+                {
+                    cache.save_transcript(task_id, snapshot);
                 }
             }
         }

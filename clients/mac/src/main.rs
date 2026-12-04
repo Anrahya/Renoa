@@ -1,6 +1,7 @@
 //! Renoa for the desktop: a thin chat with the owner's agents over RCP.
 
 mod app;
+mod cache;
 mod chat;
 mod chats;
 mod device;

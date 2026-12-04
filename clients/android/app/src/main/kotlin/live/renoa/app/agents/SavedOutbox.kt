@@ -17,8 +17,8 @@ import kotlin.uuid.Uuid
 
 /**
  * The outbox on this phone's disk, so a message sent just before the app was closed or killed still
- * goes after the next launch, under the identity it was first sent with. The cursors stay in memory:
- * the chat is rebuilt from a full replay on every launch, so they live only as long as it does.
+ * goes after the next launch, under the identity it was first sent with. Live task cursors live in
+ * memory and are seeded from [SavedChats] on launch so reconnects replay only new events.
  *
  * Every change rewrites [file] whole, as [replaceAtomically] does, so an app killed at any point
  * leaves the old outbox or the new one. A file whose contents cannot be read counts as an empty
@@ -46,6 +46,10 @@ internal class SavedOutbox(private val file: File) : RcpState {
 
     override suspend fun advanceCursor(taskId: Uuid, sequence: Long) {
         synchronized(lock) { cursors[taskId] = sequence }
+    }
+
+    override suspend fun clearCursor(taskId: Uuid) {
+        synchronized(lock) { cursors.remove(taskId) }
     }
 
     /** Returns once the command is written and synced. One that cannot be kept is refused, so it is never sent unkept. */

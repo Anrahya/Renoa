@@ -1,6 +1,8 @@
 package live.renoa.rcp
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.channels.Channel
 import kotlin.uuid.Uuid
 
 /** How a surface proves itself on a new connection. The principal and surface role come from the enrollment. */
@@ -36,6 +38,9 @@ interface RcpState {
     suspend fun cursor(taskId: Uuid): Long?
 
     suspend fun advanceCursor(taskId: Uuid, sequence: Long)
+
+    /** Drops a task's cursor so the next attach replays from sequence 0 (e.g. after a Host reset). */
+    suspend fun clearCursor(taskId: Uuid) {}
 
     suspend fun enqueueCommand(command: PendingTextCommand)
 
@@ -94,6 +99,13 @@ interface RcpSurface {
      * every later connection.
      */
     suspend fun attach(taskId: Uuid, live: ApplyLiveActivity? = null, apply: suspend (TaskEvent) -> Unit)
+
+    /**
+     * Same as [attach], but invokes [onReset] and retries once from sequence 0 if the coordinator
+     * rejects a non-null cached cursor (both on initial attach and on reconnect re-attach).
+     */
+    suspend fun attach(taskId: Uuid, live: ApplyLiveActivity?, onReset: suspend () -> Unit, apply: suspend (TaskEvent) -> Unit) =
+        attach(taskId, live, apply)
 
     /**
      * Sends [text] with [files], already uploaded to the Host. With [steer] it asks to join the turn
@@ -182,6 +194,10 @@ class InMemoryRcpState : RcpState {
         synchronized(lock) { cursors[taskId] = sequence }
     }
 
+    override suspend fun clearCursor(taskId: Uuid) {
+        synchronized(lock) { cursors.remove(taskId) }
+    }
+
     override suspend fun enqueueCommand(command: PendingTextCommand) {
         synchronized(lock) { pending[command.commandId] = command }
     }
@@ -190,5 +206,44 @@ class InMemoryRcpState : RcpState {
 
     override suspend fun removeCommand(commandId: Uuid) {
         synchronized(lock) { pending.remove(commandId) }
+    }
+}
+
+/** Replay of one attachment: complete once the event at [through] has been applied. [applied] hears each event applied before then. */
+internal class Replay {
+    val done = CompletableDeferred<Unit>()
+    val applied = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile
+    var through: Long? = null
+}
+
+internal class TaskAttachment(val taskId: Uuid, val live: ApplyLiveActivity?, val apply: suspend (TaskEvent) -> Unit, val onReset: (suspend () -> Unit)? = null) {
+    @Volatile
+    var cursor: Long? = null
+
+    @Volatile
+    var replay: Replay? = null
+}
+
+/** Runs [attempt]; on stale-cursor rejection (`InvalidMessage` / `ReplayRequired`) when a cursor was sent, resets once and retries. */
+internal suspend fun attachWithStaleCursorReset(
+    state: RcpState,
+    taskId: Uuid,
+    onReset: (suspend () -> Unit)?,
+    attempt: suspend () -> Unit,
+) {
+    try {
+        attempt()
+    } catch (refused: RcpException) {
+        val stale =
+            onReset != null &&
+                refused.requestId != null &&
+                (refused.code == RcpErrorCode.InvalidMessage || refused.code == RcpErrorCode.ReplayRequired) &&
+                state.cursor(taskId) != null
+        if (!stale) throw refused
+        state.clearCursor(taskId)
+        onReset()
+        attempt()
     }
 }
