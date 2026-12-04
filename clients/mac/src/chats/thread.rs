@@ -4,6 +4,9 @@
 mod exchange;
 pub(super) mod links;
 mod prose;
+mod visuals;
+#[cfg(test)]
+pub(super) use visuals::{action_element_id, card_element_id};
 
 use chrono::Local;
 use gpui_kit::{

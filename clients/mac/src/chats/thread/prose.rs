@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::{
     Agent,
     links::{prepare_reply_markdown, shared_file_id, web_link_url},
+    visuals::{self, parse::Segment},
 };
 use crate::{
     chat::{Line, Speaker},
@@ -93,31 +94,7 @@ pub(super) fn agent_line(
             .text_color(palette.danger)
             .child(SharedString::from(line.text.clone()))
             .into_any_element()
-    } else {
-        let code_block_bg = palette.card;
-        let code_block_border = palette.outline;
-        let inline_style = StyleRefinement::default()
-            .bg(palette.chat_agent)
-            .border_1()
-            .border_color(palette.outline)
-            .rounded(u(5.))
-            .px(u(4.))
-            .py(u(0.5))
-            .text_color(palette.text);
-        let list_style = StyleRefinement::default().text_color(palette.secondary);
-        let blockquote_style = StyleRefinement::default()
-            .border_color(palette.outline_strong)
-            .text_color(palette.secondary);
-        let mut block_style = StyleRefinement::default()
-            .pt(u(34.))
-            .rounded(u(10.))
-            .border_1()
-            .border_color(code_block_border);
-        block_style.background = Some(code_block_bg.into());
-        let style = TextViewStyle::default()
-            .paragraph_gap(rems(10. / 16.))
-            .code_block(block_style);
-
+    } else if !visuals::parse::may_contain_visual(&line.text) {
         let markdown = prepare_reply_markdown(&line.text, failed_shares);
         div()
             .id(("agent-line", index))
@@ -127,48 +104,52 @@ pub(super) fn agent_line(
             .text_size(u(14.5))
             .line_height(u(22.5))
             .text_color(palette.text_soft)
-            .child(
-                TextView::markdown(("said", index), markdown)
-                    .selectable(true)
-                    .style(style)
-                    .inline_code_style(inline_style)
-                    .list_style(list_style)
-                    .blockquote_style(blockquote_style)
-                    .on_link_click(move |url, event, _, cx| {
-                        if event.is_right_click() {
-                            return;
-                        }
-                        if let Some(share_id) = shared_file_id(url.as_ref()) {
-                            chats.update(cx, |chats, cx| {
-                                chats.open_shared_file(index, share_id, cx)
-                            });
-                        } else if let Some(web_url) = web_link_url(url.as_ref()) {
-                            cx.open_url(&web_url);
-                        }
-                    })
-                    .code_block_actions(move |block, _, cx| {
-                        let sans = Theme::global(cx).font_family.clone();
-                        let lang = block.lang().filter(|lang| !lang.is_empty()).map(|lang| {
-                            div()
-                                .font_family(sans.clone())
-                                .text_size(u(11.))
-                                .line_height(u(16.))
-                                .text_color(palette.secondary)
-                                .child(lang)
-                        });
-                        div()
-                            .px(u(4.))
-                            .flex()
-                            .items_center()
-                            .gap(u(6.))
-                            .children(lang)
-                            .child(
-                                Clipboard::new("copy")
-                                    .value(block.code().clone())
-                                    .tooltip("Copy"),
+            .child(render_markdown_segment(index, 0, markdown, chats, palette))
+            .into_any_element()
+    } else {
+        let segments = visuals::parse::split_reply(&line.text, live);
+        let children: Vec<AnyElement> = segments
+            .into_iter()
+            .enumerate()
+            .map(|(seg_idx, segment)| match segment {
+                Segment::Markdown(raw) => {
+                    let markdown = prepare_reply_markdown(&raw, failed_shares);
+                    render_markdown_segment(index, seg_idx, markdown, chats.clone(), palette)
+                }
+                Segment::Visual(block) => {
+                    visuals::render_visual(index, seg_idx, &block, live, chats.clone(), palette)
+                        .unwrap_or_else(|| {
+                            let fence = if block.source.contains("```") {
+                                "~~~~"
+                            } else {
+                                "```"
+                            };
+                            let fallback = format!("{fence}\n{}\n{fence}", block.source);
+                            render_markdown_segment(
+                                index,
+                                seg_idx,
+                                fallback,
+                                chats.clone(),
+                                palette,
                             )
-                    }),
-            )
+                        })
+                }
+                Segment::Streaming { label } => visuals::render_streaming(label, palette),
+            })
+            .collect();
+
+        div()
+            .id(("agent-line", index))
+            .test_support()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(u(10.))
+            .text_size(u(14.5))
+            .line_height(u(22.5))
+            .text_color(palette.text_soft)
+            .children(children)
             .into_any_element()
     };
 
@@ -184,6 +165,81 @@ pub(super) fn agent_line(
             Animation::new(SETTLE).with_easing(ease_out_quint()),
             |placed, t| placed.top(u(8. * (1. - t))).opacity(t),
         )
+        .into_any_element()
+}
+
+fn render_markdown_segment(
+    row_index: usize,
+    seg_index: usize,
+    markdown: String,
+    chats: Entity<Chats>,
+    palette: Palette,
+) -> AnyElement {
+    let code_block_bg = palette.card;
+    let code_block_border = palette.outline;
+    let inline_style = StyleRefinement::default()
+        .bg(palette.chat_agent)
+        .border_1()
+        .border_color(palette.outline)
+        .rounded(u(5.))
+        .px(u(4.))
+        .py(u(0.5))
+        .text_color(palette.text);
+    let list_style = StyleRefinement::default().text_color(palette.secondary);
+    let blockquote_style = StyleRefinement::default()
+        .border_color(palette.outline_strong)
+        .text_color(palette.secondary);
+    let mut block_style = StyleRefinement::default()
+        .pt(u(34.))
+        .rounded(u(10.))
+        .border_1()
+        .border_color(code_block_border);
+    block_style.background = Some(code_block_bg.into());
+    let style = TextViewStyle::default()
+        .paragraph_gap(rems(10. / 16.))
+        .code_block(block_style);
+
+    let view_id = row_index.wrapping_mul(1024).wrapping_add(seg_index);
+    TextView::markdown(("said", view_id), markdown)
+        .selectable(true)
+        .style(style)
+        .inline_code_style(inline_style)
+        .list_style(list_style)
+        .blockquote_style(blockquote_style)
+        .on_link_click(move |url, event, _, cx| {
+            if event.is_right_click() {
+                return;
+            }
+            if let Some(share_id) = shared_file_id(url.as_ref()) {
+                chats.update(cx, |chats, cx| {
+                    chats.open_shared_file(row_index, share_id, cx)
+                });
+            } else if let Some(web_url) = web_link_url(url.as_ref()) {
+                cx.open_url(&web_url);
+            }
+        })
+        .code_block_actions(move |block, _, cx| {
+            let sans = Theme::global(cx).font_family.clone();
+            let lang = block.lang().filter(|lang| !lang.is_empty()).map(|lang| {
+                div()
+                    .font_family(sans.clone())
+                    .text_size(u(11.))
+                    .line_height(u(16.))
+                    .text_color(palette.secondary)
+                    .child(lang)
+            });
+            div()
+                .px(u(4.))
+                .flex()
+                .items_center()
+                .gap(u(6.))
+                .children(lang)
+                .child(
+                    Clipboard::new("copy")
+                        .value(block.code().clone())
+                        .tooltip("Copy"),
+                )
+        })
         .into_any_element()
 }
 

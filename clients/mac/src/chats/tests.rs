@@ -1939,6 +1939,93 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
+    cx: &mut TestAppContext,
+) {
+    let (window, _chats, mut asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    let task_id = app_chat_task_id(node_id, "renoa");
+    updates.send(Update::Linked(true)).expect("send linked");
+    updates
+        .send(Update::Agents(vec![agent(node_id, "Renoa")]))
+        .expect("send agents");
+    cx.run_until_parked();
+    while chat_command(&mut asked).is_ok() {}
+
+    let visual_reply = concat!(
+        "Here is the live overview:\n\n",
+        "```renoa-visual\n",
+        r#"{"kind":"metrics","title":"Telemetry","items":[{"label":"Credits","value":"$3,254","delta":"-1.4%","tone":"sage","spark":[98,96,94,91]}]}"#,
+        "\n```\n\n",
+        "```renoa-visual\n",
+        r#"{"kind":"area","title":"Throughput","x":["Mon","Tue","Wed"],"series":[{"name":"Vertex","color":"clay","values":[320,490,610]}]}"#,
+        "\n```\n\n",
+        "```renoa-visual\n",
+        r#"{"kind":"bar","title":"Spend","items":[{"label":"Renoa","value":24.1,"color":"clay"},{"label":"Elita","value":13.7,"color":"cobalt"}]}"#,
+        "\n```\n\n",
+        "```renoa-visual\n",
+        r#"{"kind":"pie","title":"Mix","items":[{"label":"Vertex","value":70,"color":"clay"},{"label":"OpenRouter","value":30,"color":"cobalt"}]}"#,
+        "\n```\n\n",
+        "```renoa-visual\n",
+        r#"{"kind":"radar","title":"Profile","axes":["Speed","Reasoning","Coding"],"series":[{"name":"Neon","color":"clay","values":[94,92,90]}]}"#,
+        "\n```\n\n",
+        "```renoa-visual\n",
+        r#"{"kind":"sankey","title":"Flow","flows":[{"from":"Vertex","to":"Renoa","value":24.1,"color":"clay"},{"from":"OpenRouter","to":"Elita","value":13.7,"color":"cobalt"}]}"#,
+        "\n```\n\n",
+        "```diagram\n",
+        "flowchart LR\n  A[Desktop] --> B[Host] --> C[Vertex]\n",
+        "```\n\n",
+        "```renoa-visual\n",
+        r#"{"kind":"controls","title":"Next step","actions":[{"label":"Apply cap","send":"Set Vertex cap to $250/mo","primary":true}]}"#,
+        "\n```",
+    );
+
+    updates
+        .send(Update::Events(vec![
+            said(task_id, 0, CommandInput::from_text("Show overview")),
+            executed(
+                task_id,
+                1,
+                ExecutionEventKind::AssistantMessage {
+                    text: visual_reply.to_owned(),
+                },
+            ),
+            executed(
+                task_id,
+                2,
+                ExecutionEventKind::ExecutionTerminated {
+                    terminal: ExecutionTerminal::Completed,
+                },
+            ),
+        ]))
+        .expect("send visual reply");
+    cx.run_until_parked();
+
+    // Render all 8 inline visuals in one frame, assert every card mounted, and click the action chip.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for seg in 1..=8 {
+            window.find(super::thread::card_element_id(1, seg));
+        }
+        window.click(super::thread::action_element_id(1, 8, 0), cx);
+    })
+    .expect("render visuals and click inline action");
+    cx.run_until_parked();
+
+    let Ok(Command::Send {
+        task_id: sent_to,
+        text,
+        steer: true,
+        sent: None,
+    }) = chat_command(&mut asked)
+    else {
+        panic!("clicking an inline visual action must send its reply");
+    };
+    assert_eq!(sent_to, task_id);
+    assert_eq!(text, "Set Vertex cap to $250/mo");
+}
+
+#[gpui_kit::test]
 fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
     cx: &mut TestAppContext,
 ) {
