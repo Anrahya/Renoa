@@ -6,6 +6,7 @@ mod charts;
 mod diagram;
 mod metrics;
 pub(super) mod parse;
+mod spec;
 #[cfg(test)]
 mod tests;
 
@@ -290,6 +291,12 @@ fn render_controls(
             } else {
                 (palette.surface_raised, palette.outline_strong, palette.text)
             };
+            let show_preview = action.send.trim() != action.label.trim();
+            let preview_color = if primary {
+                palette.background.opacity(0.8)
+            } else {
+                palette.secondary
+            };
             div()
                 .id(action_element_id(row_index, block_index, idx))
                 .test_support()
@@ -299,6 +306,9 @@ fn render_controls(
                 .bg(bg)
                 .border_1()
                 .border_color(border)
+                .flex()
+                .items_center()
+                .gap(u(6.))
                 .text_size(u(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text)
@@ -317,6 +327,17 @@ fn render_controls(
                     });
                 })
                 .child(SharedString::from(action.label.clone()))
+                .when(show_preview, |pill| {
+                    pill.child(
+                        div()
+                            .max_w(u(220.))
+                            .truncate()
+                            .text_size(u(11.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(preview_color)
+                            .child(SharedString::from(format!("→ {}", action.send.trim()))),
+                    )
+                })
         }))
         .into_any_element()
 }

@@ -146,3 +146,32 @@ fn rejects_cyclic_sankey_and_invalid_radar_values() {
     assert_eq!(segments.len(), 1);
     assert!(matches!(&segments[0], Segment::Markdown(_)));
 }
+
+#[test]
+fn rejects_multi_series_and_duplicate_label_bars_and_preserves_indented_code_and_list_fences() {
+    let multi_bar = "```renoa-visual\n{\"kind\":\"bar\",\"x\":[\"A\",\"B\"],\"series\":[{\"name\":\"S1\",\"values\":[1,2]},{\"name\":\"S2\",\"values\":[3,4]}]}\n```";
+    assert!(matches!(
+        split_reply(multi_bar, false).as_slice(),
+        [Segment::Markdown(_)]
+    ));
+
+    let dup_bar = "```renoa-visual\n{\"kind\":\"bar\",\"items\":[{\"label\":\"A\",\"value\":1},{\"label\":\"A\",\"value\":2}]}\n```";
+    assert!(matches!(
+        split_reply(dup_bar, false).as_slice(),
+        [Segment::Markdown(_)]
+    ));
+
+    let after_visual = "```renoa-visual\n{\"kind\":\"metrics\",\"items\":[{\"label\":\"X\",\"value\":\"1\"}]}\n```\n\n    let indented = 1;\n";
+    let segments = split_reply(after_visual, false);
+    assert_eq!(segments.len(), 2);
+    assert_eq!(
+        segments[1],
+        Segment::Markdown("    let indented = 1;".to_owned())
+    );
+
+    let list_example = "- ````markdown\n  ```renoa-visual\n  {\"kind\":\"metrics\",\"items\":[{\"label\":\"A\",\"value\":\"1\"}]}\n  ```\n  ````\n";
+    assert!(matches!(
+        split_reply(list_example, false).as_slice(),
+        [Segment::Markdown(_)]
+    ));
+}

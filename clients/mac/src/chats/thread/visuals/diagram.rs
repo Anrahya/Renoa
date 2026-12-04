@@ -6,9 +6,12 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+use chrono::{Local, NaiveDate};
 use gpui_kit::{
-    AnyElement, Hsla, Image, ImageFormat, IntoElement as _, ObjectFit, ParentElement as _,
-    Rgba as GpuiRgba, Styled as _, StyledImage as _, div, img, px,
+    AnyElement, AnyImageCache, App, AppContext as _, Entity, Hsla, Image, ImageCache,
+    ImageCacheError, ImageCacheItem, ImageCacheProvider, ImageFormat, IntoElement as _, ObjectFit,
+    ParentElement as _, RenderImage, Resource, Rgba as GpuiRgba, Styled as _, StyledImage as _,
+    Window, hash, image_cache, img, px,
 };
 use mermaid::{Colors, Metrics, Options, Rgba};
 
@@ -31,6 +34,7 @@ pub(super) struct CachedDiagram {
 #[derive(PartialEq, Eq)]
 struct CacheKey {
     dark: bool,
+    day: Option<NaiveDate>,
     source: String,
 }
 
@@ -40,6 +44,83 @@ static DIAGRAM_CACHE: OnceLock<DiagramCache> = OnceLock::new();
 
 fn cache() -> &'static DiagramCache {
     DIAGRAM_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(CACHE_CAPACITY)))
+}
+
+fn cache_day(source: &str) -> Option<NaiveDate> {
+    let first = source
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty() && !trimmed.starts_with("%%")).then_some(trimmed)
+        })?
+        .to_ascii_lowercase();
+    first
+        .starts_with("gantt")
+        .then(|| Local::now().date_naive())
+}
+
+/// Bounded GPUI image cache for rendered Pele SVGs so evicted pixel buffers are
+/// explicitly dropped from GPUI's texture atlas instead of accumulating forever.
+struct BoundedDiagramImageCache {
+    entries: VecDeque<(u64, ImageCacheItem)>,
+}
+
+impl BoundedDiagramImageCache {
+    fn new(cx: &mut App) -> Entity<Self> {
+        let entity = cx.new(|_| Self {
+            entries: VecDeque::with_capacity(CACHE_CAPACITY),
+        });
+        cx.observe_release(&entity, |cache, cx| {
+            for (_, item) in cache.entries.drain(..) {
+                if let Some(Ok(image)) = item.get() {
+                    cx.drop_image(image, None);
+                }
+            }
+        })
+        .detach();
+        entity
+    }
+}
+
+impl ImageCache for BoundedDiagramImageCache {
+    fn load(
+        &mut self,
+        source: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        let key = hash(source);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+            return self.entries.back()?.1.use_image(window);
+        }
+        if self.entries.len() >= CACHE_CAPACITY
+            && let Some((_, evicted)) = self.entries.pop_front()
+            && let Some(Ok(image)) = evicted.get()
+        {
+            cx.drop_image(image, Some(window));
+        }
+        let item = ImageCacheItem::new(source, cx);
+        let result = item.use_image(window);
+        self.entries.push_back((key, item));
+        result
+    }
+}
+
+struct DiagramImageCacheProvider;
+
+impl ImageCacheProvider for DiagramImageCacheProvider {
+    fn provide(&mut self, window: &mut Window, cx: &mut App) -> AnyImageCache {
+        window
+            .use_keyed_state("renoa-diagram-image-cache", cx, |_, cx| {
+                BoundedDiagramImageCache::new(cx)
+            })
+            .read(cx)
+            .clone()
+            .into()
+    }
 }
 
 fn to_rgba(color: Hsla) -> Rgba {
@@ -94,10 +175,11 @@ fn pele_colors(palette: Palette) -> Colors {
 /// Returns `None` if `source` is not a supported or valid diagram.
 pub(super) fn compile_diagram(source: &str, palette: Palette) -> Option<CachedDiagram> {
     let dark = is_dark(palette);
+    let day = cache_day(source);
     if let Ok(guard) = cache().lock()
         && let Some((_, hit)) = guard
             .iter()
-            .find(|(k, _)| k.dark == dark && k.source == source)
+            .find(|(k, _)| k.dark == dark && k.day == day && k.source == source)
     {
         return hit.clone();
     }
@@ -140,6 +222,7 @@ pub(super) fn compile_diagram(source: &str, palette: Palette) -> Option<CachedDi
         guard.push_back((
             CacheKey {
                 dark,
+                day,
                 source: source.to_owned(),
             },
             entry.clone(),
@@ -158,7 +241,7 @@ pub(super) fn render_diagram(diagram: &CachedDiagram, palette: Palette) -> AnyEl
     };
     let display_h = (diagram.height * scale).clamp(MIN_HEIGHT_PX, MAX_HEIGHT_PX);
 
-    div()
+    image_cache(DiagramImageCacheProvider)
         .w_full()
         .rounded(u(12.))
         .bg(palette.card)

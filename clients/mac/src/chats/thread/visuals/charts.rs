@@ -247,6 +247,17 @@ pub(super) fn render_pie(
         .map(|s| (s.label.to_string(), s.color))
         .collect();
 
+    let total: f64 = spec.items.iter().map(|i| i.value).sum();
+    let min_share = if total > 0.0 {
+        spec.items
+            .iter()
+            .map(|i| i.value / total)
+            .fold(1.0_f64, f64::min)
+    } else {
+        1.0
+    };
+    let pad_angle = if min_share < 0.015 { 0.0 } else { 0.03 };
+
     let chart = PieChart::new(slices)
         .id(("visual-pie", chart_id))
         .value(|s: &SlicePoint| s.value)
@@ -254,7 +265,7 @@ pub(super) fn render_pie(
         .tooltip_name(|s: &SlicePoint| s.label.clone())
         .inner_radius(48.)
         .outer_radius(82.)
-        .pad_angle(0.03)
+        .pad_angle(pad_angle)
         .appear(live);
 
     div()
@@ -350,6 +361,11 @@ pub(super) fn render_sankey(
         links.push(SankeyLink::new(src, dst, flow.value));
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "bounded node count (<= 2 * MAX_FLOWS) fits losslessly in f32"
+    )]
+    let height = (nodes.len() as f32 * 26.0).clamp(200.0, 420.0);
     let chart = SankeyChart::new(nodes, links)
         .id(("visual-sankey", chart_id))
         .node_width(10.)
@@ -359,5 +375,5 @@ pub(super) fn render_sankey(
         .node_label(|node: &FlowNode| node.name.clone())
         .appear(live);
 
-    div().w_full().h(u(200.)).child(chart).into_any_element()
+    div().w_full().h(u(height)).child(chart).into_any_element()
 }
