@@ -10,7 +10,7 @@ use std::{
 
 use renoa_protocol::{Author, CommandId, CommandInput, TargetRef};
 use renoa_rcp_client::{ClientError, Connection, StopOutcome};
-use renoa_rcp_wire::{NodeId, TaskId};
+use renoa_rcp_wire::{ErrorCode, NodeId, TaskId};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -128,61 +128,85 @@ pub(super) fn note(through: &Through, task_id: TaskId, sequence: u64) {
 }
 
 /// Opens a chat's task, an exact retry when another app opened it first, and
-/// attaches after the last event received. A refusal leaves the chat for the
-/// next tick; only a lost link is an error.
+/// attaches after the last event received. If the coordinator rejects a cached
+/// cursor as ahead of durable history, clears it, notifies the views to drop
+/// the stale snapshot, and immediately re-attaches from sequence 0.
 pub(super) async fn follow(
     connection: &Connection,
     task_id: TaskId,
     chat: &mut Followed,
     through: &Through,
     replay: &mpsc::Sender<ReplayControl>,
+    updates: &mpsc::UnboundedSender<Update>,
 ) -> Result<(), ClientError> {
     let opened = within(connection.open_task(task_id, chat.node_id, chat.target.clone())).await;
     if !settled(connection, opened).await? {
         return Ok(());
     }
-    let after = through
+    let mut after = through
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&task_id)
         .copied();
-    let (ack, ready) = oneshot::channel();
-    if replay
-        .send(ReplayControl::Begin {
-            task_id,
-            after,
-            ack,
-        })
-        .await
-        .is_err()
-        || ready.await.is_err()
-    {
-        return Err(ClientError::Transport(
-            "event forwarder ended before attach".to_owned(),
-        ));
-    }
-    match within(connection.attach_live(task_id, after)).await {
-        Ok(through_sequence) => {
-            if replay
-                .send(ReplayControl::Attached {
-                    task_id,
-                    through_sequence,
-                })
-                .await
-                .is_err()
-            {
-                return Err(ClientError::Transport("event forwarder ended".to_owned()));
-            }
-            chat.attached = true;
-            Ok(())
+    let mut retried_from_zero = false;
+    loop {
+        let (ack, ready) = oneshot::channel();
+        if replay
+            .send(ReplayControl::Begin {
+                task_id,
+                after,
+                ack,
+            })
+            .await
+            .is_err()
+            || ready.await.is_err()
+        {
+            return Err(ClientError::Transport(
+                "event forwarder ended before attach".to_owned(),
+            ));
         }
-        Err(error) => {
-            let forwarder_alive = replay.send(ReplayControl::Cancel { task_id }).await.is_ok();
-            let _ = settled(connection, Err::<(), _>(error)).await?;
-            if !forwarder_alive {
-                return Err(ClientError::Transport("event forwarder ended".to_owned()));
+        match within(connection.attach_live(task_id, after)).await {
+            Ok(through_sequence) => {
+                if replay
+                    .send(ReplayControl::Attached {
+                        task_id,
+                        through_sequence,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(ClientError::Transport("event forwarder ended".to_owned()));
+                }
+                chat.attached = true;
+                return Ok(());
             }
-            Ok(())
+            Err(error) => {
+                let forwarder_alive = replay.send(ReplayControl::Cancel { task_id }).await.is_ok();
+                let stale_cursor = after.is_some()
+                    && !retried_from_zero
+                    && matches!(
+                        &error,
+                        ClientError::Rejected {
+                            code: ErrorCode::InvalidMessage | ErrorCode::ReplayRequired,
+                            ..
+                        }
+                    );
+                let _ = settled(connection, Err::<(), _>(error)).await?;
+                if !forwarder_alive {
+                    return Err(ClientError::Transport("event forwarder ended".to_owned()));
+                }
+                if stale_cursor {
+                    through
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&task_id);
+                    let _ = updates.send(Update::ResetTask(task_id));
+                    after = None;
+                    retried_from_zero = true;
+                    continue;
+                }
+                return Ok(());
+            }
         }
     }
 }

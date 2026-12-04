@@ -22,23 +22,6 @@ import kotlin.uuid.Uuid
 
 private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
 
-/** Replay of one attachment: complete once the event at [through] has been applied. [applied] hears each event applied before then. */
-private class Replay {
-    val done = CompletableDeferred<Unit>()
-    val applied = Channel<Unit>(Channel.CONFLATED)
-
-    @Volatile
-    var through: Long? = null
-}
-
-private class TaskAttachment(val taskId: Uuid, val live: ApplyLiveActivity?, val apply: suspend (TaskEvent) -> Unit) {
-    @Volatile
-    var cursor: Long? = null
-
-    @Volatile
-    var replay: Replay? = null
-}
-
 /**
  * The surface client over a WebSocket, speaking [RCP_BINDING_VERSION].
  *
@@ -164,17 +147,22 @@ class WebSocketRcpSurface(
         for (command in state.pendingCommands()) if (command.taskId == taskId) state.removeCommand(command.commandId)
     }
 
-    override suspend fun attach(taskId: Uuid, live: ApplyLiveActivity?, apply: suspend (TaskEvent) -> Unit) {
+    override suspend fun attach(taskId: Uuid, live: ApplyLiveActivity?, apply: suspend (TaskEvent) -> Unit) =
+        attachInternal(TaskAttachment(taskId, live, apply))
+
+    override suspend fun attach(taskId: Uuid, live: ApplyLiveActivity?, onReset: suspend () -> Unit, apply: suspend (TaskEvent) -> Unit) =
+        attachInternal(TaskAttachment(taskId, live, apply, onReset))
+
+    private suspend fun attachInternal(attachment: TaskAttachment) {
         connected()
-        val attachment = TaskAttachment(taskId, live, apply)
         synchronized(attachments) {
-            check(taskId !in attachments) { "task $taskId is already attached" }
-            attachments[taskId] = attachment
+            check(attachment.taskId !in attachments) { "task ${attachment.taskId} is already attached" }
+            attachments[attachment.taskId] = attachment
         }
         try {
             attachExisting(attachment)
         } catch (failure: Throwable) {
-            synchronized(attachments) { attachments.remove(taskId) }
+            synchronized(attachments) { attachments.remove(attachment.taskId) }
             throw failure
         }
     }
@@ -338,25 +326,26 @@ class WebSocketRcpSurface(
         }
     }
 
-    private suspend fun attachExisting(attachment: TaskAttachment) {
-        val connection = connected()
-        attachment.cursor = state.cursor(attachment.taskId)
-        val replay = Replay()
-        attachment.replay = replay
-        request(
-            ServerMessage.Attached::class,
-            { ClientMessage.Attach(it, attachment.taskId, attachment.cursor, live = attachment.live != null) },
-        ) {
-            if (it.taskId != attachment.taskId) throw ProtocolViolation("attach response changed the task identity")
-            replay.through = it.throughSequence
-            val cursor = attachment.cursor
-            if (it.throughSequence == null || (cursor != null && cursor >= it.throughSequence)) {
-                attachment.replay = null
-                replay.done.complete(Unit)
+    private suspend fun attachExisting(attachment: TaskAttachment) =
+        attachWithStaleCursorReset(state, attachment.taskId, attachment.onReset) {
+            val connection = connected()
+            attachment.cursor = state.cursor(attachment.taskId)
+            val replay = Replay()
+            attachment.replay = replay
+            request(
+                ServerMessage.Attached::class,
+                { ClientMessage.Attach(it, attachment.taskId, attachment.cursor, live = attachment.live != null) },
+            ) {
+                if (it.taskId != attachment.taskId) throw ProtocolViolation("attach response changed the task identity")
+                replay.through = it.throughSequence
+                val cursor = attachment.cursor
+                if (it.throughSequence == null || (cursor != null && cursor >= it.throughSequence)) {
+                    attachment.replay = null
+                    replay.done.complete(Unit)
+                }
             }
+            awaitReplay(connection, replay, attachment.taskId)
         }
-        awaitReplay(connection, replay, attachment.taskId)
-    }
 
     private suspend fun receive(connection: Connection) {
         try {
