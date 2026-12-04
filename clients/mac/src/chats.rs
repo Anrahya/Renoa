@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
+    cache::ChatCache,
     chat::{Line, Transcript, app_chat_task_id},
     face::Look,
     home::Home,
@@ -115,16 +116,31 @@ pub struct Chats {
     companion: companion::Companion,
     /// Active live microphone dictation state for the open composer.
     dictation: dictate::DictateState,
+    /// Optional device-local snapshot cache for instant startup and delta sync.
+    cache: Option<ChatCache>,
 }
 
 impl EventEmitter<SignedOut> for Chats {}
 
 impl Chats {
     /// Shows what `updates` says and asks `commands` for chats and messages.
+    #[cfg(test)]
     pub fn new(
+        commands: mpsc::UnboundedSender<Command>,
+        updates: mpsc::UnboundedReceiver<Update>,
+        computer: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_cache(commands, updates, computer, None, window, cx)
+    }
+
+    /// Shows cached chats immediately when `cache` is present, then syncs deltas from `updates`.
+    pub fn with_cache(
         commands: mpsc::UnboundedSender<Command>,
         mut updates: mpsc::UnboundedReceiver<Update>,
         computer: SharedString,
+        cache: Option<ChatCache>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -191,7 +207,7 @@ impl Chats {
                 }
             }
         });
-        Self {
+        let mut chats = Self {
             commands,
             linked: false,
             listed: Vec::new(),
@@ -229,7 +245,10 @@ impl Chats {
             setup_links: connect::SetupLinks::default(),
             companion: companion::Companion::default(),
             dictation: dictate::DictateState::default(),
-        }
+            cache,
+        };
+        chats.hydrate_from_cache(window, cx);
+        chats
     }
 
     /// Shows or hides the left sidebar and keeps focus in the active view.
@@ -294,6 +313,7 @@ impl Chats {
         }
         self.cancel_dictation(cx);
         self.dictation.notice = None;
+        self.hydrate_task_from_cache(task_id);
         let after = self.transcripts.get(&task_id).and_then(Transcript::through);
         let _ = self.commands.send(Command::Follow {
             task_id,

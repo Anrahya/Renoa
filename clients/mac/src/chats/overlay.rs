@@ -192,7 +192,10 @@ impl Chats {
                 self.open_chat(*task_id, window, cx);
             }
             SheetEvent::Sheet(page) => self.open_sheet(*page, window, cx),
-            SheetEvent::SignOut => cx.emit(SignedOut),
+            SheetEvent::SignOut => {
+                self.cache = None;
+                cx.emit(SignedOut);
+            }
         }
     }
 

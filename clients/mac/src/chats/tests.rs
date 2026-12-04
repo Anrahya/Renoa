@@ -2024,3 +2024,157 @@ fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
     assert_eq!(sent_to, task_id);
     assert_eq!(text, "Set Vertex cap to $250/mo");
 }
+
+#[gpui_kit::test]
+fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
+    cx: &mut TestAppContext,
+) {
+    let dir = std::env::temp_dir().join(format!("renoa-chats-cache-test-{}", Uuid::new_v4()));
+    let cache = crate::cache::ChatCache::at_dir(dir.clone(), "test-owner".to_owned());
+    let agent = agent(NodeId::new(), "Renoa");
+    let task_id = app_chat_task_id(agent.node_id, agent.target.as_str());
+    cache.save_roster(crate::cache::RosterSnapshot {
+        agents: vec![agent.clone()],
+        main: None,
+        purposes: std::collections::HashMap::from([(task_id, "Daily helper".to_owned())]),
+        looks: std::collections::HashMap::new(),
+    });
+    cache.save_transcript(
+        task_id,
+        crate::cache::TranscriptSnapshot {
+            through: 42,
+            lines: vec![
+                crate::chat::Line {
+                    speaker: crate::chat::Speaker::Owner,
+                    text: "Earlier question".to_owned(),
+                    failed: false,
+                    at_ms: Some(1_700_000_000_000),
+                },
+                crate::chat::Line {
+                    speaker: crate::chat::Speaker::Agent,
+                    text: "Cached answer".to_owned(),
+                    failed: false,
+                    at_ms: Some(1_700_000_001_000),
+                },
+            ],
+            working: false,
+            active_command: None,
+            latest_command: None,
+            terminated: Vec::new(),
+            request_lines: Vec::new(),
+            pending_sends: Vec::new(),
+        },
+    );
+    cache.flush();
+
+    cx.update(gpui_kit::init);
+    cx.update(super::keys::bind);
+    let (commands, mut asked) = mpsc::unbounded_channel();
+    let (updates, received) = mpsc::unbounded_channel();
+    let cache_for_view = cache.clone();
+    let (window, chats) = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(900.), px(600.)),
+                })),
+                ..WindowOptions::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    Chats::with_cache(
+                        commands,
+                        received,
+                        "PC".into(),
+                        Some(cache_for_view),
+                        window,
+                        cx,
+                    )
+                })
+            },
+        )
+        .expect("open cached window")
+    });
+    cx.run_until_parked();
+
+    // Hydrated from disk before any network update arrived.
+    chats.read_with(cx, |chats, _| {
+        assert_eq!(chats.agents.len(), 1);
+        assert_eq!(chats.rows(), 2);
+        assert_eq!(chats.transcript().and_then(|t| t.through()), Some(42));
+    });
+    // Outbound Follow carries the cached cursor so only deltas are requested.
+    let Ok(Command::Follow {
+        task_id: followed,
+        after,
+        ..
+    }) = chat_command(&mut asked)
+    else {
+        panic!("cached hydrate must emit Command::Follow");
+    };
+    assert_eq!(followed, task_id);
+    assert_eq!(after, Some(42));
+
+    // Applying a delta event advances the transcript and persists the new cursor.
+    updates
+        .send(Update::Events(vec![said(
+            task_id,
+            43,
+            CommandInput::from_text("New message"),
+        )]))
+        .expect("send delta");
+    cx.run_until_parked();
+    cache.flush();
+    assert_eq!(
+        cache.load_transcript(task_id).map(|t| t.through),
+        Some(43),
+        "delta event must persist updated cursor"
+    );
+
+    // ResetTask wipes both in-memory transcript and cached disk snapshot.
+    updates
+        .send(Update::ResetTask(task_id))
+        .expect("send reset");
+    cx.run_until_parked();
+    cache.flush();
+    chats.read_with(cx, |chats, _| {
+        assert_eq!(chats.rows(), 0);
+        assert_eq!(chats.transcript().and_then(|t| t.through()), None);
+    });
+    assert!(cache.load_transcript(task_id).is_none());
+
+    // Fresh replay from sequence 0 rebuilds cleanly.
+    updates
+        .send(Update::Events(vec![said(
+            task_id,
+            0,
+            CommandInput::from_text("Rebuilt 0"),
+        )]))
+        .expect("send rebuilt");
+    cx.run_until_parked();
+    chats.read_with(cx, |chats, _| {
+        assert_eq!(chats.rows(), 1);
+        assert_eq!(chats.transcript().and_then(|t| t.through()), Some(0));
+    });
+
+    // SignedOut in the same batch as trailing updates must not resurrect wiped cache files.
+    updates
+        .send(Update::Agents(vec![agent]))
+        .expect("send agents");
+    updates.send(Update::SignedOut).expect("send signout");
+    updates
+        .send(Update::Events(vec![said(
+            task_id,
+            1,
+            CommandInput::from_text("After signout"),
+        )]))
+        .expect("send trailing event");
+    cache.forget_all();
+    cx.run_until_parked();
+    cache.flush();
+    assert!(!dir.exists());
+
+    let _ = window;
+}

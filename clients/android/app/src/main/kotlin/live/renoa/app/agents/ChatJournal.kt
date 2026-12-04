@@ -79,13 +79,16 @@ internal class ChatJournal {
     private var draft: Draft? = null
     private var doing: String? = null
     private var seen: String? = null
+    private var through: Long? = null
 
     /** The live text of one message; [next] is the sequence its next frame must carry. */
     private class Draft(val commandId: Uuid, val index: Int, val text: String, val next: Long)
 
     /** Applies one journal record. A record applied before is ignored, so a replay is harmless. */
     fun apply(event: TaskEvent) {
+        if (through != null && event.sequence <= through!!) return
         if (!applied.add(event.eventId)) return
+        through = event.sequence
         when (val kind = event.kind) {
             is TaskEventKind.CommandSubmitted -> {
                 val input = kind.command.input as CommandInput.Text
@@ -308,6 +311,95 @@ internal class ChatJournal {
     /** The owner has read everything so far. */
     fun markSeen() {
         seen = messages.lastOrNull()?.id
+    }
+
+    /** Exports the durable chat state for disk caching, or null before any event was applied. */
+    fun snapshot(): ChatSnapshot? {
+        val seq = through ?: return null
+        val tailStart = (submitted.indexOfLast { it in terminals }).coerceAtLeast(0)
+        val keptSubmitted = submitted.subList(tailStart, submitted.size)
+        val keptIds = HashSet<Uuid>(keptSubmitted)
+        latestCommand?.let { keptIds += it }
+        val keptTerminals =
+            keptIds.mapNotNull { id ->
+                terminals[id]?.let { term ->
+                    id.toString() to
+                        when (term) {
+                            ExecutionTerminal.Completed -> TerminalSnapshot("completed")
+                            is ExecutionTerminal.Cancelled -> TerminalSnapshot("cancelled", term.reason)
+                            is ExecutionTerminal.Failed -> TerminalSnapshot("failed", term.error)
+                        }
+                }
+            }.toMap()
+        val keptRecorded =
+            recorded.entries
+                .filter { (id, _) -> id !in terminals }
+                .associate { (id, count) -> id.toString() to count }
+        val keptRequests = requestIndexes.entries.associate { (id, idx) -> id.toString() to idx }
+        val keptSends =
+            pendingSends.entries.map { (key, value) ->
+                PendingSendSnapshot(key.first.toString(), key.second, value.first, value.second)
+            }
+        return ChatSnapshot(
+            through = seq,
+            messages = messages.toList(),
+            latestCommand = latestCommand?.toString(),
+            submitted = keptSubmitted.map(Uuid::toString),
+            terminals = keptTerminals,
+            recorded = keptRecorded,
+            requestIndexes = keptRequests,
+            pendingSends = keptSends,
+            seen = seen,
+        )
+    }
+
+    /** Restores a cached snapshot at rest before the live connection attaches. */
+    fun restore(snapshot: ChatSnapshot) {
+        reset()
+        through = snapshot.through
+        messages += snapshot.messages
+        latestCommand = snapshot.latestCommand?.let(Uuid::parseOrNull)
+        snapshot.submitted.mapNotNullTo(submitted, Uuid::parseOrNull)
+        for ((rawId, term) in snapshot.terminals) {
+            val id = Uuid.parseOrNull(rawId) ?: continue
+            terminals[id] =
+                when (term.kind) {
+                    "completed" -> ExecutionTerminal.Completed
+                    "cancelled" -> ExecutionTerminal.Cancelled(term.error.orEmpty())
+                    "failed" -> ExecutionTerminal.Failed(term.error.orEmpty())
+                    else -> continue
+                }
+        }
+        for ((rawId, count) in snapshot.recorded) {
+            Uuid.parseOrNull(rawId)?.let { recorded[it] = count }
+        }
+        for ((rawId, idx) in snapshot.requestIndexes) {
+            val id = Uuid.parseOrNull(rawId) ?: continue
+            if (idx in messages.indices && messages[idx].exchange != null) {
+                requestIndexes[id] = idx
+            }
+        }
+        for (send in snapshot.pendingSends) {
+            val cmd = Uuid.parseOrNull(send.commandId) ?: continue
+            pendingSends[cmd to send.callId] = send.peer to send.body
+        }
+        seen = snapshot.seen
+    }
+
+    /** Clears all journaled history (e.g. when a cached cursor is rejected after a Host reset). */
+    fun reset() {
+        messages.clear()
+        applied.clear()
+        terminals.clear()
+        recorded.clear()
+        latestCommand = null
+        submitted.clear()
+        requestIndexes.clear()
+        pendingSends.clear()
+        draft = null
+        doing = null
+        seen = null
+        through = null
     }
 
     private fun messageId(commandId: Uuid, index: Int) = "$commandId-$index"

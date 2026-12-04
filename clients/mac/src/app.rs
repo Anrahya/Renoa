@@ -1,7 +1,7 @@
 //! The window's root: signing in until this computer has a credential, then
 //! the chats.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
@@ -11,6 +11,7 @@ use renoa_rcp_wire::{DeviceCode, DeviceCredentials};
 use tokio::sync::mpsc;
 
 use crate::{
+    cache::ChatCache,
     chats::{Chats, SignedOut},
     device,
     key::MacKey,
@@ -22,6 +23,8 @@ use crate::{
 };
 
 enum Screen {
+    /// Loading keys and credentials off the UI thread so frame 1 paints at once.
+    Starting,
     /// The secret store cannot keep what Renoa needs; nothing else can work.
     Problem,
     SigningIn {
@@ -36,6 +39,7 @@ pub struct Renoa {
     updates: Entity<Updater>,
     key: Option<Arc<MacKey>>,
     notice_key: Option<Arc<NoticeSecret>>,
+    active_cache: Arc<Mutex<Option<ChatCache>>>,
     screen: Screen,
     _work: Option<Task<()>>,
 }
@@ -54,29 +58,49 @@ impl Renoa {
         let updates = cx.new(|cx| Updater::new(&endpoints.origin, cx));
         cx.observe(&updates, |_, _, cx| cx.notify()).detach();
         cx.set_global(Updates(updates.clone()));
+        let active_cache: Arc<Mutex<Option<ChatCache>>> = Arc::new(Mutex::new(None));
+        let quit_cache = Arc::clone(&active_cache);
+        cx.on_app_quit(move |_, _| {
+            if let Ok(guard) = quit_cache.lock()
+                && let Some(cache) = guard.as_ref()
+            {
+                cache.flush();
+            }
+            async {}
+        })
+        .detach();
         let mut renoa = Self {
             endpoints,
             updates,
             key: None,
             notice_key: None,
-            screen: Screen::SigningIn {
-                code: None,
-                unreachable: false,
-            },
+            active_cache,
+            screen: Screen::Starting,
             _work: None,
         };
-        match vault::key().and_then(|key| vault::notice_key().map(|notice| (key, notice))) {
-            Err(problem) => renoa.fail(&problem),
-            Ok((key, notice_key)) => {
-                renoa.key = Some(Arc::new(key));
-                renoa.notice_key = Some(Arc::new(notice_key));
-                match vault::credentials() {
-                    Ok(Some(credentials)) => renoa.open_chats(credentials, window, cx),
-                    Ok(None) => renoa.sign_in(window, cx),
-                    Err(problem) => renoa.fail(&problem),
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        link::runtime().spawn_blocking(move || {
+            let _ = done_tx.send(vault::load_startup());
+        });
+        renoa._work = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(loaded) = done_rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match loaded {
+                    Err(problem) => this.fail(&problem),
+                    Ok(startup) => {
+                        this.key = Some(Arc::new(startup.key));
+                        this.notice_key = Some(Arc::new(startup.notice_key));
+                        match startup.credentials {
+                            Some(credentials) => this.open_chats(credentials, window, cx),
+                            None => this.sign_in(window, cx),
+                        }
+                    }
                 }
-            }
-        }
+                cx.notify();
+            });
+        }));
         renoa
     }
 
@@ -139,6 +163,7 @@ impl Renoa {
         let (Some(key), Some(notice_key)) = (self.key.clone(), self.notice_key.clone()) else {
             return;
         };
+        let cache = ChatCache::open(&self.endpoints.origin, credentials.device_id);
         let (commands, commands_received) = mpsc::unbounded_channel();
         let (updates_sender, updates) = mpsc::unbounded_channel();
         link::runtime().spawn(link::session(
@@ -150,16 +175,28 @@ impl Renoa {
             commands_received,
             updates_sender,
         ));
+        if let Ok(mut guard) = self.active_cache.lock() {
+            *guard = cache.clone();
+        }
+        let sign_out_cache = Arc::clone(&self.active_cache);
         let chats = cx.new(|cx| {
-            Chats::new(
+            Chats::with_cache(
                 commands,
                 updates,
                 device::computer_name().into(),
+                cache,
                 window,
                 cx,
             )
         });
-        cx.subscribe_in(&chats, window, |this, _, _: &SignedOut, window, cx| {
+        cx.subscribe_in(&chats, window, move |this, _, _: &SignedOut, window, cx| {
+            if let Some(cache) = sign_out_cache
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+            {
+                cache.forget_all();
+            }
             vault::forget_credentials();
             this.sign_in(window, cx);
             cx.notify();
@@ -174,6 +211,7 @@ impl Render for Renoa {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(window, cx);
         let screen = match &self.screen {
+            Screen::Starting => div().size_full(),
             Screen::Chats(chats) => div().size_full().child(chats.clone()),
             Screen::Problem => centered(palette)
                 .child(

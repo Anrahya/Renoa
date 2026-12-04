@@ -68,6 +68,9 @@ pub enum Update {
         task_id: TaskId,
         text: String,
     },
+    /// The coordinator rejected our cached cursor for `task_id` (e.g. after a
+    /// Host reset); clear any local snapshot so the full replay replaces it.
+    ResetTask(TaskId),
     /// Unexpired setup links waiting for the owner, soonest to expire first.
     SetupLinks(Vec<HeldLink>),
     /// Renoa no longer knows this Mac: it was signed out.
@@ -154,14 +157,18 @@ impl Kept {
                 target,
                 after,
             } => {
-                if let Some(after) = after {
-                    note(&self.through, task_id, after);
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.followed.entry(task_id)
+                {
+                    if let Some(after) = after {
+                        note(&self.through, task_id, after);
+                    }
+                    slot.insert(Followed {
+                        node_id,
+                        target,
+                        attached: false,
+                    });
                 }
-                self.followed.entry(task_id).or_insert(Followed {
-                    node_id,
-                    target,
-                    attached: false,
-                });
                 None
             }
             Command::Send {
@@ -445,7 +452,7 @@ async fn catch_up(
     kept: &mut Kept,
 ) -> Result<(), ClientError> {
     for (task_id, chat) in kept.followed.iter_mut().filter(|(_, chat)| !chat.attached) {
-        follow(connection, *task_id, chat, &kept.through, replay).await?;
+        follow(connection, *task_id, chat, &kept.through, replay, updates).await?;
     }
     flush(connection, &mut kept.outbox, updates).await
 }

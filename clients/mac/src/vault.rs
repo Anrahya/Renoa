@@ -14,13 +14,27 @@ const CREDENTIALS: &str = "device-credentials";
 
 pub use store::PROBLEM;
 
-/// This computer's key, made and kept on first use. Only a store that holds
-/// no key gets a new one: any other failure, such as a locked store, leaves
-/// the kept key alone.
-pub fn key() -> Result<MacKey, String> {
-    match store::read(KEY) {
-        Ok(Some(pkcs8)) => return MacKey::from_pkcs8(&pkcs8),
-        Ok(None) => {}
+/// The device's secret-store state needed to start the app.
+pub struct StartupVault {
+    pub key: MacKey,
+    pub notice_key: NoticeSecret,
+    pub credentials: Option<DeviceCredentials>,
+}
+
+/// Loads (or generates on first run) the device key, notice key, and stored
+/// sign-in credentials using a single keyring session on Linux.
+pub fn load_startup() -> Result<StartupVault, String> {
+    let session = store::Session::open()
+        .map_err(|error| format!("the {} could not be opened: {error}", store::NAME))?;
+    let key = match session.read(KEY) {
+        Ok(Some(pkcs8)) => MacKey::from_pkcs8(&pkcs8)?,
+        Ok(None) => {
+            let generated = MacKey::generate()?;
+            session
+                .write(KEY, generated.pkcs8())
+                .map_err(|error| format!("the {} refused the key: {error}", store::NAME))?;
+            generated
+        }
         Err(error) => {
             return Err(format!(
                 "the {} could not read this {}'s key: {error}",
@@ -28,19 +42,16 @@ pub fn key() -> Result<MacKey, String> {
                 device::KIND
             ));
         }
-    }
-    let key = MacKey::generate()?;
-    store::write(KEY, key.pkcs8())
-        .map_err(|error| format!("the {} refused the key: {error}", store::NAME))?;
-    Ok(key)
-}
-
-/// This computer's P-256 notice key, made and kept on first use. Only a store
-/// that holds no notice key gets a new one: any other failure leaves it alone.
-pub fn notice_key() -> Result<NoticeSecret, String> {
-    match store::read(NOTICE_KEY) {
-        Ok(Some(scalar)) => return NoticeSecret::from_scalar(&scalar),
-        Ok(None) => {}
+    };
+    let notice_key = match session.read(NOTICE_KEY) {
+        Ok(Some(scalar)) => NoticeSecret::from_scalar(&scalar)?,
+        Ok(None) => {
+            let generated = NoticeSecret::generate()?;
+            session
+                .write(NOTICE_KEY, generated.scalar())
+                .map_err(|error| format!("the {} refused the notice key: {error}", store::NAME))?;
+            generated
+        }
         Err(error) => {
             return Err(format!(
                 "the {} could not read this {}'s notice key: {error}",
@@ -48,25 +59,22 @@ pub fn notice_key() -> Result<NoticeSecret, String> {
                 device::KIND
             ));
         }
-    }
-    let key = NoticeSecret::generate()?;
-    store::write(NOTICE_KEY, key.scalar())
-        .map_err(|error| format!("the {} refused the notice key: {error}", store::NAME))?;
-    Ok(key)
-}
-
-/// The credential this computer signed in with, if it has one. A kept
-/// credential that does not read as one counts as none: signing in again
-/// replaces it.
-pub fn credentials() -> Result<Option<DeviceCredentials>, String> {
-    match store::read(CREDENTIALS) {
-        Ok(kept) => Ok(kept.and_then(|kept| serde_json::from_slice(&kept).ok())),
-        Err(error) => Err(format!(
-            "the {} could not read this {}'s sign-in: {error}",
-            store::NAME,
-            device::KIND
-        )),
-    }
+    };
+    let credentials = match session.read(CREDENTIALS) {
+        Ok(kept) => kept.and_then(|kept| serde_json::from_slice(&kept).ok()),
+        Err(error) => {
+            return Err(format!(
+                "the {} could not read this {}'s sign-in: {error}",
+                store::NAME,
+                device::KIND
+            ));
+        }
+    };
+    Ok(StartupVault {
+        key,
+        notice_key,
+        credentials,
+    })
 }
 
 pub fn keep_credentials(credentials: &DeviceCredentials) -> Result<(), String> {
@@ -95,6 +103,23 @@ mod store {
     /// The Keychain's answer when it holds no such item (`errSecItemNotFound`).
     const NOT_FOUND: i32 = -25300;
 
+    /// One Keychain handle for startup reads (macOS Keychain API is stateless).
+    pub struct Session;
+
+    impl Session {
+        pub fn open() -> Result<Self, String> {
+            Ok(Self)
+        }
+
+        pub fn read(&self, item: &str) -> Result<Option<Vec<u8>>, String> {
+            read(item)
+        }
+
+        pub fn write(&self, item: &str, secret: &[u8]) -> Result<(), String> {
+            write(item, secret)
+        }
+    }
+
     /// The item, or none when the Keychain holds no such item.
     pub fn read(item: &str) -> Result<Option<Vec<u8>>, String> {
         match get_generic_password(super::SERVICE, item) {
@@ -115,6 +140,8 @@ mod store {
 
 #[cfg(target_os = "linux")]
 mod store {
+    use std::sync::Arc;
+
     use keyring_core::{Entry, Error, api::CredentialStoreApi as _};
     use zbus_secret_service_keyring_store::Store;
 
@@ -123,19 +150,41 @@ mod store {
     /// What the owner reads when the keyring fails; the detail goes to the log.
     pub const PROBLEM: &str = "Renoa couldn't use this PC's keyring. Unlock it in Passwords and Keys, then open Renoa again.";
 
-    /// The item in the login collection, through a fresh connection: the
-    /// store is read a handful of times a launch.
-    fn entry(item: &str) -> Result<Entry, Error> {
-        Store::new()?.build(super::SERVICE, item, None)
+    /// One Secret Service D-Bus store reused across all startup reads.
+    pub struct Session {
+        store: Arc<Store>,
     }
 
-    /// The item, or none when the keyring holds no such item.
-    pub fn read(item: &str) -> Result<Option<Vec<u8>>, String> {
-        match entry(item).and_then(|entry| entry.get_secret()) {
-            Ok(kept) => Ok(Some(kept)),
-            Err(Error::NoEntry) => Ok(None),
-            Err(error) => Err(error.to_string()),
+    impl Session {
+        pub fn open() -> Result<Self, String> {
+            Store::new()
+                .map(|store| Self { store })
+                .map_err(|error| error.to_string())
         }
+
+        pub fn read(&self, item: &str) -> Result<Option<Vec<u8>>, String> {
+            match self
+                .store
+                .build(super::SERVICE, item, None)
+                .and_then(|entry| entry.get_secret())
+            {
+                Ok(kept) => Ok(Some(kept)),
+                Err(Error::NoEntry) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+
+        pub fn write(&self, item: &str, secret: &[u8]) -> Result<(), String> {
+            self.store
+                .build(super::SERVICE, item, None)
+                .and_then(|entry| entry.set_secret(secret))
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    /// The item in the login collection, through a fresh connection.
+    fn entry(item: &str) -> Result<Entry, Error> {
+        Store::new()?.build(super::SERVICE, item, None)
     }
 
     pub fn write(item: &str, secret: &[u8]) -> Result<(), String> {
