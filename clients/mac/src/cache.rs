@@ -77,7 +77,7 @@ enum CacheOp {
     SaveRoster(RosterSnapshot),
     SaveTranscript(TaskId, TranscriptSnapshot),
     ForgetTask(TaskId),
-    ForgetAll,
+    ForgetAll(mpsc::SyncSender<()>),
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -169,10 +169,18 @@ impl ChatCache {
         self.send(CacheOp::ForgetTask(task_id));
     }
 
-    /// Wipes every cached file for this account (e.g. on sign-out) and waits for completion.
+    /// Wipes every cached file for this account (e.g. on sign-out), waits for completion,
+    /// and terminates the background writer thread immediately.
     pub(crate) fn forget_all(&self) {
-        self.send(CacheOp::ForgetAll);
-        self.flush();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(CacheOp::ForgetAll(tx));
+        let _ = rx.recv();
+        if let Ok(mut guard) = self.writer.lock() {
+            guard.tx.take();
+            if let Some(join) = guard.join.take() {
+                let _ = join.join();
+            }
+        }
     }
 
     /// Waits until all queued cache operations have been written to disk.
@@ -194,10 +202,9 @@ impl ChatCache {
 fn writer_loop(root: &Path, owner: &str, rx: mpsc::Receiver<CacheOp>) {
     let mut dirty_roster: Option<RosterSnapshot> = None;
     let mut dirty_tasks: HashMap<TaskId, TranscriptSnapshot> = HashMap::new();
-    let mut wiped = false;
 
     loop {
-        let has_dirty = !wiped && (dirty_roster.is_some() || !dirty_tasks.is_empty());
+        let has_dirty = dirty_roster.is_some() || !dirty_tasks.is_empty();
         let next = if has_dirty {
             match rx.recv_timeout(COALESCE_DELAY) {
                 Ok(op) => Some(op),
@@ -212,37 +219,28 @@ fn writer_loop(root: &Path, owner: &str, rx: mpsc::Receiver<CacheOp>) {
         };
 
         let Some(op) = next else {
-            if !wiped {
-                flush_dirty(root, owner, &mut dirty_roster, &mut dirty_tasks);
-            }
+            flush_dirty(root, owner, &mut dirty_roster, &mut dirty_tasks);
             return;
         };
 
         match op {
             CacheOp::SaveRoster(snapshot) => {
-                if !wiped {
-                    dirty_roster = Some(snapshot);
-                }
+                dirty_roster = Some(snapshot);
             }
             CacheOp::SaveTranscript(task_id, snapshot) => {
-                if !wiped {
-                    dirty_tasks.insert(task_id, snapshot);
-                }
+                dirty_tasks.insert(task_id, snapshot);
             }
             CacheOp::ForgetTask(task_id) => {
                 dirty_tasks.remove(&task_id);
                 remove_private_task_file(root, task_id);
             }
-            CacheOp::ForgetAll => {
-                wiped = true;
-                dirty_roster = None;
-                dirty_tasks.clear();
+            CacheOp::ForgetAll(ack) => {
                 remove_cache_dir(root);
+                let _ = ack.send(());
+                return;
             }
             CacheOp::Flush(ack) => {
-                if !wiped {
-                    flush_dirty(root, owner, &mut dirty_roster, &mut dirty_tasks);
-                }
+                flush_dirty(root, owner, &mut dirty_roster, &mut dirty_tasks);
                 let _ = ack.send(());
             }
         }
@@ -372,6 +370,9 @@ fn remove_private_task_file(root: &Path, task_id: TaskId) {
 }
 
 fn write_private_file(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
+        return Ok(());
+    }
     ensure_private_dir(root)?;
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")

@@ -69,7 +69,13 @@ class SavedChatsTest {
                 store.save(taskId, snapshot.copy(through = 1L))
                 assertEquals(3L, store.load(taskId)?.through)
 
-                // Forgetting one task deletes its file; forget() removes the directory and blocks later saves.
+                // Stale-epoch save captured before forgetTask must not resurrect deleted file or block fresh saves.
+                store.forgetTask(taskId)
+                store.save(taskId, snapshot.copy(through = 99L), expectedEpoch = 0L)
+                assertNull(store.load(taskId))
+                store.save(taskId, snapshot.copy(through = 1L))
+                assertEquals(1L, store.load(taskId)?.through)
+
                 store.forgetTask(taskId)
                 assertNull(store.load(taskId))
 

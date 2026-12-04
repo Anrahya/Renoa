@@ -51,6 +51,32 @@ fn round_trips_roster_and_transcript_and_enforces_owner_and_forget() {
     let other = ChatCache::at_dir(dir.clone(), "different-owner".to_owned());
     assert!(other.load_transcript(task_id).is_none());
 
+    // Oversized write (>16 MiB) must not clobber the last readable snapshot.
+    cache.save_transcript(
+        task_id,
+        TranscriptSnapshot {
+            through: 50,
+            lines: vec![Line {
+                speaker: Speaker::Agent,
+                text: "x".repeat(17 * 1024 * 1024),
+                failed: false,
+                at_ms: None,
+            }],
+            working: false,
+            active_command: None,
+            latest_command: None,
+            terminated: Vec::new(),
+            request_lines: Vec::new(),
+            pending_sends: Vec::new(),
+        },
+    );
+    cache.flush();
+    assert_eq!(
+        cache.load_transcript(task_id).map(|t| t.through),
+        Some(42),
+        "oversized snapshot must preserve the last readable cache file"
+    );
+
     // Corrupt JSON is ignored cleanly.
     let file = dir.join("tasks").join(format!("{task_id}.json"));
     fs::write(&file, b"{not valid json").expect("corrupt cache file");

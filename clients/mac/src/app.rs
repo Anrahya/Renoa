@@ -1,7 +1,7 @@
 //! The window's root: signing in until this computer has a credential, then
 //! the chats.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render,
@@ -39,6 +39,7 @@ pub struct Renoa {
     updates: Entity<Updater>,
     key: Option<Arc<MacKey>>,
     notice_key: Option<Arc<NoticeSecret>>,
+    active_cache: Arc<Mutex<Option<ChatCache>>>,
     screen: Screen,
     _work: Option<Task<()>>,
 }
@@ -57,11 +58,23 @@ impl Renoa {
         let updates = cx.new(|cx| Updater::new(&endpoints.origin, cx));
         cx.observe(&updates, |_, _, cx| cx.notify()).detach();
         cx.set_global(Updates(updates.clone()));
+        let active_cache: Arc<Mutex<Option<ChatCache>>> = Arc::new(Mutex::new(None));
+        let quit_cache = Arc::clone(&active_cache);
+        cx.on_app_quit(move |_, _| {
+            if let Ok(guard) = quit_cache.lock()
+                && let Some(cache) = guard.as_ref()
+            {
+                cache.flush();
+            }
+            async {}
+        })
+        .detach();
         let mut renoa = Self {
             endpoints,
             updates,
             key: None,
             notice_key: None,
+            active_cache,
             screen: Screen::Starting,
             _work: None,
         };
@@ -162,15 +175,10 @@ impl Renoa {
             commands_received,
             updates_sender,
         ));
-        let sign_out_cache = cache.clone();
-        let quit_cache = cache.clone();
-        cx.on_app_quit(move |_, _| {
-            if let Some(cache) = &quit_cache {
-                cache.flush();
-            }
-            async {}
-        })
-        .detach();
+        if let Ok(mut guard) = self.active_cache.lock() {
+            *guard = cache.clone();
+        }
+        let sign_out_cache = Arc::clone(&self.active_cache);
         let chats = cx.new(|cx| {
             Chats::with_cache(
                 commands,
@@ -182,7 +190,11 @@ impl Renoa {
             )
         });
         cx.subscribe_in(&chats, window, move |this, _, _: &SignedOut, window, cx| {
-            if let Some(cache) = &sign_out_cache {
+            if let Some(cache) = sign_out_cache
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+            {
                 cache.forget_all();
             }
             vault::forget_credentials();

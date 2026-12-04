@@ -83,6 +83,7 @@ class SavedChats(
     private val lastSavedThrough = HashMap<Uuid, Long>()
     private val queueLock = Any()
     private val dirtyTasks = LinkedHashSet<Uuid>()
+    private val resetEpochs = HashMap<Uuid, Long>()
     private val nudges = Channel<Unit>(Channel.CONFLATED)
 
     /** Reads one cached chat snapshot for [owner], or null if missing, oversized, or invalid. */
@@ -103,17 +104,20 @@ class SavedChats(
         }
     }
 
-    /** Atomically writes [snapshot] for [taskId], ignoring regressive cursors and post-sign-out writes. */
-    suspend fun save(taskId: Uuid, snapshot: ChatSnapshot) {
+    /** Atomically writes [snapshot] for [taskId], ignoring regressive, stale-epoch, oversized, and post-sign-out writes. */
+    suspend fun save(taskId: Uuid, snapshot: ChatSnapshot, expectedEpoch: Long? = null) {
         currentCoroutineContext().ensureActive()
         changed {
             if (forgotten) return@changed
+            if (expectedEpoch != null && synchronized(queueLock) { resetEpochs[taskId] ?: 0L } != expectedEpoch) return@changed
             val prev = lastSavedThrough[taskId]
             if (prev != null && snapshot.through < prev) return@changed
             try {
-                if (!dir.exists() && !dir.mkdirs()) return@changed
                 val payload = Saved(VERSION, owner, taskId.toString(), snapshot)
-                taskFile(taskId).replaceAtomically(Json.encodeToString(Saved.serializer(), payload).toByteArray(Charsets.UTF_8))
+                val encoded = Json.encodeToString(Saved.serializer(), payload).toByteArray(Charsets.UTF_8)
+                if (encoded.size.toLong() > MAX_CACHE_BYTES) return@changed
+                if (!dir.exists() && !dir.mkdirs()) return@changed
+                taskFile(taskId).replaceAtomically(encoded)
                 lastSavedThrough[taskId] = snapshot.through
             } catch (_: IOException) {
                 // Non-fatal: the coordinator remains the source of truth.
@@ -122,22 +126,29 @@ class SavedChats(
     }
 
     /** Drops one task's cached snapshot (e.g. when the coordinator rejects a stale cursor). */
-    suspend fun forgetTask(taskId: Uuid) =
+    suspend fun forgetTask(taskId: Uuid) {
+        synchronized(queueLock) {
+            dirtyTasks.remove(taskId)
+            resetEpochs[taskId] = (resetEpochs[taskId] ?: 0L) + 1L
+        }
         changed {
             lastSavedThrough.remove(taskId)
             val file = taskFile(taskId)
             file.replacement.delete()
             file.delete()
         }
+    }
 
     /** Drops every cached chat snapshot, as on sign-out, and blocks any later saves from resurrecting files. */
-    suspend fun forget() =
+    suspend fun forget() {
+        synchronized(queueLock) { dirtyTasks.clear() }
         changed {
             forgotten = true
             lastSavedThrough.clear()
             dir.listFiles()?.forEach { child -> child.delete() }
             dir.delete()
         }
+    }
 
     /** Returns the cached [Conversation] for [agentId] on [io] if available on disk. */
     internal suspend fun cachedConversation(agentId: String): Conversation? =
@@ -161,12 +172,19 @@ class SavedChats(
     internal suspend fun keep(snapshotOf: (Uuid) -> ChatSnapshot?) {
         for (signal in nudges) {
             while (true) {
-                val taskId =
+                val next =
                     synchronized(queueLock) {
                         val iter = dirtyTasks.iterator()
-                        if (!iter.hasNext()) null else iter.next().also { iter.remove() }
+                        if (!iter.hasNext()) {
+                            null
+                        } else {
+                            val id = iter.next()
+                            iter.remove()
+                            id to (resetEpochs[id] ?: 0L)
+                        }
                     } ?: break
-                snapshotOf(taskId)?.let { save(taskId, it) }
+                val (taskId, epoch) = next
+                snapshotOf(taskId)?.let { save(taskId, it, expectedEpoch = epoch) }
             }
         }
     }
@@ -209,8 +227,8 @@ internal suspend fun attachWithCursorRecovery(
 ) {
     try {
         surface.attach(taskId, live = live, onReset = {
-            chats?.forgetTask(taskId)
             onReset()
+            chats?.forgetTask(taskId)
         }, apply = apply)
     } catch (refused: RcpException) {
         val stale =
@@ -219,8 +237,8 @@ internal suspend fun attachWithCursorRecovery(
                 state.cursor(taskId) != null
         if (!stale) throw refused
         state.clearCursor(taskId)
-        chats?.forgetTask(taskId)
         onReset()
+        chats?.forgetTask(taskId)
         surface.attach(taskId, live = live, apply = apply)
     }
 }
