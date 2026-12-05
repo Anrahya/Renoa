@@ -203,30 +203,34 @@ pub(super) fn connected_apps(
     } else {
         rgb(0x1f8a65).into()
     };
-    let chips = home.apps.iter().enumerate().map(|(index, app)| {
-        let label = app.label();
-        glass::panel(div(), 12., palette)
-            .id(("home-app", index))
-            .px(u(10.))
-            .py(u(7.))
-            .shadow_2xs()
-            .cursor_pointer()
-            .hover(|chip| chip.border_color(glass::rim_strong(palette)).shadow_xs())
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Sheet(Page::Apps))))
-            .flex()
-            .items_center()
-            .gap(u(8.))
-            .child(icons::service_badge(&label, 24., palette))
-            .child(
-                div()
-                    .text_size(u(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text)
-                    .child(SharedString::from(label)),
-            )
-            .child(div().size(u(5.5)).rounded_full().bg(online))
-            .into_any_element()
-    });
+    let chips = home
+        .connected_apps()
+        .iter()
+        .enumerate()
+        .map(|(index, app)| {
+            let label = app.label();
+            glass::panel(div(), 12., palette)
+                .id(("home-app", index))
+                .px(u(10.))
+                .py(u(7.))
+                .shadow_2xs()
+                .cursor_pointer()
+                .hover(|chip| chip.border_color(glass::rim_strong(palette)).shadow_xs())
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Sheet(Page::Apps))))
+                .flex()
+                .items_center()
+                .gap(u(8.))
+                .child(icons::service_badge(&label, 24., palette))
+                .child(
+                    div()
+                        .text_size(u(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text)
+                        .child(SharedString::from(label)),
+                )
+                .child(div().size(u(5.5)).rounded_full().bg(online))
+                .into_any_element()
+        });
     div()
         .flex()
         .flex_col()

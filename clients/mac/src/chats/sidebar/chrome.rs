@@ -1,19 +1,18 @@
-//! Sidebar navigation chrome: the ⌘K command bar, collapsed reopen button,
-//! and the live connection + connected-apps status strip.
+//! Sidebar navigation chrome: the compact ⌘K search pill, collapsed reopen
+//! button, and an offline indicator shown only while disconnected.
 
 use std::time::Duration;
 
 use gpui_kit::{
-    Animation, AnimationExt as _, Context, Hsla, InteractiveElement as _, IntoElement,
+    Animation, AnimationExt as _, Context, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    assets::IconName, div, ease_out_quint, prelude::FluentBuilder as _,
+    assets::IconName, div, ease_out_quint,
 };
 
 use super::SLIDE;
 use crate::{
     chats::{Chats, keys},
-    glass, icons,
-    sheets::Page,
+    glass,
     theme::{Palette, u},
 };
 
@@ -58,22 +57,21 @@ impl Chats {
         )
     }
 
-    /// The sidebar's top: the ⌘K command bar as a Liquid Glass pill.
+    /// Compact ⌘K search pill at the top of the sidebar.
     pub(super) fn jump_button(
         &self,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        glass::panel(div(), 10., palette)
+        glass::panel(div(), 9., palette)
             .id("jump")
-            .mx(u(2.))
-            .mb(u(8.))
-            .h(u(34.))
-            .px(u(10.))
+            .mb(u(6.))
+            .h(u(30.))
+            .px(u(9.))
             .flex()
             .items_center()
-            .gap(u(8.))
-            .shadow_2xs()
+            .gap(u(7.))
+            .text_size(u(12.))
             .text_color(palette.secondary)
             .cursor_pointer()
             .hover(|button| {
@@ -83,88 +81,34 @@ impl Chats {
             })
             .on_click(cx.listener(|this, _, window, cx| this.open_jump(window, cx)))
             .child(IconName::Search)
-            .child(div().flex_1().child("Jump to…"))
+            .child(div().flex_1().child("Search"))
             .child(
                 div()
-                    .px(u(6.))
-                    .py(u(1.5))
-                    .rounded(u(6.))
+                    .px(u(5.))
+                    .py(u(1.))
+                    .rounded(u(5.))
                     .bg(palette.chat_agent)
                     .border_1()
                     .border_color(glass::rim(palette))
-                    .text_size(u(10.))
+                    .text_size(u(9.5))
                     .child(keys::shown("⌘K")),
             )
     }
 
-    /// Slim live connection & connected-apps indicator right above the sheet tabs.
-    pub(super) fn status_strip(
-        &self,
-        app_count: usize,
-        online_color: Hsla,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let dot_color = if self.linked {
-            online_color
-        } else {
-            palette.attention
-        };
-        let status_label = if self.linked {
-            "Connected"
-        } else {
-            "Reconnecting…"
-        };
+    /// Quiet offline strip shown above the footer tabs only while reconnecting.
+    pub(super) fn offline_strip(&self, palette: Palette) -> impl IntoElement + use<> {
         div()
             .px(u(12.))
-            .py(u(7.))
+            .py(u(6.))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(u(8.))
+            .gap(u(6.))
             .border_t_1()
             .border_color(glass::rim(palette))
-            .child(
-                div()
-                    .id("sidebar-status")
-                    .flex()
-                    .items_center()
-                    .gap(u(6.))
-                    .text_size(u(11.))
-                    .text_color(palette.secondary)
-                    .child(div().size(u(6.5)).rounded_full().bg(dot_color))
-                    .child(status_label)
-                    .test_support(),
-            )
-            .when(app_count > 0, |strip| {
-                let apps_label = if app_count == 1 {
-                    "1 app".to_owned()
-                } else {
-                    format!("{app_count} apps")
-                };
-                strip.child(
-                    glass::panel(div(), 999., palette)
-                        .id("sidebar-apps")
-                        .px(u(8.))
-                        .py(u(2.5))
-                        .flex()
-                        .items_center()
-                        .gap(u(4.))
-                        .text_size(u(10.5))
-                        .text_color(palette.secondary)
-                        .cursor_pointer()
-                        .hover(|pill| {
-                            pill.border_color(glass::rim_strong(palette))
-                                .text_color(palette.text)
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_sheet(Page::Apps, window, cx)
-                        }))
-                        .child(icons::svg(IconName::PlugZap, 10.5, palette.cobalt))
-                        .child(apps_label)
-                        .test_support(),
-                )
-            })
+            .text_size(u(11.))
+            .text_color(palette.attention)
+            .child(div().size(u(6.)).rounded_full().bg(palette.attention))
+            .child("Reconnecting…")
     }
 }
 

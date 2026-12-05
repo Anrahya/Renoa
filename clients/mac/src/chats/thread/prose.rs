@@ -95,8 +95,11 @@ pub(super) fn agent_line(
         render_agent_body(index, &line.text, failed_shares, live, chats, palette)
     };
 
-    let trace_el =
-        (!line.trace.is_empty()).then(|| trace::provenance_thread(index, &line.trace, palette));
+    let trace_el = line
+        .trace
+        .iter()
+        .any(WorkStep::is_tool)
+        .then(|| trace::provenance_thread(index, &line.trace, palette));
     let show_footer = reply_stamp.is_some() || !line.failed;
     let footer = show_footer.then(|| {
         div()

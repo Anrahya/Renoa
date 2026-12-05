@@ -1,14 +1,13 @@
-//! The side of the chats: the owner's agents, each with its face, the last
-//! thing said and when, and a highlight that springs to the open one.
+//! The side of the chats: a slim, minimal list of the owner's agents
+//! (icon + name) with a Liquid Glass highlight that springs to the open chat.
 
 use std::time::Duration;
 
-use chrono::Local;
 use gpui_kit::{
-    Animation, AnimationExt as _, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    Animation, AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, SpringAnimation, SpringConfig,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, assets::IconName, div,
-    ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, rgb,
+    ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _,
 };
 use renoa_rcp_wire::{TargetSummary, TaskId};
 
@@ -18,7 +17,6 @@ use crate::{
     face::{self, Face, Look, Mood, blink},
     glass,
     link::host_agent,
-    stamp,
     theme::Palette,
 };
 
@@ -26,14 +24,14 @@ use crate::theme::u;
 
 mod chrome;
 
-/// The width of the side.
-const WIDTH: f32 = 264.;
+/// The slim width of the sidebar.
+const WIDTH: f32 = 206.;
 
-/// The height of an agent's row.
-const ROW: f32 = 56.;
+/// Single-line agent row height (icon + name).
+const ROW: f32 = 38.;
 
-/// Space for the thin divider below the pinned main agent row.
-const PIN_GAP: f32 = 13.;
+/// Space for the thin divider below the pinned main agent row (`my(4) + h(1)`).
+const PIN_GAP: f32 = 9.;
 
 /// How fast the sidebar slides open or closed.
 pub(super) const SLIDE: Duration = Duration::from_millis(220);
@@ -56,27 +54,16 @@ impl Chats {
                 Some(app_chat_task_id(agent.node_id, agent.target.as_str())) == chosen
             })
             .filter(|_| !self.on_home);
-        let now = Local::now();
         let has_pin_gap = self.agents.len() > 1;
-        let online_color: Hsla = if glass::is_dark(palette) {
-            rgb(0x34c789).into()
-        } else {
-            rgb(0x1f8a65).into()
-        };
         let home_state = self.home.read(cx);
-        let app_count = home_state.connected_apps().len();
         let rows = self.agents.iter().enumerate().flat_map(|(index, agent)| {
             let task_id = app_chat_task_id(agent.node_id, agent.target.as_str());
-            let transcript = self.transcripts.get(&task_id);
-            let working = transcript.is_some_and(Transcript::working);
-            let doing = transcript
-                .and_then(|transcript| transcript.doing())
-                .map(str::to_owned);
+            let working = self
+                .transcripts
+                .get(&task_id)
+                .is_some_and(Transcript::working);
             let waiting_ask = host_agent(agent.target.as_str())
                 .is_some_and(|host_id| home_state.ask_for_agent(host_id).is_some());
-            let at = transcript
-                .and_then(|transcript| transcript.lines().iter().rev().find_map(|line| line.at_ms))
-                .map(|at_ms| SharedString::from(stamp::short(at_ms, &now)));
             let (look, primary) = self.face(agent);
             let mood = if working {
                 Mood::Working
@@ -84,130 +71,79 @@ impl Chats {
                 Mood::Resting
             };
             let is_open = open == Some(index);
-            let presence = if waiting_ask {
-                Some((palette.attention, true))
-            } else if working {
-                Some((palette.clay, false))
-            } else if primary && self.linked {
-                Some((online_color, false))
-            } else {
-                None
-            };
-            let avatar = div()
-                .relative()
-                .flex_none()
-                .child(
-                    Face::new(look, primary, palette, u(30.))
-                        .blinking(self.blinking(task_id))
-                        .mood(mood)
-                        .alive(format!("side-{task_id}")),
-                )
-                .when_some(presence, |wrap, (dot_color, is_ask)| {
-                    let dot = div()
-                        .absolute()
-                        .bottom(u(-1.))
-                        .right(u(-1.))
-                        .size(u(if is_ask { 9. } else { 8. }))
-                        .rounded_full()
-                        .bg(dot_color)
-                        .border_1()
-                        .border_color(palette.sidebar);
-                    if is_ask {
-                        wrap.child(dot.id(("agent-ask-dot", index)).test_support())
-                    } else {
-                        wrap.child(dot)
-                    }
-                });
             let row = div()
                 .id(("agent", index))
                 .relative()
                 .h(u(ROW))
                 .flex()
                 .items_center()
-                .gap(u(10.))
-                .px(u(10.))
-                .rounded(u(11.))
+                .gap(u(9.))
+                .px(u(9.))
+                .rounded(u(10.))
                 .cursor_pointer()
-                .when(primary && !is_open, |row| {
-                    row.border_1()
-                        .border_color(palette.attention_border)
-                        .bg(glass::tinted_fill(palette.attention, palette))
-                        .hover(|row| row.border_color(palette.attention))
-                })
-                .when(!primary && !is_open, |row| {
-                    row.hover(|row| row.bg(palette.hover))
-                })
+                .when(!is_open, |row| row.hover(|row| row.bg(palette.hover)))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_agent(index, window, cx)),
                 )
-                .child(avatar)
+                .child(
+                    Face::new(look, primary, palette, u(24.))
+                        .blinking(self.blinking(task_id))
+                        .mood(mood)
+                        .alive(format!("side-{task_id}")),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(u(1.))
+                        .items_center()
+                        .gap(u(5.))
                         .child(
                             div()
-                                .flex()
-                                .items_baseline()
-                                .gap(u(6.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(u(5.))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(SharedString::from(agent.name.clone())),
-                                        )
-                                        .when(primary, |title| {
-                                            title.child(face::star(10.5, palette.attention))
-                                        }),
-                                )
-                                .when_some(at, |line, at| {
-                                    line.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(u(11.))
-                                            .text_color(palette.secondary)
-                                            .child(at),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(u(12.))
-                                .text_color(if waiting_ask {
-                                    palette.attention
-                                } else if working {
-                                    palette.clay
-                                } else {
-                                    palette.secondary
-                                })
+                                .min_w_0()
                                 .truncate()
-                                .child(if waiting_ask {
-                                    SharedString::from("Waiting on you")
-                                } else if working {
-                                    doing
-                                        .map(SharedString::from)
-                                        .unwrap_or_else(|| SharedString::from("Working on it…"))
+                                .text_size(u(13.))
+                                .font_weight(if is_open || primary {
+                                    FontWeight::SEMIBOLD
                                 } else {
-                                    self.preview(task_id)
-                                }),
-                        ),
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_open {
+                                    palette.text
+                                } else {
+                                    palette.text_soft
+                                })
+                                .child(SharedString::from(agent.name.clone())),
+                        )
+                        .when(primary, |title| {
+                            title.child(face::star(9.5, palette.attention))
+                        }),
                 )
+                .when(waiting_ask, |row| {
+                    row.child(
+                        div()
+                            .id(("agent-ask-dot", index))
+                            .flex_none()
+                            .size(u(7.))
+                            .rounded_full()
+                            .bg(palette.attention)
+                            .test_support(),
+                    )
+                })
+                .when(!waiting_ask && working, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .size(u(6.5))
+                            .rounded_full()
+                            .bg(palette.clay),
+                    )
+                })
                 .test_support()
                 .into_any_element();
             let divider = (index == 0 && has_pin_gap).then(|| {
                 div()
-                    .my(u(6.))
+                    .my(u(4.))
                     .mx(u(8.))
                     .h(u(1.))
                     .bg(palette.divider)
@@ -216,32 +152,35 @@ impl Chats {
             std::iter::once(row).chain(divider)
         });
         let empty = self.agents.is_empty();
-        let list =
-            div()
-                .id("agents")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(u(8.))
-                .child(
+        let list = div()
+            .id("agents")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(u(8.))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .when_some(open, |list, index| {
+                        list.child(highlight(index, has_pin_gap, palette))
+                    })
+                    .children(rows),
+            )
+            .when(empty, |list| {
+                list.child(
                     div()
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .when_some(open, |list, index| {
-                            list.child(highlight(index, has_pin_gap, palette))
-                        })
-                        .children(rows),
-                )
-                .when(empty, |list| {
-                    list.child(div().px(u(10.)).text_color(palette.secondary).child(
-                        if self.linked {
-                            "No agents yet. Make one in Renoa on your phone."
+                        .px(u(10.))
+                        .text_size(u(12.))
+                        .text_color(palette.secondary)
+                        .child(if self.linked {
+                            "No agents yet."
                         } else {
-                            "Connecting to Renoa…"
-                        },
-                    ))
-                });
+                            "Connecting…"
+                        }),
+                )
+            });
         let sidebar_bg = linear_gradient(
             180.,
             linear_color_stop(palette.sidebar, 0.),
@@ -255,7 +194,7 @@ impl Chats {
             .flex()
             .flex_col()
             // Room for the sidebar button, beside macOS's traffic lights.
-            .pt(u(44.))
+            .pt(u(42.))
             .bg(sidebar_bg)
             .border_r_1()
             .border_color(glass::rim(palette))
@@ -265,9 +204,9 @@ impl Chats {
                         .id("toggle-sidebar")
                         .absolute()
                         .top(u(9.))
-                        .right(u(10.))
-                        .size(u(28.))
-                        .rounded(u(8.))
+                        .right(u(8.))
+                        .size(u(26.))
+                        .rounded(u(7.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -282,19 +221,21 @@ impl Chats {
                 )
             })
             .child(div().px(u(8.)).child(self.jump_button(palette, cx)))
-            .child(div().pt(u(4.)).child(self.home_row(palette, cx)))
+            .child(div().pt(u(2.)).child(self.home_row(palette, cx)))
             .child(
                 div()
-                    .px(u(18.))
+                    .px(u(16.))
                     .pt(u(12.))
-                    .pb(u(6.))
-                    .text_size(u(10.5))
+                    .pb(u(4.))
+                    .text_size(u(10.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.secondary)
+                    .text_color(palette.secondary.opacity(0.8))
                     .child("AGENTS"),
             )
             .child(list)
-            .child(self.status_strip(app_count, online_color, palette, cx))
+            .when(!self.linked, |panel| {
+                panel.child(self.offline_strip(palette))
+            })
             .child(self.sheet_buttons(palette, cx));
         let shell = div().h_full().flex_none().overflow_hidden().child(panel);
         let open = self.sidebar_open;
@@ -315,8 +256,8 @@ impl Chats {
             .into_any_element()
     }
 
-    /// What a chat's row says under its name: the last thing said, or
-    /// before anything is, what the agent is for.
+    /// What a chat's last message or agent purpose says (used by Jump & tests).
+    #[cfg(test)]
     pub(super) fn preview(&self, task_id: TaskId) -> SharedString {
         self.transcripts
             .get(&task_id)
@@ -380,7 +321,7 @@ fn highlight(index: usize, has_pin_gap: bool, palette: Palette) -> impl IntoElem
         0.
     };
     let top = u(f32::from(u16::try_from(index).unwrap_or(u16::MAX)) * ROW + gap);
-    glass::panel(div(), 11., palette)
+    glass::panel(div(), 10., palette)
         .absolute()
         .left_0()
         .right_0()

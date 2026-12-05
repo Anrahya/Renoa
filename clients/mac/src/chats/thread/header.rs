@@ -1,5 +1,5 @@
-//! Floating Liquid Glass chat header: agent face + name + presence glow,
-//! Stage toggle, and reconnecting pill.
+//! Floating Liquid Glass chat header: centered agent pill, subtle right-edge
+//! companion panel toggle, and offline indicator.
 
 use gpui_kit::{
     App, ClickEvent, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -27,6 +27,11 @@ pub(super) fn header(
     let mut clear = palette.background;
     clear.a = 0.;
     let active = matches!(mood, Mood::Working | Mood::Talking);
+    let panel_icon = if stage_open {
+        IconName::PanelRight
+    } else {
+        IconName::PanelRightOpen
+    };
     div()
         .absolute()
         .top_0()
@@ -79,47 +84,6 @@ pub(super) fn header(
                         pill.child(div().size(u(6.)).rounded_full().bg(palette.clay))
                     }),
                 )
-                .child(
-                    glass::panel(
-                        div()
-                            .px(u(11.))
-                            .py(u(6.5))
-                            .shadow_sm()
-                            .flex()
-                            .items_center()
-                            .gap(u(5.))
-                            .text_size(u(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if stage_open {
-                                palette.text
-                            } else {
-                                palette.secondary
-                            }),
-                        999.,
-                        palette,
-                    )
-                    .id("companion-toggle")
-                    .test_support()
-                    .when(stage_open, |pill| {
-                        pill.border_color(glass::rim_strong(palette))
-                    })
-                    .cursor_pointer()
-                    .hover(|pill| {
-                        pill.border_color(glass::rim_strong(palette))
-                            .text_color(palette.text)
-                    })
-                    .on_click(toggle_stage)
-                    .child(icons::svg(
-                        IconName::Sparkles,
-                        12.,
-                        if stage_open {
-                            palette.attention
-                        } else {
-                            palette.secondary
-                        },
-                    ))
-                    .child("Stage"),
-                )
                 .when(!linked, |row| {
                     row.child(
                         div()
@@ -135,5 +99,31 @@ pub(super) fn header(
                             .child("Reconnecting…"),
                     )
                 }),
+        )
+        .child(
+            div()
+                .id("companion-toggle")
+                .absolute()
+                .top(u(14.))
+                .right(u(14.))
+                .size(u(28.))
+                .rounded(u(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(stage_open, |btn| btn.bg(palette.hover))
+                .hover(|btn| btn.bg(palette.hover))
+                .on_click(toggle_stage)
+                .test_support()
+                .child(icons::svg(
+                    panel_icon,
+                    15.,
+                    if stage_open {
+                        palette.text
+                    } else {
+                        palette.secondary
+                    },
+                )),
         )
 }
