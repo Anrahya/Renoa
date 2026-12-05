@@ -1286,6 +1286,14 @@ fn stop_button_cancels_active_turn_even_with_draft_and_surfaces_refusal(cx: &mut
     cx.run_until_parked();
     while chat_command(&mut asked).is_ok() {}
 
+    // Idle composer shows Send, not Stop.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("send").is_some());
+        assert!(window.try_find("stop").is_none());
+    })
+    .unwrap();
+
     let running_cmd = CommandId::new();
     let execution_id = ExecutionId::new();
     let exec_cmd = |seq: u64, kind: ExecutionEventKind| TaskEvent {
@@ -1312,12 +1320,14 @@ fn stop_button_cancels_active_turn_even_with_draft_and_surfaces_refusal(cx: &mut
         .unwrap();
     cx.run_until_parked();
 
-    // Stop still works when the owner has typed a draft in the composer.
+    // Stop replaces the Send button in-place and still works with a draft in the composer.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.click("composer", cx);
         window.input("Half a follow-up", cx);
         window.render_frame(cx);
+        assert!(window.try_find("send").is_none());
+        assert!(window.try_find("stop").is_some());
         window.click("stop", cx);
     })
     .unwrap();
@@ -1383,6 +1393,14 @@ fn stop_button_cancels_active_turn_even_with_draft_and_surfaces_refusal(cx: &mut
         assert_eq!(chats.composer.read(cx).value(), "Half a follow-up");
         assert_eq!(chats.scroller.read(cx).item_count(), 1);
     });
+
+    // Once the turn finishes, the button returns to Send.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("send").is_some());
+        assert!(window.try_find("stop").is_none());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2004,6 +2022,9 @@ fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
     // Render all 8 inline visuals in one frame, assert every card mounted, and click the action chip.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+        assert!(window.try_find(("agent-stamp", 0usize)).is_none());
+        assert!(window.try_find(("agent-stamp", 1usize)).is_some());
+        assert!(window.try_find(("copy-reply", 1usize)).is_some());
         for seg in 1..=8 {
             window.find(super::thread::card_element_id(1, seg));
         }
@@ -2049,12 +2070,14 @@ fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
                     text: "Earlier question".to_owned(),
                     failed: false,
                     at_ms: Some(1_700_000_000_000),
+                    trace: Vec::new(),
                 },
                 crate::chat::Line {
                     speaker: crate::chat::Speaker::Agent,
                     text: "Cached answer".to_owned(),
                     failed: false,
                     at_ms: Some(1_700_000_001_000),
+                    trace: Vec::new(),
                 },
             ],
             working: false,
@@ -2063,6 +2086,7 @@ fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
             terminated: Vec::new(),
             request_lines: Vec::new(),
             pending_sends: Vec::new(),
+            active_traces: Vec::new(),
         },
     );
     cache.flush();
@@ -2177,4 +2201,203 @@ fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
     assert!(!dir.exists());
 
     let _ = window;
+}
+
+#[gpui_kit::test]
+fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mut TestAppContext) {
+    let (window, chats, mut asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    let host_agent_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_00a1);
+    let target = TargetRef::new(format!("agent:{host_agent_id}"));
+    let task_id = app_chat_task_id(node_id, target.as_str());
+    let ask_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0055);
+
+    updates.send(Update::Linked(true)).expect("linked");
+    updates
+        .send(Update::Agents(vec![TargetSummary {
+            node_id,
+            target: target.clone(),
+            name: "Renoa".to_owned(),
+            purpose: None,
+            primary: true,
+        }]))
+        .expect("agents");
+    cx.run_until_parked();
+
+    // Serve Home's feed with an open `ask_owner` question carrying clickable choices for Renoa.
+    let feed_json = serde_json::json!({
+        "today": "Quiet morning.",
+        "unread": 1,
+        "seen_through": 1,
+        "items": [{
+            "id": ask_id.to_string(),
+            "sequence": 1,
+            "kind": "ask",
+            "agent": { "id": host_agent_id.to_string(), "name": "Renoa" },
+            "title": "Renoa asks",
+            "body": "Should I place the Groww rebalance order now?",
+            "at_ms": 1_700_000_000_000_i64,
+            "done": false,
+            "action": "answer",
+            "subject_id": task_id.as_uuid().to_string(),
+            "urgency": "normal",
+            "choices": ["Yes, proceed", "Discuss first"]
+        }]
+    })
+    .to_string();
+    loop {
+        cx.run_until_parked();
+        let mut served = false;
+        while let Ok(command) = asked.try_recv() {
+            if let Command::Host(call) = command {
+                served = true;
+                let reply = if call.path.starts_with("/v1/host/feed") {
+                    feed_json.clone()
+                } else {
+                    r#"{"automations":[]}"#.to_owned()
+                };
+                let _ = call.answered.send(crate::link::host::Answer::Said(reply));
+            }
+        }
+        if !served {
+            break;
+        }
+    }
+
+    // Scheduled automation trigger + tool call + live TextDelta stream.
+    let cmd = CommandId::new();
+    let exec_id = ExecutionId::new();
+    let exec = |seq: u64, kind: ExecutionEventKind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: exec_id,
+                sequence: seq,
+                recorded_at_ms: i64::try_from(seq).expect("seq") * 1_000,
+                kind,
+            },
+        },
+    };
+    updates
+        .send(Update::Events(vec![
+            TaskEvent {
+                event_id: TaskEventId::new(),
+                task_id,
+                sequence: 0,
+                kind: TaskEventKind::CommandSubmitted {
+                    command: renoa_protocol::CommandEnvelope {
+                        command_id: cmd,
+                        principal_id: renoa_protocol::PrincipalId::new(),
+                        surface: renoa_protocol::SurfaceRef::new("automations"),
+                        target,
+                        input: CommandInput::from_text(
+                            "(Scheduled run \"Portfolio check\", due 9:00 AM.)\n\nCheck Groww.",
+                        ),
+                        origin: None,
+                    },
+                },
+            },
+            exec(1, ExecutionEventKind::TurnStarted),
+            exec(
+                2,
+                ExecutionEventKind::ToolStarted {
+                    call_id: "t1".to_owned(),
+                    name: "mcp__groww__holdings".to_owned(),
+                    arguments: serde_json::json!({ "account": "primary" }),
+                    activity: Some("Checking Groww holdings".to_owned()),
+                },
+            ),
+        ]))
+        .expect("send running turn");
+    updates
+        .send(Update::Live {
+            task_id,
+            command_id: cmd,
+            activity: renoa_protocol::LiveActivity::TextDelta {
+                sequence: 0,
+                text: "Portfolio looks ".to_owned(),
+            },
+        })
+        .expect("send live delta");
+    cx.run_until_parked();
+
+    // While working: SystemRun chip + live-trace rail + inline ask_owner card are all mounted.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("system-run", 0usize)).is_some());
+        assert!(window.try_find(("system-run-body", 0usize)).is_none());
+        assert!(window.try_find("live-trace").is_some());
+        assert!(window.try_find("chat-ask-card").is_some());
+        // Click the scheduled chip to expand its prompt detail.
+        window.click(("system-run", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("system-run-body", 0usize)).is_some());
+        // Click the first inline decision chip to answer the ask right inside chat.
+        window.click("chat-ask-choice-0", cx);
+    })
+    .expect("render live turn and click ask chip");
+    cx.run_until_parked();
+
+    // Answering the inline chip sends the chosen text to the open chat and hides the card.
+    let mut answered_text = None;
+    while let Ok(command) = chat_command(&mut asked) {
+        if let Command::Send {
+            task_id: sent_to,
+            text,
+            sent,
+            ..
+        } = command
+        {
+            assert_eq!(sent_to, task_id);
+            answered_text = Some(text);
+            if let Some(tx) = sent {
+                let _ = tx.send(true);
+            }
+        }
+    }
+    assert_eq!(answered_text.as_deref(), Some("Yes, proceed"));
+
+    // Finish tool & turn; work-trace pill mounts above the reply and toggles on click.
+    updates
+        .send(Update::Events(vec![
+            exec(
+                3,
+                ExecutionEventKind::ToolFinished {
+                    call_id: "t1".to_owned(),
+                    output: "All green".to_owned(),
+                    is_error: false,
+                },
+            ),
+            exec(
+                4,
+                ExecutionEventKind::AssistantMessage {
+                    text: "Portfolio looks balanced.".to_owned(),
+                },
+            ),
+            exec(
+                5,
+                ExecutionEventKind::ExecutionTerminated {
+                    terminal: ExecutionTerminal::Completed,
+                },
+            ),
+        ]))
+        .expect("finish turn");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("chat-ask-card").is_none());
+        assert!(window.try_find(("work-trace", 1usize)).is_some());
+        assert!(window.try_find(("copy-reply", 1usize)).is_some());
+        window.click(("work-trace", 1usize), cx);
+        window.render_frame(cx);
+    })
+    .expect("render finished turn and toggle work trace");
+    chats.read_with(cx, |chats, _| {
+        assert!(chats.expanded_exchanges.contains(&(task_id, 1)));
+    });
 }

@@ -1,0 +1,242 @@
+//! Live streaming draft and turn work-trace transitions on [`Transcript`].
+
+use std::time::{Duration, Instant};
+
+use renoa_protocol::{CommandId, LiveActivity, normalize_activity};
+use serde_json::Value;
+
+use super::{
+    Line, Speaker, Transcript,
+    trace::{LiveDraft, MAX_TRACE_STEPS, WorkStep, WorkStepKind, label_for_tool},
+};
+
+impl Transcript {
+    /// Active tool steps for the currently running command, shown live before
+    /// the final reply lands (internal notes stay hidden until needed).
+    pub fn live_steps(&self) -> Vec<WorkStep> {
+        self.running_command()
+            .and_then(|cmd| self.active_traces.get(&cmd))
+            .map(|steps| steps.iter().filter(|s| s.is_tool()).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Ephemeral live reply text streaming for the currently running command.
+    pub fn streaming_text(&self) -> Option<&str> {
+        let draft = self.draft.as_ref()?;
+        if self.running_command() == Some(draft.command_id)
+            || self.latest_command == Some(draft.command_id)
+        {
+            let text = draft.text.as_str();
+            (!text.trim().is_empty()).then_some(text)
+        } else {
+            None
+        }
+    }
+
+    /// Records the start of a tool call into the turn's work trace, folding any
+    /// immediately preceding intermediate assistant narration from the same command.
+    pub(super) fn record_tool_start(
+        &mut self,
+        command_id: CommandId,
+        call_id: &str,
+        name: &str,
+        arguments: &Value,
+        activity: Option<&str>,
+        at_ms: i64,
+    ) {
+        if let Some(prev_idx) = self.last_agent_line.remove(&command_id)
+            && prev_idx + 1 == self.lines.len()
+            && matches!(self.lines[prev_idx].speaker, Speaker::Agent)
+            && !self.lines[prev_idx].failed
+            && let Some(prev) = self.lines.pop()
+        {
+            let _ = self.arrived.pop();
+            let steps = self.active_traces.entry(command_id).or_default();
+            for step in prev.trace {
+                if steps.len() < MAX_TRACE_STEPS {
+                    steps.push(step);
+                }
+            }
+            if steps.len() < MAX_TRACE_STEPS {
+                steps.push(WorkStep {
+                    label: prev.text,
+                    kind: WorkStepKind::Note,
+                    started_at_ms: prev.at_ms.unwrap_or(at_ms),
+                    finished_at_ms: Some(at_ms),
+                });
+            }
+        }
+
+        let label = label_for_tool(name, arguments, activity);
+        let steps = self.active_traces.entry(command_id).or_default();
+        if steps.len() < MAX_TRACE_STEPS {
+            let idx = steps.len();
+            steps.push(WorkStep {
+                label,
+                kind: WorkStepKind::Tool {
+                    name: name.to_owned(),
+                    failed: false,
+                },
+                started_at_ms: at_ms,
+                finished_at_ms: None,
+            });
+            self.open_tools
+                .insert((command_id, call_id.to_owned()), idx);
+        }
+    }
+
+    /// Marks an in-flight tool call finished.
+    pub(super) fn record_tool_finish(
+        &mut self,
+        command_id: CommandId,
+        call_id: &str,
+        is_error: bool,
+        at_ms: i64,
+    ) {
+        let Some(idx) = self.open_tools.remove(&(command_id, call_id.to_owned())) else {
+            return;
+        };
+        let Some(step) = self
+            .active_traces
+            .get_mut(&command_id)
+            .and_then(|steps| steps.get_mut(idx))
+        else {
+            return;
+        };
+        step.finished_at_ms = Some(at_ms);
+        if let WorkStepKind::Tool { failed, .. } = &mut step.kind {
+            *failed = is_error;
+        }
+    }
+
+    /// Closes any still-open tool steps for `command_id` when its turn ends.
+    pub(super) fn close_open_tools(
+        &mut self,
+        command_id: CommandId,
+        failed_turn: bool,
+        at_ms: i64,
+    ) {
+        self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
+        if let Some(steps) = self.active_traces.get_mut(&command_id) {
+            for step in steps {
+                if step.finished_at_ms.is_none() {
+                    step.finished_at_ms = Some(at_ms);
+                    if failed_turn && let WorkStepKind::Tool { failed, .. } = &mut step.kind {
+                        *failed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drains only the tool steps accumulated for `command_id` to attach to the
+    /// final reply's collapsible work trace (interim narration stays folded out).
+    pub(super) fn take_tool_trace(&mut self, command_id: CommandId) -> Vec<WorkStep> {
+        self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
+        self.active_traces
+            .remove(&command_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(WorkStep::is_tool)
+            .collect()
+    }
+
+    /// If a turn ended cleanly after folding an intermediate assistant note into
+    /// its trace without emitting a later final message, restore that note as the
+    /// visible agent reply so nothing the agent told the owner is ever lost.
+    pub(super) fn restore_folded_note_if_unanswered(
+        &mut self,
+        command_id: CommandId,
+        at_ms: Option<i64>,
+        fresh: bool,
+    ) {
+        self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
+        let mut remaining = self.active_traces.remove(&command_id).unwrap_or_default();
+        let Some(note_pos) = remaining
+            .iter()
+            .rposition(|step| matches!(step.kind, WorkStepKind::Note))
+        else {
+            return;
+        };
+        let note = remaining.remove(note_pos);
+        let tools: Vec<WorkStep> = remaining.into_iter().filter(WorkStep::is_tool).collect();
+        self.lines.push(Line {
+            speaker: Speaker::Agent,
+            text: note.label,
+            failed: false,
+            at_ms: Some(note.started_at_ms).or(at_ms),
+            trace: tools,
+        });
+        self.arrived.push(fresh.then(Instant::now));
+    }
+
+    /// Updates the ephemeral streaming draft from a live frame.
+    pub(super) fn apply_live_frame(
+        &mut self,
+        command_id: CommandId,
+        activity: &LiveActivity,
+    ) -> bool {
+        if self.terminated.contains(&command_id)
+            || self
+                .latest_command
+                .is_some_and(|latest| latest != command_id)
+        {
+            return false;
+        }
+        match activity {
+            LiveActivity::Activity { text } => {
+                let next = normalize_activity(text);
+                if next == self.doing {
+                    return false;
+                }
+                self.doing = next;
+                true
+            }
+            LiveActivity::TextReset => {
+                let cleared_doing = self.doing.take().is_some();
+                let cleared_draft = self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.command_id == command_id)
+                    && {
+                        if let Some(d) = &mut self.draft {
+                            d.text.clear();
+                            d.next_sequence = 0;
+                        }
+                        true
+                    };
+                cleared_doing || cleared_draft
+            }
+            LiveActivity::TextDelta { sequence, text } => {
+                if self.request_lines.contains_key(&command_id) {
+                    return false;
+                }
+                self.speaking_until = Some(Instant::now() + Duration::from_millis(1_400));
+                let first = self.recorded_counts.get(&command_id).copied().unwrap_or(0);
+                let current = self.draft.take().filter(|d| d.command_id == command_id);
+                self.draft = match (*sequence, current) {
+                    (0, Some(prev)) if !prev.text.is_empty() => Some(LiveDraft {
+                        command_id,
+                        index: (prev.index + 1).max(first),
+                        text: text.clone(),
+                        next_sequence: 1,
+                    }),
+                    (0, prev) => Some(LiveDraft {
+                        command_id,
+                        index: prev.map_or(first, |d| d.index).max(first),
+                        text: text.clone(),
+                        next_sequence: 1,
+                    }),
+                    (seq, Some(mut prev)) if seq == prev.next_sequence => {
+                        prev.index = prev.index.max(first);
+                        prev.text.push_str(text);
+                        prev.next_sequence = seq + 1;
+                        Some(prev)
+                    }
+                    _ => None,
+                };
+                self.draft.is_some()
+            }
+        }
+    }
+}

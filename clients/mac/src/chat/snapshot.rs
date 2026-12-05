@@ -19,6 +19,12 @@ impl Transcript {
             .iter()
             .map(|((cmd, call), (to, body))| (*cmd, call.clone(), to.clone(), body.clone()))
             .collect();
+        let active_traces = self
+            .active_traces
+            .iter()
+            .filter(|(cmd, steps)| !self.terminated.contains(cmd) && !steps.is_empty())
+            .map(|(&cmd, steps)| (cmd, steps.clone()))
+            .collect();
         Some(TranscriptSnapshot {
             through,
             lines: self.lines.clone(),
@@ -28,6 +34,7 @@ impl Transcript {
             terminated,
             request_lines,
             pending_sends,
+            active_traces,
         })
     }
 
@@ -52,6 +59,7 @@ impl Transcript {
             .into_iter()
             .map(|(cmd, call, to, body)| ((cmd, call), (to, body)))
             .collect();
+        let active_traces = snapshot.active_traces.into_iter().collect();
         Self {
             lines: snapshot.lines,
             arrived: vec![None; line_count],
@@ -63,6 +71,11 @@ impl Transcript {
             terminated: snapshot.terminated.into_iter().collect(),
             request_lines,
             pending_sends,
+            active_traces,
+            open_tools: Default::default(),
+            last_agent_line: Default::default(),
+            recorded_counts: Default::default(),
+            draft: None,
             speaking_until: None,
         }
     }

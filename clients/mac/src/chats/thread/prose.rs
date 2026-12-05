@@ -11,17 +11,20 @@ use gpui_kit::{
         clipboard::Clipboard,
         text::{TextView, TextViewStyle},
     },
-    div, ease_out_quint, relative, rems,
+    div, ease_out_quint,
+    prelude::FluentBuilder as _,
+    relative, rems,
 };
 use uuid::Uuid;
 
 use super::{
     Agent,
     links::{prepare_reply_markdown, shared_file_id, web_link_url},
+    trace,
     visuals::{self, parse::Segment},
 };
 use crate::{
-    chat::{Line, Speaker},
+    chat::{Line, Speaker, WorkStep},
     chats::Chats,
     face::Mood,
     theme::{Palette, u},
@@ -70,12 +73,18 @@ pub(super) fn owner(index: usize, line: &Line, live: bool, palette: Palette) -> 
         .into_any_element()
 }
 
-/// An agent's line: comfortable reading typography and copyable code blocks,
-/// without repeating the agent's name above every reply.
+/// An agent's line: optional collapsible work trace, comfortable reading
+/// typography with copyable code blocks, and a subtle timestamp + copy footer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders optional work trace, reply body, and footer with link/copy state"
+)]
 pub(super) fn agent_line(
     index: usize,
     line: &Line,
     failed_shares: &BTreeSet<Uuid>,
+    reply_stamp: Option<String>,
+    trace_expanded: bool,
     live: bool,
     chats: Entity<Chats>,
     palette: Palette,
@@ -94,8 +103,102 @@ pub(super) fn agent_line(
             .text_color(palette.danger)
             .child(SharedString::from(line.text.clone()))
             .into_any_element()
-    } else if !visuals::parse::may_contain_visual(&line.text) {
-        let markdown = prepare_reply_markdown(&line.text, failed_shares);
+    } else {
+        render_agent_body(
+            index,
+            &line.text,
+            failed_shares,
+            live,
+            chats.clone(),
+            palette,
+        )
+    };
+
+    let trace_el = (!line.trace.is_empty())
+        .then(|| trace::work_trace(index, &line.trace, trace_expanded, chats, palette));
+    let show_footer = reply_stamp.is_some() || !line.failed;
+    let footer = show_footer.then(|| {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .when_some(reply_stamp, |row, stamp| {
+                row.child(
+                    div()
+                        .id(("agent-stamp", index))
+                        .test_support()
+                        .text_size(u(11.))
+                        .line_height(u(15.))
+                        .text_color(palette.secondary.opacity(0.75))
+                        .child(stamp),
+                )
+            })
+            .when(!line.failed, |row| {
+                row.child(
+                    div()
+                        .id(("copy-reply", index))
+                        .test_support()
+                        .text_color(palette.secondary.opacity(0.75))
+                        .child(
+                            Clipboard::new(("copy-reply-btn", index))
+                                .value(SharedString::from(line.text.clone()))
+                                .tooltip("Copy reply"),
+                        ),
+                )
+            })
+    });
+
+    let block = if trace_el.is_some() || footer.is_some() {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(u(6.))
+            .children(trace_el)
+            .child(body)
+            .children(footer)
+            .into_any_element()
+    } else {
+        body
+    };
+
+    if !live {
+        return block;
+    }
+    div()
+        .w_full()
+        .relative()
+        .child(block)
+        .with_animation(
+            ("settle", index),
+            Animation::new(SETTLE).with_easing(ease_out_quint()),
+            |placed, t| placed.top(u(8. * (1. - t))).opacity(t),
+        )
+        .into_any_element()
+}
+
+/// Live streaming reply shown inside the working row while tokens arrive.
+pub(super) fn streaming_reply(
+    index: usize,
+    text: &str,
+    chats: Entity<Chats>,
+    palette: Palette,
+) -> AnyElement {
+    let empty_shares = BTreeSet::new();
+    render_agent_body(index, text, &empty_shares, true, chats, palette)
+}
+
+fn render_agent_body(
+    index: usize,
+    text: &str,
+    failed_shares: &BTreeSet<Uuid>,
+    streaming: bool,
+    chats: Entity<Chats>,
+    palette: Palette,
+) -> AnyElement {
+    if !visuals::parse::may_contain_visual(text) {
+        let markdown = prepare_reply_markdown(text, failed_shares);
         div()
             .id(("agent-line", index))
             .test_support()
@@ -107,7 +210,7 @@ pub(super) fn agent_line(
             .child(render_markdown_segment(index, 0, markdown, chats, palette))
             .into_any_element()
     } else {
-        let segments = visuals::parse::split_reply(&line.text, live);
+        let segments = visuals::parse::split_reply(text, streaming);
         let children: Vec<AnyElement> = segments
             .into_iter()
             .enumerate()
@@ -116,24 +219,23 @@ pub(super) fn agent_line(
                     let markdown = prepare_reply_markdown(&raw, failed_shares);
                     render_markdown_segment(index, seg_idx, markdown, chats.clone(), palette)
                 }
-                Segment::Visual(block) => {
-                    visuals::render_visual(index, seg_idx, &block, live, chats.clone(), palette)
-                        .unwrap_or_else(|| {
-                            let fence = if block.source.contains("```") {
-                                "~~~~"
-                            } else {
-                                "```"
-                            };
-                            let fallback = format!("{fence}\n{}\n{fence}", block.source);
-                            render_markdown_segment(
-                                index,
-                                seg_idx,
-                                fallback,
-                                chats.clone(),
-                                palette,
-                            )
-                        })
-                }
+                Segment::Visual(block) => visuals::render_visual(
+                    index,
+                    seg_idx,
+                    &block,
+                    streaming,
+                    chats.clone(),
+                    palette,
+                )
+                .unwrap_or_else(|| {
+                    let fence = if block.source.contains("```") {
+                        "~~~~"
+                    } else {
+                        "```"
+                    };
+                    let fallback = format!("{fence}\n{}\n{fence}", block.source);
+                    render_markdown_segment(index, seg_idx, fallback, chats.clone(), palette)
+                }),
                 Segment::Streaming { label } => visuals::render_streaming(label, palette),
             })
             .collect();
@@ -151,21 +253,7 @@ pub(super) fn agent_line(
             .text_color(palette.text_soft)
             .children(children)
             .into_any_element()
-    };
-
-    if !live {
-        return body;
     }
-    div()
-        .w_full()
-        .relative()
-        .child(body)
-        .with_animation(
-            ("settle", index),
-            Animation::new(SETTLE).with_easing(ease_out_quint()),
-            |placed, t| placed.top(u(8. * (1. - t))).opacity(t),
-        )
-        .into_any_element()
 }
 
 fn render_markdown_segment(
@@ -243,8 +331,17 @@ fn render_markdown_segment(
         .into_any_element()
 }
 
-/// The agent at work: its face bobbing, and dots that come and go in turn.
-pub(super) fn working(agent: &Agent, doing: Option<&str>, palette: Palette) -> impl IntoElement {
+/// The agent at work: optional live step rail, streaming draft reply, and
+/// bobbing face + pulsing dots while waiting.
+pub(super) fn working(
+    index: usize,
+    agent: &Agent,
+    doing: Option<&str>,
+    live_steps: &[WorkStep],
+    streaming_text: Option<&str>,
+    chats: Entity<Chats>,
+    palette: Palette,
+) -> impl IntoElement {
     let dots = (0..3_u8).map(move |dot| {
         let offset = f32::from(dot) * 0.18;
         div()
@@ -261,9 +358,15 @@ pub(super) fn working(agent: &Agent, doing: Option<&str>, palette: Palette) -> i
                 },
             )
     });
-    div()
+    let active_label = doing.or_else(|| {
+        live_steps
+            .iter()
+            .rev()
+            .find(|s| s.is_running())
+            .map(|s| s.label.as_str())
+    });
+    let status_row = div()
         .w_full()
-        .pt(u(14.))
         .flex()
         .items_center()
         .gap(u(8.))
@@ -282,9 +385,27 @@ pub(super) fn working(agent: &Agent, doing: Option<&str>, palette: Palette) -> i
                 .gap(u(7.))
                 .text_size(u(13.))
                 .text_color(palette.secondary)
-                .child(div().min_w_0().truncate().child(working_label(doing)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(working_label(active_label)),
+                )
                 .child(div().flex_none().flex().gap(u(3.)).children(dots)),
-        )
+        );
+    div()
+        .w_full()
+        .pt(u(14.))
+        .flex()
+        .flex_col()
+        .gap(u(8.))
+        .when(!live_steps.is_empty(), |col| {
+            col.child(trace::live_trace(live_steps, palette))
+        })
+        .when_some(streaming_text, |col, text| {
+            col.child(streaming_reply(index, text, chats, palette))
+        })
+        .when(streaming_text.is_none(), |col| col.child(status_row))
 }
 
 fn working_label(doing: Option<&str>) -> String {

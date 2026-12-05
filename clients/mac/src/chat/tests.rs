@@ -259,6 +259,7 @@ fn line(speaker: Speaker, text: &str, minute: i64) -> Line {
         text: text.to_owned(),
         failed: false,
         at_ms: Some(minute * MINUTE_MS),
+        trace: Vec::new(),
     }
 }
 
@@ -676,4 +677,225 @@ fn transcript_tracks_running_command_across_queued_follow_up_and_cancellation() 
         transcript.lines().iter().all(|line| !line.failed),
         "cancellation stops cleanly without a failure bubble"
     );
+}
+
+#[test]
+fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_live_deltas() {
+    use renoa_protocol::{
+        CommandEnvelope, ExecutionEvent, ExecutionEventId, ExecutionId, LiveActivity, PrincipalId,
+        SurfaceRef, TargetRef,
+    };
+    use renoa_rcp_wire::{TaskEvent, TaskEventId, TaskEventKind};
+
+    let task_id = TaskId::new();
+    let cmd = CommandId::new();
+    let execution_id = ExecutionId::new();
+    let exec = |seq: u64, ms: i64, kind: ExecutionEventKind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id,
+                sequence: seq,
+                recorded_at_ms: ms,
+                kind,
+            },
+        },
+    };
+
+    // 1. Scheduled automation run renders as SystemRun chip, not Owner bubble (#307).
+    let mut transcript = Transcript::default();
+    let auto_event = TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: 0,
+        kind: TaskEventKind::CommandSubmitted {
+            command: CommandEnvelope {
+                command_id: cmd,
+                principal_id: PrincipalId::new(),
+                surface: SurfaceRef::new("automations"),
+                target: TargetRef::new("agent:renoa"),
+                input: CommandInput::from_text(
+                    "(Scheduled run \"Morning check\", due 9:00 AM.)\n\nCheck Riot login status.",
+                ),
+                origin: None,
+            },
+        },
+    };
+    transcript.apply(&auto_event, 0);
+    assert_eq!(transcript.lines().len(), 1);
+    assert_eq!(
+        transcript.lines()[0].speaker,
+        Speaker::SystemRun {
+            title: "Scheduled · Morning check".to_owned()
+        }
+    );
+    assert_eq!(transcript.lines()[0].text, "Check Riot login status.");
+
+    // 2. Interim narration + tool calls fold into the final reply's collapsible work trace.
+    transcript.apply(&exec(1, 1_000, ExecutionEventKind::TurnStarted), 1_000);
+    transcript.apply(
+        &exec(
+            2,
+            1_200,
+            ExecutionEventKind::AssistantMessage {
+                text: "Let me check your orders first.".to_owned(),
+            },
+        ),
+        1_200,
+    );
+    assert_eq!(transcript.lines().len(), 2);
+
+    transcript.apply(
+        &exec(
+            3,
+            1_300,
+            ExecutionEventKind::ToolStarted {
+                call_id: "call-1".to_owned(),
+                name: "tool_execute".to_owned(),
+                arguments: serde_json::json!({
+                    "reference": "mcp:browse:4f8fae7c49fc113985b45f4e227ac894509da8fda8383755fee978549c7701a2:exa_search",
+                    "arguments": { "query": "Sichuan erjingtiao" }
+                }),
+                activity: None,
+            },
+        ),
+        1_300,
+    );
+    // Interim narration folded away; live_steps exposes only clean human tool labels (no raw hashes).
+    assert_eq!(transcript.lines().len(), 1);
+    assert_eq!(transcript.live_steps().len(), 1);
+    assert_eq!(transcript.live_steps()[0].label, "Browse · exa search");
+
+    transcript.apply(
+        &exec(
+            4,
+            2_100,
+            ExecutionEventKind::ToolFinished {
+                call_id: "call-1".to_owned(),
+                output: "2 open orders".to_owned(),
+                is_error: false,
+            },
+        ),
+        2_100,
+    );
+
+    // 3. Live token streaming accumulates TextDelta and clears on recorded AssistantMessage.
+    assert!(transcript.apply_live(
+        cmd,
+        &LiveActivity::TextDelta {
+            sequence: 0,
+            text: "You have ".to_owned(),
+        },
+    ));
+    assert!(transcript.apply_live(
+        cmd,
+        &LiveActivity::TextDelta {
+            sequence: 1,
+            text: "2 open orders.".to_owned(),
+        },
+    ));
+    assert_eq!(transcript.streaming_text(), Some("You have 2 open orders."));
+
+    transcript.apply(
+        &exec(
+            5,
+            2_400,
+            ExecutionEventKind::AssistantMessage {
+                text: "You have 2 open orders.".to_owned(),
+            },
+        ),
+        2_400,
+    );
+    transcript.apply(
+        &exec(
+            6,
+            2_500,
+            ExecutionEventKind::ExecutionTerminated {
+                terminal: ExecutionTerminal::Completed,
+            },
+        ),
+        2_500,
+    );
+    assert_eq!(transcript.streaming_text(), None);
+    assert_eq!(transcript.lines().len(), 2);
+    let reply = &transcript.lines()[1];
+    assert_eq!(reply.speaker, Speaker::Agent);
+    assert_eq!(reply.text, "You have 2 open orders.");
+    assert_eq!(reply.trace.len(), 1);
+    assert_eq!(
+        crate::chat::trace_summary_label(&reply.trace),
+        "Browse · exa search · 800ms"
+    );
+
+    // 4. An agent reply followed by a trailing tool call with no second message is never lost.
+    let cmd2 = CommandId::new();
+    let exec2 = |seq: u64, ms: i64, kind: ExecutionEventKind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd2,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: ExecutionId::new(),
+                sequence: seq,
+                recorded_at_ms: ms,
+                kind,
+            },
+        },
+    };
+    transcript.apply(&exec2(7, 3_000, ExecutionEventKind::TurnStarted), 3_000);
+    transcript.apply(
+        &exec2(
+            8,
+            3_100,
+            ExecutionEventKind::AssistantMessage {
+                text: "Reminder set for 5 PM.".to_owned(),
+            },
+        ),
+        3_100,
+    );
+    transcript.apply(
+        &exec2(
+            9,
+            3_200,
+            ExecutionEventKind::ToolStarted {
+                call_id: "call-2".to_owned(),
+                name: "follow_up".to_owned(),
+                arguments: serde_json::json!({ "note": "Ping at 5 PM" }),
+                activity: None,
+            },
+        ),
+        3_200,
+    );
+    transcript.apply(
+        &exec2(
+            10,
+            3_400,
+            ExecutionEventKind::ToolFinished {
+                call_id: "call-2".to_owned(),
+                output: "scheduled".to_owned(),
+                is_error: false,
+            },
+        ),
+        3_400,
+    );
+    transcript.apply(
+        &exec2(
+            11,
+            3_500,
+            ExecutionEventKind::ExecutionTerminated {
+                terminal: ExecutionTerminal::Completed,
+            },
+        ),
+        3_500,
+    );
+    assert_eq!(transcript.lines().len(), 3);
+    assert_eq!(transcript.lines()[2].text, "Reminder set for 5 PM.");
+    assert_eq!(transcript.lines()[2].trace.len(), 1);
+    assert_eq!(transcript.lines()[2].trace[0].label, "Scheduled follow-up");
 }

@@ -244,6 +244,7 @@ impl Chats {
             .saturating_sub(usize::from(self.shown_working));
         let mut any_applied = false;
         let mut chosen_touched = false;
+        let mut refresh_home = false;
         let mut dirty_tasks: HashSet<TaskId> = HashSet::new();
         let mut remeasure: Option<Range<usize>> = None;
 
@@ -256,6 +257,9 @@ impl Chats {
             {
                 self.stopping.remove(command_id);
                 self.stop_notices.remove(&event.task_id);
+                if now - exec.recorded_at_ms < 30_000 {
+                    refresh_home = true;
+                }
             }
             let transcript = self.transcripts.entry(event.task_id).or_default();
             let before = transcript.through();
@@ -295,12 +299,40 @@ impl Chats {
 
         if chosen_touched {
             self.show_rows(cx);
+            let total = self.scroller.read(cx).item_count();
             if let Some(range) = remeasure {
-                self.scroller
-                    .update(cx, |scroller, cx| scroller.remeasure_items(range, cx));
+                let start = range.start.min(total);
+                let end = range.end.min(total);
+                if start < end {
+                    self.scroller
+                        .update(cx, |scroller, cx| scroller.remeasure_items(start..end, cx));
+                }
             }
+        }
+        if refresh_home {
+            self.home.update(cx, |home, cx| home.read(cx));
         }
 
         any_applied
+    }
+
+    /// Synchronises the scroller with the active transcript's rows, safely
+    /// handling both growth and interim-note folding, and remeasuring the
+    /// live working row when streaming text or tool steps change its height.
+    pub(super) fn show_rows(&mut self, cx: &mut Context<Self>) {
+        let rows = self.rows();
+        let working = self.transcript().is_some_and(Transcript::working);
+        let shown_working = std::mem::replace(&mut self.shown_working, working);
+        self.scroller.update(cx, |scroller, cx| {
+            let shown = scroller.item_count();
+            let old_settled = shown.saturating_sub(usize::from(shown_working));
+            let new_settled = rows.saturating_sub(usize::from(working));
+            let keep = old_settled.min(new_settled);
+            if rows != shown || working != shown_working || keep < old_settled {
+                scroller.splice(keep..shown, rows - keep, cx);
+            } else if working && rows > 0 {
+                scroller.remeasure_items(rows - 1..rows, cx);
+            }
+        });
     }
 }

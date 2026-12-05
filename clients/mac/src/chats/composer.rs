@@ -138,9 +138,6 @@ impl Chats {
                             .flex()
                             .items_center()
                             .gap(u(6.))
-                            .when(running.is_some(), |controls| {
-                                controls.child(stop_button(stoppable, stopping, palette, cx))
-                            })
                             .child(mic_button(
                                 dictate_phase,
                                 dictate_level,
@@ -148,7 +145,11 @@ impl Chats {
                                 palette,
                                 cx,
                             ))
-                            .child(send_button(sendable, palette, cx)),
+                            .child(if running.is_some() {
+                                stop_button(stoppable, stopping, palette, cx).into_any_element()
+                            } else {
+                                send_button(sendable, palette, cx).into_any_element()
+                            }),
                     ),
             )
     }
@@ -269,7 +270,7 @@ impl Chats {
     }
 }
 
-/// The round stop button shown alongside Send while a turn is running.
+/// The round stop button that replaces Send while a turn is running.
 fn stop_button(
     stoppable: bool,
     stopping: bool,
@@ -277,9 +278,9 @@ fn stop_button(
     cx: &Context<Chats>,
 ) -> impl IntoElement + use<> {
     let (fill, glyph) = if stoppable {
-        (palette.text, palette.background)
+        (palette.danger.opacity(0.16), palette.danger)
     } else if stopping {
-        (palette.chat_agent, palette.secondary)
+        (palette.chat_agent, palette.danger.opacity(0.45))
     } else {
         (palette.chat_agent, palette.secondary.opacity(0.6))
     };
@@ -289,17 +290,20 @@ fn stop_button(
         .flex_none()
         .rounded_full()
         .bg(fill)
+        .when(stoppable, |button| {
+            button.border_1().border_color(palette.danger.opacity(0.38))
+        })
         .flex()
         .items_center()
         .justify_center()
         .when(stoppable, |button| {
             button
                 .cursor_pointer()
-                .hover(|button| button.opacity(0.84))
+                .hover(|button| button.bg(palette.danger.opacity(0.24)))
                 .on_click(cx.listener(|this: &mut Chats, _: &ClickEvent, _, cx| this.stop(cx)))
         })
         .test_support()
-        .child(div().size(u(10.)).rounded(u(2.)).bg(glyph))
+        .child(div().size(u(10.)).rounded(u(2.5)).bg(glyph))
 }
 
 /// The round microphone button beside Send for live Vertex dictation (`⌘D` / `Ctrl+D`).

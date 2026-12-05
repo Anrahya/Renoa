@@ -27,9 +27,12 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{chat::Line, face::Look};
+use crate::{
+    chat::{Line, WorkStep},
+    face::Look,
+};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const COALESCE_DELAY: Duration = Duration::from_millis(350);
 
@@ -56,6 +59,8 @@ pub(crate) struct TranscriptSnapshot {
     pub(crate) terminated: Vec<CommandId>,
     pub(crate) request_lines: Vec<(CommandId, usize)>,
     pub(crate) pending_sends: Vec<(CommandId, String, String, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) active_traces: Vec<(CommandId, Vec<WorkStep>)>,
 }
 
 #[derive(Serialize, Deserialize)]

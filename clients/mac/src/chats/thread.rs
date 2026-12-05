@@ -1,9 +1,11 @@
 //! The open conversation: its agent's name over a fade, the lines with the
 //! time between those far apart, the agent at work, and the composer.
 
+mod ask;
 mod exchange;
 pub(super) mod links;
 mod prose;
+mod trace;
 mod visuals;
 #[cfg(test)]
 pub(super) use visuals::{action_element_id, card_element_id};
@@ -23,7 +25,7 @@ use super::{Chats, Row};
 use crate::{
     chat::{Speaker, Transcript, app_chat_task_id},
     face::{Face, Look, Mood},
-    link::Command,
+    link::{Command, host_agent},
     stamp,
     theme::{Palette, u},
 };
@@ -89,6 +91,9 @@ impl Chats {
                     .or_else(|| self.stop_notices.get(&task_id).map(|s| (*s).to_owned()))
             })
             .or_else(|| self.dictation.notice.clone());
+        let active_ask = listed
+            .and_then(|listed| host_agent(listed.target.as_str()))
+            .and_then(|host_id| self.home.read(cx).ask_for_agent(host_id));
         let notice = failed
             .map(|failed| (failed, palette.danger))
             .or_else(|| {
@@ -174,6 +179,9 @@ impl Chats {
                         .text_size(u(12.))
                         .child(notice),
                 ))
+            })
+            .when_some(active_ask, |column, item| {
+                column.child(centred(ask::ask_card(item, &agent, palette, cx)))
             })
             .child(centred(self.composer_bar(working, palette, window, cx)))
     }
@@ -404,28 +412,58 @@ fn row(
     palette: Palette,
 ) -> AnyElement {
     let Some(line) = row.line else {
-        return centred(prose::working(agent, row.doing.as_deref(), palette)).into_any_element();
+        return centred(prose::working(
+            index,
+            agent,
+            row.doing.as_deref(),
+            &row.live_steps,
+            row.streaming_text.as_deref(),
+            chats,
+            palette,
+        ))
+        .into_any_element();
     };
+    let now = Local::now();
     let at = line.at_ms;
     let time = stamp::separates(
         row.before.as_ref().and_then(|before| before.at_ms),
         at,
         &Local,
     )
-    .then(|| at.map(|at_ms| stamp::long(at_ms, &Local::now())))
+    .then(|| at.map(|at_ms| stamp::long(at_ms, &now)))
     .flatten();
+    let reply_stamp = matches!(line.speaker, Speaker::Agent)
+        .then(|| at.map(|at_ms| stamp::ago(at_ms, &now)))
+        .flatten()
+        .filter(|text| !text.is_empty());
     let top_pad = prose::row_top_padding(row.before.as_ref().map(|b| &b.speaker), &line.speaker);
     let said = match &line.speaker {
         Speaker::Owner => prose::owner(index, &line, row.live, palette),
-        Speaker::Agent => {
-            prose::agent_line(index, &line, &row.failed_shares, row.live, chats, palette)
-        }
+        Speaker::Agent => prose::agent_line(
+            index,
+            &line,
+            &row.failed_shares,
+            reply_stamp,
+            row.expanded,
+            row.live,
+            chats,
+            palette,
+        ),
         Speaker::AgentExchange(exchange) => exchange::agent_exchange(
             index,
             &line,
             exchange,
             agent.name.as_ref(),
             &row.failed_shares,
+            row.expanded,
+            row.live,
+            chats,
+            palette,
+        ),
+        Speaker::SystemRun { title } => trace::system_run(
+            index,
+            title,
+            &line.text,
             row.expanded,
             row.live,
             chats,

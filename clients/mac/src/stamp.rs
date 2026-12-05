@@ -3,8 +3,11 @@
 
 use chrono::{DateTime, Datelike as _, NaiveTime, TimeZone, Timelike as _};
 
+/// One minute, one hour, and twenty-four hours in milliseconds.
+const MINUTE_MS: i64 = 60 * 1000;
 /// Lines at least this far apart get a time between them.
-const GAP_MS: i64 = 60 * 60 * 1000;
+const GAP_MS: i64 = 60 * MINUTE_MS;
+const DAY_MS: i64 = 24 * GAP_MS;
 
 /// How many days back a day goes by its name rather than its date.
 const NAMED_DAYS: i64 = 6;
@@ -79,6 +82,40 @@ where
     }
 }
 
+/// Relative elapsed time shown after an agent's reply: "Just now",
+/// "1 min ago" / "12 mins ago", "1 hr ago" / "5 hrs ago", or after 24 hours
+/// the date ("3 Nov", or "3 Nov 2025" in another year).
+pub fn ago<Tz: TimeZone>(at_ms: i64, now: &DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let Some(at) = local(at_ms, now) else {
+        return String::new();
+    };
+    let elapsed_ms = (now.timestamp_millis() - at_ms).max(0);
+    if elapsed_ms < MINUTE_MS {
+        "Just now".to_owned()
+    } else if elapsed_ms < GAP_MS {
+        let mins = elapsed_ms / MINUTE_MS;
+        if mins == 1 {
+            "1 min ago".to_owned()
+        } else {
+            format!("{mins} mins ago")
+        }
+    } else if elapsed_ms < DAY_MS {
+        let hours = elapsed_ms / GAP_MS;
+        if hours == 1 {
+            "1 hr ago".to_owned()
+        } else {
+            format!("{hours} hrs ago")
+        }
+    } else if at.year() == now.year() {
+        at.format("%-d %b").to_string()
+    } else {
+        at.format("%-d %b %Y").to_string()
+    }
+}
+
 /// A day as the app writes it in a sentence: "3 November" or, another
 /// year, "24 December 2025".
 pub fn date<Tz: TimeZone>(at_ms: i64, now: &DateTime<Tz>) -> Option<String>
@@ -122,7 +159,7 @@ fn day<Tz: TimeZone>(at_ms: i64, zone: &Tz) -> Option<chrono::NaiveDate> {
 mod tests {
     use chrono::{FixedOffset, TimeZone as _};
 
-    use super::{ahead, long, separates, short};
+    use super::{ago, ahead, long, separates, short};
 
     const MINUTE_MS: i64 = 60_000;
 
@@ -232,5 +269,27 @@ mod tests {
             super::date(at(2025, 12, 24), &now).as_deref(),
             Some("24 December 2025")
         );
+    }
+
+    #[test]
+    fn relative_reply_stamp_counts_minutes_hours_and_falls_back_to_date_after_24h() {
+        let now = zone()
+            .with_ymd_and_hms(2026, 11, 9, 20, 0, 0)
+            .single()
+            .expect("now");
+        let now_ms = now.timestamp_millis();
+        for (at_ms, expected) in [
+            (now_ms + 30_000, "Just now"),
+            (now_ms - 59_999, "Just now"),
+            (now_ms - 60_000, "1 min ago"),
+            (now_ms - 14 * MINUTE_MS, "14 mins ago"),
+            (now_ms - 59 * MINUTE_MS, "59 mins ago"),
+            (now_ms - 60 * MINUTE_MS, "1 hr ago"),
+            (now_ms - 23 * 60 * MINUTE_MS, "23 hrs ago"),
+            (now_ms - 24 * 60 * MINUTE_MS, "8 Nov"),
+            (at(2025, 12, 24, 10, 0), "24 Dec 2025"),
+        ] {
+            assert_eq!(ago(at_ms, &now), expected);
+        }
     }
 }

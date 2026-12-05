@@ -28,6 +28,7 @@ fn round_trips_roster_and_transcript_and_enforces_owner_and_forget() {
                 text: "Cached reply".to_owned(),
                 failed: false,
                 at_ms: Some(1_700_000_000_000),
+                trace: Vec::new(),
             }],
             working: true,
             active_command: None,
@@ -35,6 +36,7 @@ fn round_trips_roster_and_transcript_and_enforces_owner_and_forget() {
             terminated: Vec::new(),
             request_lines: Vec::new(),
             pending_sends: Vec::new(),
+            active_traces: Vec::new(),
         },
     );
     cache.flush();
@@ -61,6 +63,7 @@ fn round_trips_roster_and_transcript_and_enforces_owner_and_forget() {
                 text: "x".repeat(17 * 1024 * 1024),
                 failed: false,
                 at_ms: None,
+                trace: Vec::new(),
             }],
             working: false,
             active_command: None,
@@ -68,6 +71,7 @@ fn round_trips_roster_and_transcript_and_enforces_owner_and_forget() {
             terminated: Vec::new(),
             request_lines: Vec::new(),
             pending_sends: Vec::new(),
+            active_traces: Vec::new(),
         },
     );
     cache.flush();
@@ -112,6 +116,7 @@ fn round_trips_roster_and_transcript_and_enforces_owner_and_forget() {
             terminated: Vec::new(),
             request_lines: Vec::new(),
             pending_sends: Vec::new(),
+            active_traces: Vec::new(),
         },
     );
     cache.flush();
@@ -138,6 +143,7 @@ fn refuses_symlinks_and_sets_private_permissions() {
             terminated: Vec::new(),
             request_lines: Vec::new(),
             pending_sends: Vec::new(),
+            active_traces: Vec::new(),
         },
     );
     cache.flush();
