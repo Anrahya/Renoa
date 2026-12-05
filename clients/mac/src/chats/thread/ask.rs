@@ -1,21 +1,24 @@
 //! Inline `ask_owner` decision card floating right above the composer when the
 //! open agent is waiting on the owner's choice.
 
+use std::time::Duration;
+
 use gpui_kit::{
-    ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    assets::IconName, div, prelude::FluentBuilder as _,
+    Animation, AnimationExt as _, ClickEvent, Context, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, assets::IconName, div, ease_out_quint, prelude::FluentBuilder as _,
 };
 
 use super::Agent;
 use crate::{
     chats::Chats,
+    glass,
     home::feed::Item,
     sheets::pill,
     theme::{Palette, u},
 };
 
-/// Floating question/decision card above the composer with clickable choice chips.
+/// Floating Liquid-Glass question/decision card above the composer with clickable choice chips.
 pub(super) fn ask_card(
     ask: Item,
     agent: &Agent,
@@ -46,17 +49,20 @@ pub(super) fn ask_card(
         .id("chat-ask-card")
         .test_support()
         .w_full()
+        .relative()
+        .overflow_hidden()
         .mb(u(6.))
-        .px(u(15.))
-        .py(u(12.))
-        .rounded(u(16.))
-        .bg(palette.attention_wash)
+        .px(u(16.))
+        .py(u(13.))
+        .rounded(u(18.))
+        .bg(glass::tinted_fill(palette.attention, palette))
         .border_1()
-        .border_color(palette.attention_border)
-        .shadow_xs()
+        .border_color(palette.attention.opacity(0.38))
+        .shadow_md()
         .flex()
         .flex_col()
         .gap(u(9.))
+        .child(glass::top_specular(18., palette))
         .child(
             div()
                 .flex()
@@ -113,5 +119,10 @@ pub(super) fn ask_card(
                             .child("Reply below to answer"),
                     )
                 }),
+        )
+        .with_animation(
+            ("ask-card-in", ask_id.as_u128() as usize),
+            Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
+            |card, t| card.top(u(10. * (1. - t))).opacity(t),
         )
 }

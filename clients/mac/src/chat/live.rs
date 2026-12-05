@@ -11,12 +11,12 @@ use super::{
 };
 
 impl Transcript {
-    /// Active tool steps for the currently running command, shown live before
-    /// the final reply lands (internal notes stay hidden until needed).
+    /// Active work steps (tools + folded interim progress notes) for the
+    /// currently running command, shown live before the final reply lands.
     pub fn live_steps(&self) -> Vec<WorkStep> {
         self.running_command()
             .and_then(|cmd| self.active_traces.get(&cmd))
-            .map(|steps| steps.iter().filter(|s| s.is_tool()).cloned().collect())
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -129,16 +129,11 @@ impl Transcript {
         }
     }
 
-    /// Drains only the tool steps accumulated for `command_id` to attach to the
-    /// final reply's collapsible work trace (interim narration stays folded out).
-    pub(super) fn take_tool_trace(&mut self, command_id: CommandId) -> Vec<WorkStep> {
+    /// Drains the accumulated work steps (tools + folded progress notes) for
+    /// `command_id` to render as a visual provenance thread above the final reply.
+    pub(super) fn take_turn_trace(&mut self, command_id: CommandId) -> Vec<WorkStep> {
         self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
-        self.active_traces
-            .remove(&command_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(WorkStep::is_tool)
-            .collect()
+        self.active_traces.remove(&command_id).unwrap_or_default()
     }
 
     /// If a turn ended cleanly after folding an intermediate assistant note into

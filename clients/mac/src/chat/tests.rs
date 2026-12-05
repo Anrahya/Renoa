@@ -765,10 +765,12 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
         ),
         1_300,
     );
-    // Interim narration folded away; live_steps exposes only clean human tool labels (no raw hashes).
+    // Interim narration stays folded into the turn trace (never duplicated as a bubble)
+    // alongside the unwrapped human tool label (no raw hashes).
     assert_eq!(transcript.lines().len(), 1);
-    assert_eq!(transcript.live_steps().len(), 1);
-    assert_eq!(transcript.live_steps()[0].label, "Browse · exa search");
+    assert_eq!(transcript.live_steps().len(), 2);
+    assert!(transcript.live_steps()[0].is_note());
+    assert_eq!(transcript.live_steps()[1].label, "Browse · exa search");
 
     transcript.apply(
         &exec(
@@ -825,7 +827,11 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
     let reply = &transcript.lines()[1];
     assert_eq!(reply.speaker, Speaker::Agent);
     assert_eq!(reply.text, "You have 2 open orders.");
-    assert_eq!(reply.trace.len(), 1);
+    assert_eq!(reply.trace.len(), 2);
+    assert_eq!(
+        crate::chat::unique_tool_medallions(&reply.trace),
+        vec![("Browse · exa search".to_owned(), false)]
+    );
     assert_eq!(
         crate::chat::trace_summary_label(&reply.trace),
         "Browse · exa search · 800ms"

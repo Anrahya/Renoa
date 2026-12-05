@@ -2313,19 +2313,9 @@ fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mu
             ),
         ]))
         .expect("send running turn");
-    updates
-        .send(Update::Live {
-            task_id,
-            command_id: cmd,
-            activity: renoa_protocol::LiveActivity::TextDelta {
-                sequence: 0,
-                text: "Portfolio looks ".to_owned(),
-            },
-        })
-        .expect("send live delta");
     cx.run_until_parked();
 
-    // While working: SystemRun chip + live-trace rail + inline ask_owner card are all mounted.
+    // Before streaming tokens arrive: SystemRun chip + Liquid-Glass Shimmer live pill + inline Ask card mount.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find(("system-run", 0usize)).is_some());
@@ -2340,6 +2330,18 @@ fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mu
         window.click("chat-ask-choice-0", cx);
     })
     .expect("render live turn and click ask chip");
+    cx.run_until_parked();
+
+    updates
+        .send(Update::Live {
+            task_id,
+            command_id: cmd,
+            activity: renoa_protocol::LiveActivity::TextDelta {
+                sequence: 0,
+                text: "Portfolio looks ".to_owned(),
+            },
+        })
+        .expect("send live delta");
     cx.run_until_parked();
 
     // Answering the inline chip sends the chosen text to the open chat and hides the card.
@@ -2388,16 +2390,13 @@ fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mu
         .expect("finish turn");
     cx.run_until_parked();
 
+    // Visual provenance thread mounts non-expanding above the final reply alongside the Copy footer.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("chat-ask-card").is_none());
         assert!(window.try_find(("work-trace", 1usize)).is_some());
         assert!(window.try_find(("copy-reply", 1usize)).is_some());
-        window.click(("work-trace", 1usize), cx);
-        window.render_frame(cx);
     })
-    .expect("render finished turn and toggle work trace");
-    chats.read_with(cx, |chats, _| {
-        assert!(chats.expanded_exchanges.contains(&(task_id, 1)));
-    });
+    .expect("render finished turn with visual provenance thread");
+    let _ = chats;
 }

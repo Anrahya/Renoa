@@ -38,11 +38,6 @@ pub struct WorkStep {
 }
 
 impl WorkStep {
-    pub fn duration_ms(&self) -> Option<i64> {
-        self.finished_at_ms
-            .map(|end| (end - self.started_at_ms).max(0))
-    }
-
     pub const fn is_failed(&self) -> bool {
         matches!(self.kind, WorkStepKind::Tool { failed: true, .. })
     }
@@ -53,6 +48,21 @@ impl WorkStep {
 
     pub const fn is_tool(&self) -> bool {
         matches!(self.kind, WorkStepKind::Tool { .. })
+    }
+
+    pub const fn is_note(&self) -> bool {
+        matches!(self.kind, WorkStepKind::Note)
+    }
+
+    /// Key used to resolve the step's Lucide icon and tint (prefers the readable
+    /// label so unwrapped `tool_execute` calls like `"Browse · exa search"` get
+    /// their exact service icon).
+    pub fn icon_key(&self) -> &str {
+        match &self.kind {
+            WorkStepKind::Tool { name, .. } if name == "tool_execute" => &self.label,
+            WorkStepKind::Tool { name, .. } => name,
+            WorkStepKind::Note => "sparkle",
+        }
     }
 }
 
@@ -65,18 +75,59 @@ pub(crate) struct LiveDraft {
     pub(crate) next_sequence: u64,
 }
 
-/// Human-readable one-line summary for a collapsed work trace pill.
+/// Deduplicated `(icon_key, failed)` entries (up to 4) for the overlapping
+/// Liquid Glass medallions in the visual provenance strip.
+pub fn unique_tool_medallions(steps: &[WorkStep]) -> Vec<(String, bool)> {
+    let mut seen: Vec<(String, String, bool)> = Vec::new();
+    for step in steps.iter().filter(|s| s.is_tool()) {
+        let group = step
+            .label
+            .split(" · ")
+            .next()
+            .unwrap_or(&step.label)
+            .to_ascii_lowercase();
+        if let Some(existing) = seen.iter_mut().find(|(g, _, _)| *g == group) {
+            existing.2 |= step.is_failed();
+        } else if seen.len() < 4 {
+            seen.push((group, step.icon_key().to_owned(), step.is_failed()));
+        }
+    }
+    seen.into_iter()
+        .map(|(_, key, failed)| (key, failed))
+        .collect()
+}
+
+/// Human-readable one-line summary for the non-expanding visual provenance strip.
 pub fn trace_summary_label(steps: &[WorkStep]) -> String {
     let tools: Vec<&WorkStep> = steps.iter().filter(|s| s.is_tool()).collect();
+    if tools.is_empty() {
+        return String::new();
+    }
     let failed_count = tools.iter().filter(|s| s.is_failed()).count();
     let total_ms = total_duration_ms(&tools);
 
     let head = if tools.len() == 1 {
         tools[0].label.clone()
-    } else if !tools.is_empty() {
-        format!("Used {} tools", tools.len())
     } else {
-        "Worked".to_owned()
+        let mut names: Vec<String> = Vec::new();
+        for step in &tools {
+            let group = step
+                .label
+                .split(" · ")
+                .next()
+                .unwrap_or(&step.label)
+                .trim()
+                .to_owned();
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&group)) {
+                names.push(group);
+            }
+        }
+        match names.as_slice() {
+            [only] => format!("{only} · {} steps", tools.len()),
+            [a, b] => format!("{a} · {b}"),
+            [a, b, rest @ ..] => format!("{a} · {b} +{}", rest.len()),
+            [] => format!("{} steps", tools.len()),
+        }
     };
 
     let mut out = head;

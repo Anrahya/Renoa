@@ -3,26 +3,27 @@
 //! system browser and acknowledges it only after the OS accepts the handoff (or
 //! if the link already expired); Not now acknowledges it without opening.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 #[cfg(not(test))]
 use std::{
     process::{Command as ProcessCommand, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div,
-    prelude::FluentBuilder as _,
+    Animation, AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, assets::IconName, div, ease_out_quint, prelude::FluentBuilder as _,
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::Chats;
 use crate::{
+    glass, icons,
     link::Command,
     notice::{HeldLink, now_ms},
-    sheets::{mark, pill},
+    sheets::pill,
     theme::{Palette, u},
 };
 
@@ -104,10 +105,11 @@ impl Chats {
             .map(|(_, text)| text);
         let busy = self.setup_links.pending.contains(&notice_id);
 
+        let visual = icons::service_visual(&label, palette);
         Some(
             div()
                 .absolute()
-                .top(u(14.))
+                .top(u(16.))
                 .left_0()
                 .right_0()
                 .flex()
@@ -116,32 +118,35 @@ impl Chats {
                 .child(
                     div()
                         .w_full()
-                        .max_w(u(420.))
+                        .max_w(u(436.))
+                        .relative()
+                        .overflow_hidden()
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .flex()
                         .flex_col()
-                        .gap(u(12.))
-                        .px(u(16.))
-                        .py(u(14.))
-                        .rounded(u(16.))
-                        .bg(palette.card)
+                        .gap(u(14.))
+                        .px(u(18.))
+                        .py(u(16.))
+                        .rounded(u(20.))
+                        .bg(glass::tinted_fill(visual.tint, palette))
                         .border_1()
-                        .border_color(palette.outline_strong)
+                        .border_color(visual.tint.opacity(0.36))
                         .shadow_xl()
+                        .child(glass::top_specular(20., palette))
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap(u(12.))
-                                .child(mark(&label, palette))
+                                .items_start()
+                                .gap(u(13.))
+                                .child(icons::service_badge(&label, 42., palette))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(u(2.))
+                                        .gap(u(3.))
                                         .child(
                                             div()
                                                 .flex()
@@ -152,33 +157,57 @@ impl Chats {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
+                                                        .text_size(u(14.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(palette.text)
                                                         .child(label),
                                                 )
-                                                .when(count > 1, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .flex_none()
-                                                            .text_size(u(11.))
-                                                            .text_color(palette.secondary)
-                                                            .child(format!("1 of {count}")),
-                                                    )
-                                                }),
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(u(7.))
+                                                        .py(u(2.))
+                                                        .rounded_full()
+                                                        .bg(visual.tint.opacity(0.16))
+                                                        .border_1()
+                                                        .border_color(visual.tint.opacity(0.32))
+                                                        .text_size(u(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(visual.tint)
+                                                        .child(if count > 1 {
+                                                            format!("1 of {count}")
+                                                        } else {
+                                                            "Authorization".to_owned()
+                                                        }),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .text_size(u(12.5))
+                                                .line_height(u(17.5))
                                                 .text_color(palette.secondary)
                                                 .child(words),
                                         )
                                         .when_some(host, |col, host| {
                                             col.child(
                                                 div()
-                                                    .truncate()
-                                                    .text_size(u(11.5))
-                                                    .text_color(palette.secondary)
-                                                    .child(format!("Opens {host}")),
+                                                    .mt(u(2.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(u(5.))
+                                                    .child(icons::svg(
+                                                        IconName::Lock,
+                                                        11.,
+                                                        palette.secondary,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(u(11.5))
+                                                            .text_color(palette.secondary)
+                                                            .child(host),
+                                                    ),
                                             )
                                         }),
                                 ),
@@ -186,6 +215,7 @@ impl Chats {
                         .child(
                             div()
                                 .flex()
+                                .items_center()
                                 .justify_end()
                                 .gap(u(8.))
                                 .child(
@@ -197,8 +227,22 @@ impl Chats {
                                         })),
                                 )
                                 .child(
-                                    pill("setup-link-connect", "Connect", true, palette)
+                                    div()
+                                        .id("setup-link-connect")
                                         .test_support()
+                                        .h(u(30.))
+                                        .px(u(14.))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(u(6.))
+                                        .rounded_full()
+                                        .bg(palette.text)
+                                        .text_color(palette.background)
+                                        .text_size(u(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .hover(|button| button.opacity(0.88))
                                         .when(busy, |button| button.opacity(0.6))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_setup_link(
@@ -207,7 +251,13 @@ impl Chats {
                                                 expires_at_ms,
                                                 cx,
                                             );
-                                        })),
+                                        }))
+                                        .child(if busy { "Opening…" } else { "Authorize" })
+                                        .child(icons::svg(
+                                            IconName::ExternalLink,
+                                            12.,
+                                            palette.background,
+                                        )),
                                 ),
                         )
                         .when_some(problem, |card, text| {
@@ -217,7 +267,13 @@ impl Chats {
                                     .text_color(palette.danger)
                                     .child(text),
                             )
-                        }),
+                        })
+                        .with_animation(
+                            ("setup-card-in", notice_id.as_u128() as usize),
+                            Animation::new(Duration::from_millis(280))
+                                .with_easing(ease_out_quint()),
+                            |card, t| card.top(u(-12. * (1. - t))).opacity(t),
+                        ),
                 ),
         )
     }

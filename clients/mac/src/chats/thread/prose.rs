@@ -26,19 +26,12 @@ use super::{
 use crate::{
     chat::{Line, Speaker, WorkStep},
     chats::Chats,
-    face::Mood,
     theme::{Palette, u},
 };
 
 /// An owner's new line rises into place; an agent's settles.
 const RISE: Duration = Duration::from_millis(360);
 const SETTLE: Duration = Duration::from_millis(420);
-
-/// One beat of the working dots.
-const DOTS: Duration = Duration::from_millis(1100);
-
-/// The dots need no more frames than this a second.
-const DOT_FPS: f32 = 30.;
 
 /// The owner's message: a clean, selectable card aligned to the right.
 pub(super) fn owner(index: usize, line: &Line, live: bool, palette: Palette) -> AnyElement {
@@ -73,18 +66,13 @@ pub(super) fn owner(index: usize, line: &Line, live: bool, palette: Palette) -> 
         .into_any_element()
 }
 
-/// An agent's line: optional collapsible work trace, comfortable reading
+/// An agent's line: optional visual provenance thread, comfortable reading
 /// typography with copyable code blocks, and a subtle timestamp + copy footer.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "renders optional work trace, reply body, and footer with link/copy state"
-)]
 pub(super) fn agent_line(
     index: usize,
     line: &Line,
     failed_shares: &BTreeSet<Uuid>,
     reply_stamp: Option<String>,
-    trace_expanded: bool,
     live: bool,
     chats: Entity<Chats>,
     palette: Palette,
@@ -104,18 +92,11 @@ pub(super) fn agent_line(
             .child(SharedString::from(line.text.clone()))
             .into_any_element()
     } else {
-        render_agent_body(
-            index,
-            &line.text,
-            failed_shares,
-            live,
-            chats.clone(),
-            palette,
-        )
+        render_agent_body(index, &line.text, failed_shares, live, chats, palette)
     };
 
-    let trace_el = (!line.trace.is_empty())
-        .then(|| trace::work_trace(index, &line.trace, trace_expanded, chats, palette));
+    let trace_el =
+        (!line.trace.is_empty()).then(|| trace::provenance_thread(index, &line.trace, palette));
     let show_footer = reply_stamp.is_some() || !line.failed;
     let footer = show_footer.then(|| {
         div()
@@ -331,8 +312,8 @@ fn render_markdown_segment(
         .into_any_element()
 }
 
-/// The agent at work: optional live step rail, streaming draft reply, and
-/// bobbing face + pulsing dots while waiting.
+/// The agent at work: Liquid Glass live activity pill with GPU `ShimmerText`,
+/// overlapping tool medallions, and streaming draft reply once tokens arrive.
 pub(super) fn working(
     index: usize,
     agent: &Agent,
@@ -342,22 +323,6 @@ pub(super) fn working(
     chats: Entity<Chats>,
     palette: Palette,
 ) -> impl IntoElement {
-    let dots = (0..3_u8).map(move |dot| {
-        let offset = f32::from(dot) * 0.18;
-        div()
-            .size(u(4.5))
-            .rounded_full()
-            .bg(palette.secondary)
-            .with_animation(
-                ("dot", usize::from(dot)),
-                Animation::new(DOTS).repeat().with_max_fps(DOT_FPS),
-                move |dot, t| {
-                    // Bright at its moment in the beat, faint the rest.
-                    let at = (t - offset).rem_euclid(1.);
-                    dot.opacity(0.3 + 0.7 * (1. - (at * 2. - 0.5).abs().min(1.)))
-                },
-            )
-    });
     let active_label = doing.or_else(|| {
         live_steps
             .iter()
@@ -365,47 +330,22 @@ pub(super) fn working(
             .find(|s| s.is_running())
             .map(|s| s.label.as_str())
     });
-    let status_row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(u(8.))
-        .child(
-            agent
-                .face(palette, 20.)
-                .mood(Mood::Working)
-                .alive("working-face"),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(u(7.))
-                .text_size(u(13.))
-                .text_color(palette.secondary)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(working_label(active_label)),
-                )
-                .child(div().flex_none().flex().gap(u(3.)).children(dots)),
-        );
+    let label = working_label(active_label);
     div()
         .w_full()
         .pt(u(14.))
         .flex()
         .flex_col()
         .gap(u(8.))
-        .when(!live_steps.is_empty(), |col| {
-            col.child(trace::live_trace(live_steps, palette))
+        .when(streaming_text.is_none(), |col| {
+            col.child(trace::live_progress(agent, label, live_steps, palette))
         })
         .when_some(streaming_text, |col, text| {
-            col.child(streaming_reply(index, text, chats, palette))
+            col.when(!live_steps.is_empty(), |col| {
+                col.child(trace::provenance_thread(index, live_steps, palette))
+            })
+            .child(streaming_reply(index, text, chats, palette))
         })
-        .when(streaming_text.is_none(), |col| col.child(status_row))
 }
 
 fn working_label(doing: Option<&str>) -> String {
