@@ -6,15 +6,15 @@ use gpui_kit::{
     AssetSource, Div, Hsla, IntoElement, ParentElement as _, Result, SharedString, Styled as _,
     assets::{Assets, IconName, icon_assets},
     component::Icon,
-    div, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _,
-    rgb,
+    div, rgb,
 };
 
 use crate::{
     glass,
     theme::{Palette, u},
 };
+
+pub mod brands;
 
 icon_assets!(
     Extra,
@@ -37,6 +37,8 @@ icon_assets!(
         Sparkles,
         Bell,
         Wallet,
+        PanelRight,
+        PanelRightOpen,
     ]
 );
 
@@ -246,68 +248,43 @@ pub fn service_visual(key: &str, palette: Palette) -> ServiceVisual {
     }
 }
 
-/// Luminous Liquid-Glass squircle badge with a crisp Lucide vector icon, used
-/// in the OAuth pop-up and Apps sheet.
+/// Clean app/service badge: uses the authentic embedded brand logo when known
+/// (Google Drive, Calendar, Gmail, Colab, AgentMail, Exa, Upstox, Groww, X,
+/// GitHub), falling back to a minimal neutral Lucide glyph tile.
 pub fn service_badge(key: &str, size: f32, palette: Palette) -> Div {
+    if let Some(brand) = brands::resolve(key) {
+        return brands::tile(brand, size, palette);
+    }
     let visual = service_visual(key, palette);
-    let radius = (size * 0.28).max(7.);
+    let radius = (size * 0.24).clamp(5., 11.);
     div()
         .size(u(size))
         .flex_none()
-        .relative()
-        .overflow_hidden()
         .rounded(u(radius))
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(visual.tint.opacity(0.24), 0.),
-            linear_color_stop(visual.tint.opacity(0.10), 1.),
-        ))
+        .bg(visual.tint.opacity(0.12))
         .border_1()
-        .border_color(visual.tint.opacity(0.36))
+        .border_color(visual.tint.opacity(0.24))
         .flex()
         .items_center()
         .justify_center()
-        .child(glass::top_specular(radius * 0.6, palette))
-        .child(svg(visual.icon, size * 0.52, visual.tint))
+        .child(svg(visual.icon, size * 0.54, visual.tint))
 }
 
-/// Compact 20px circular frosted glass medallion for the visual provenance strip.
-pub fn tool_medallion(key: &str, failed: bool, overlap: bool, palette: Palette) -> Div {
+/// Clean inline 15px service/tool icon for chat work steps: renders the real
+/// brand mark directly (or a quiet Lucide glyph with no muddy circle border).
+pub fn step_icon(key: &str, failed: bool, size: f32, palette: Palette) -> Div {
+    if !failed && let Some(brand) = brands::resolve(key) {
+        return brands::inline(brand, size);
+    }
     let visual = service_visual(key, palette);
     let tint = if failed { palette.danger } else { visual.tint };
     div()
-        .size(u(20.))
+        .size(u(size))
         .flex_none()
-        .relative()
-        .when(overlap, |pill| pill.ml(u(-5.)))
-        .rounded_full()
-        .bg(palette.background)
-        .p(u(1.))
-        .child(
-            div()
-                .size_full()
-                .rounded_full()
-                .bg(tint.opacity(0.18))
-                .border_1()
-                .border_color(tint.opacity(0.42))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(svg(visual.icon, 10.5, tint)),
-        )
-        .when(failed, |badge| {
-            badge.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .size(u(6.))
-                    .rounded_full()
-                    .bg(palette.danger)
-                    .border_1()
-                    .border_color(palette.background),
-            )
-        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(svg(visual.icon, size * 0.88, tint))
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -353,12 +330,45 @@ mod tests {
             IconName::Sparkles,
             IconName::Bell,
             IconName::Wallet,
+            IconName::PanelRight,
+            IconName::PanelRightOpen,
         ] {
             let path = icon.path();
             assert!(
                 Icons.load(&path).ok().flatten().is_some(),
                 "{path} is embedded"
             );
+        }
+    }
+
+    #[test]
+    fn resolves_real_brand_marks_for_connected_services() {
+        use super::brands::{Brand, resolve};
+
+        assert_eq!(resolve("renoa-drive"), Some(Brand::GoogleDrive));
+        assert_eq!(resolve("renoa-calendar"), Some(Brand::GoogleCalendar));
+        assert_eq!(resolve("google-gmail"), Some(Brand::Gmail));
+        assert_eq!(resolve("agentmail"), Some(Brand::AgentMail));
+        assert_eq!(resolve("exa-mcp"), Some(Brand::Exa));
+        assert_eq!(resolve("upstox-mcp"), Some(Brand::Upstox));
+        assert_eq!(resolve("groww-mcp"), Some(Brand::Groww));
+        assert_eq!(resolve("colab"), Some(Brand::Colab));
+        assert_eq!(resolve("X"), Some(Brand::X));
+        assert_eq!(resolve("github"), Some(Brand::GitHub));
+        // Ensure every brand asset decodes into an embedded GPUI Image.
+        for brand in [
+            Brand::AgentMail,
+            Brand::Colab,
+            Brand::Exa,
+            Brand::GitHub,
+            Brand::Gmail,
+            Brand::GoogleCalendar,
+            Brand::GoogleDrive,
+            Brand::Groww,
+            Brand::Upstox,
+            Brand::X,
+        ] {
+            assert!(!brand.image().bytes().is_empty());
         }
     }
 }

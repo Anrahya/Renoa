@@ -267,11 +267,10 @@ impl Chats {
         }
     }
 
-    /// Home's row at the top of the side, with how many things wait on the
-    /// owner.
+    /// Compact single-line Home row at the top of the sidebar (icon + name +
+    /// pending count badge when items wait on you).
     pub(super) fn home_row(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let waiting = self.home.read(cx).needing_you();
-        let count = waiting.unwrap_or(0);
+        let count = self.home.read(cx).needing_you().unwrap_or(0);
         let icon_tint = if count > 0 {
             palette.attention
         } else if self.on_home {
@@ -282,40 +281,28 @@ impl Chats {
         div()
             .id("home-row")
             .mx(u(8.))
-            .h(u(48.))
+            .h(u(36.))
             .relative()
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap(u(10.))
-            .px(u(10.))
-            .rounded(u(11.))
+            .gap(u(9.))
+            .px(u(9.))
+            .rounded(u(10.))
             .cursor_pointer()
             .when(self.on_home, |row| {
                 row.bg(glass::surface_fill(palette))
                     .border_1()
                     .border_color(glass::rim_strong(palette))
                     .shadow_xs()
-                    .child(glass::top_specular(11., palette))
+                    .child(glass::top_specular(10., palette))
             })
             .when(!self.on_home, |row| row.hover(|row| row.bg(palette.hover)))
             .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx)))
             .child(
                 div()
-                    .size(u(30.))
+                    .size(u(24.))
                     .flex_none()
-                    .rounded(u(9.))
-                    .bg(if count > 0 {
-                        palette.attention.opacity(0.16)
-                    } else {
-                        palette.card
-                    })
-                    .border_1()
-                    .border_color(if count > 0 {
-                        palette.attention.opacity(0.36)
-                    } else {
-                        glass::rim(palette)
-                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -325,35 +312,26 @@ impl Chats {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(u(1.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Home"))
-                    .when_some(waiting, |words, waiting| {
-                        words.child(
-                            div()
-                                .text_size(u(12.))
-                                .text_color(if waiting > 0 {
-                                    palette.attention
-                                } else {
-                                    palette.secondary
-                                })
-                                .truncate()
-                                .child(match waiting {
-                                    0 => "All caught up".to_owned(),
-                                    1 => "1 thing needs you".to_owned(),
-                                    many => format!("{many} things need you"),
-                                }),
-                        )
-                    }),
+                    .text_size(u(13.))
+                    .font_weight(if self.on_home {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if self.on_home {
+                        palette.text
+                    } else {
+                        palette.text_soft
+                    })
+                    .child("Home"),
             )
             .when(count > 0, |row| {
                 row.child(
                     div()
                         .flex_none()
-                        .min_w(u(20.))
-                        .h(u(20.))
-                        .px(u(6.))
+                        .min_w(u(18.))
+                        .h(u(18.))
+                        .px(u(5.))
                         .rounded_full()
                         .bg(palette.attention.opacity(0.18))
                         .border_1()
@@ -361,7 +339,7 @@ impl Chats {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(u(10.5))
+                        .text_size(u(10.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.attention)
                         .child(count.to_string()),

@@ -2403,7 +2403,7 @@ fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mu
 
 #[gpui_kit::test]
 fn home_command_center_quick_ask_and_sidebar_status_indicators(cx: &mut TestAppContext) {
-    use crate::{link::host::Answer, sheets::Page};
+    use crate::link::host::Answer;
 
     let (window, chats, mut asked, updates) = open(cx);
     chats.update(cx, |chats, _| chats.on_home = true);
@@ -2480,7 +2480,7 @@ fn home_command_center_quick_ask_and_sidebar_status_indicators(cx: &mut TestAppC
     cx.run_until_parked();
 
     // Command-Center Home shows agent cards, connected apps strip, Quick-Ask bar,
-    // and sidebar shows waiting-ask dot, connection status, and clickable apps pill.
+    // and slim sidebar shows the waiting-ask dot only on the agent with an open ask.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find(("home-agent", 0usize)).is_some());
@@ -2488,32 +2488,14 @@ fn home_command_center_quick_ask_and_sidebar_status_indicators(cx: &mut TestAppC
         assert!(window.try_find("home-apps").is_some());
         assert!(window.try_find("home-composer").is_some());
         assert!(window.try_find("home-send").is_some());
-        assert!(window.try_find("sidebar-status").is_some());
-        assert!(window.try_find("sidebar-apps").is_some());
         assert!(window.try_find(("agent-ask-dot", 0usize)).is_some());
         assert!(window.try_find(("agent-ask-dot", 1usize)).is_none());
 
-        // Clicking the sidebar connected-apps pill opens the Apps sheet.
-        window.click("sidebar-apps", cx);
-        window.render_frame(cx);
-        assert_eq!(
-            chats.read(cx).sheet.as_ref().map(|shown| shown.up),
-            Some(Up::Sheet(Page::Apps))
-        );
-    })
-    .expect("open Apps sheet from sidebar strip");
-    cx.run_until_parked();
-
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.press("escape", cx);
-        window.render_frame(cx);
-        assert!(chats.read(cx).sheet.is_none(), "Escape closes Apps sheet");
         // Clicking the second agent card opens its conversation.
         window.click(("home-agent", 1usize), cx);
         window.render_frame(cx);
     })
-    .expect("close Apps sheet and click Home agent card");
+    .expect("click Home agent card");
     cx.run_until_parked();
 
     chats.read_with(cx, |chats, _| {
