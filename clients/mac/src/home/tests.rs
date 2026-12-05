@@ -364,7 +364,40 @@ fn home_reads_again_once_renoa_is_back(cx: &mut TestAppContext) {
     scripted.serve(cx, heard);
     assert_eq!(
         read.into_inner().expect("read"),
-        ["/v1/host/feed", "/v1/host"],
-        "back, it reads the feed and the routines"
+        [
+            "/v1/host/feed".to_owned(),
+            "/v1/host".to_owned(),
+            format!("/v1/host/agents/{DEALS}/apps"),
+        ],
+        "back, it reads the feed, routines, and connected apps"
     );
+}
+
+#[gpui_kit::test]
+fn home_loads_and_sorts_enabled_connected_apps(cx: &mut TestAppContext) {
+    let mut scripted = Scripted::open(cx);
+    let apps_path = format!("/v1/host/agents/{DEALS}/apps");
+    scripted.serve(cx, |_, path, _| match path {
+        "/v1/host/feed" => Answer::Said(page()),
+        "/v1/host" => Answer::Said(r#"{"automations":[]}"#.to_owned()),
+        p if p == apps_path => Answer::Said(
+            serde_json::json!({
+                "apps": [
+                    {"connection": "groww-mcp", "name": "Groww", "on": true},
+                    {"connection": "disabled-app", "name": "Disabled", "on": false},
+                    {"connection": "browse", "name": null, "on": true},
+                    {"connection": "groww-mcp", "name": "Groww", "on": true}
+                ]
+            })
+            .to_string(),
+        ),
+        _ => Answer::Said("{}".to_owned()),
+    });
+    let labels: Vec<String> = scripted.home.read_with(cx, |home, _| {
+        home.connected_apps()
+            .iter()
+            .map(|app| app.label())
+            .collect()
+    });
+    assert_eq!(labels, ["Browse", "Groww"]);
 }

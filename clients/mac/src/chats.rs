@@ -87,6 +87,7 @@ pub struct Chats {
     /// Compact agent-exchange pills currently expanded in place, per `(task_id, row_index)`.
     expanded_exchanges: HashSet<(TaskId, usize)>,
     composer: Entity<TextareaState>,
+    home_composer: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     /// Whether the scroller's last row is the agent at work.
     shown_working: bool,
@@ -155,6 +156,7 @@ impl Chats {
                 .auto_grow(1, 6)
                 .submit_on_enter(true)
         });
+        let home_composer = Self::new_home_composer(window, cx);
         let home = cx.new(|cx| Home::new(commands.clone(), Vec::new(), cx));
         let _home_events = cx.subscribe_in(&home, window, Self::on_home);
         cx.observe(&home, |_, _, cx| cx.notify()).detach();
@@ -230,6 +232,7 @@ impl Chats {
             failed_shares: HashMap::new(),
             expanded_exchanges: HashSet::new(),
             composer,
+            home_composer,
             scroller,
             shown_working: false,
             opened: Instant::now(),
@@ -424,7 +427,7 @@ impl Render for Chats {
         });
         let sidebar = self.sidebar(palette, cx);
         let main_content = if self.on_home {
-            self.home_pane().into_any_element()
+            self.home_pane(palette, window, cx).into_any_element()
         } else {
             self.conversation(palette, window, cx).into_any_element()
         };

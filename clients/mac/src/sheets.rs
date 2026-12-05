@@ -231,13 +231,9 @@ pub fn section(title: impl Into<SharedString>, palette: Palette) -> Div {
 pub fn group(rows: impl IntoIterator<Item = AnyElement>, palette: Palette) -> Div {
     let rows: Vec<AnyElement> = rows.into_iter().collect();
     let last = rows.len().saturating_sub(1);
-    div()
+    crate::glass::panel(div(), 14., palette)
         .flex_none()
-        .rounded(u(14.))
-        .bg(palette.card)
-        .border_1()
-        .border_color(palette.outline)
-        .overflow_hidden()
+        .shadow_2xs()
         .flex()
         .flex_col()
         .children(rows.into_iter().enumerate().map(move |(index, row)| {

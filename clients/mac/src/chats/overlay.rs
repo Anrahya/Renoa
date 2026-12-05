@@ -422,11 +422,12 @@ impl Chats {
         let up = self.sheet.as_ref().map(|shown| shown.up);
         div()
             .flex()
-            .gap(u(2.))
+            .gap(u(3.))
             .p(u(6.))
             .border_t_1()
-            .border_color(palette.outline)
+            .border_color(crate::glass::rim(palette))
             .children(Page::ALL.map(|page| {
+                let active = up == Some(Up::Sheet(page));
                 div()
                     .id(SharedString::from(page.title()))
                     .flex_1()
@@ -435,12 +436,21 @@ impl Chats {
                     .items_center()
                     .gap(u(3.))
                     .py(u(6.))
-                    .rounded(u(8.))
+                    .rounded(u(9.))
+                    .border_1()
+                    .border_color(if active {
+                        crate::glass::rim_strong(palette)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
                     .cursor_pointer()
                     .text_color(palette.secondary)
                     .hover(|button| button.bg(palette.hover).text_color(palette.text))
-                    .when(up == Some(Up::Sheet(page)), |button| {
-                        button.bg(palette.selected).text_color(palette.text)
+                    .when(active, |button| {
+                        button
+                            .bg(crate::glass::surface_fill(palette))
+                            .text_color(palette.text)
+                            .shadow_2xs()
                     })
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.open_sheet(page, window, cx)),
@@ -453,46 +463,5 @@ impl Chats {
                             .child(page.title()),
                     )
             }))
-    }
-
-    /// The sidebar's top: the ⌘K box as a button.
-    pub(super) fn jump_button(
-        &self,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        div()
-            .id("jump")
-            .mx(u(2.))
-            .mb(u(10.))
-            .h(u(32.))
-            .px(u(10.))
-            .flex()
-            .items_center()
-            .gap(u(8.))
-            .rounded(u(9.))
-            .bg(palette.card)
-            .border_1()
-            .border_color(palette.outline)
-            .shadow_2xs()
-            .text_color(palette.secondary)
-            .cursor_pointer()
-            .hover(|button| {
-                button
-                    .border_color(palette.outline_strong)
-                    .text_color(palette.text)
-            })
-            .on_click(cx.listener(|this, _, window, cx| this.open_jump(window, cx)))
-            .child(gpui_kit::assets::IconName::Search)
-            .child(div().flex_1().child("Jump to…"))
-            .child(
-                div()
-                    .px(u(5.))
-                    .py(u(1.))
-                    .rounded(u(5.))
-                    .bg(palette.chat_agent)
-                    .text_size(u(10.5))
-                    .child(keys::shown("⌘K")),
-            )
     }
 }

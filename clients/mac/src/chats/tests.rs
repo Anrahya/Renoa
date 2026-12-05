@@ -2400,3 +2400,168 @@ fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mu
     .expect("render finished turn with visual provenance thread");
     let _ = chats;
 }
+
+#[gpui_kit::test]
+fn home_command_center_quick_ask_and_sidebar_status_indicators(cx: &mut TestAppContext) {
+    use crate::{link::host::Answer, sheets::Page};
+
+    let (window, chats, mut asked, updates) = open(cx);
+    chats.update(cx, |chats, _| chats.on_home = true);
+    let node_id = NodeId::new();
+    let main_id = Uuid::new_v4();
+    let second_id = Uuid::new_v4();
+    let mut main_agent = agent(node_id, "Renoa");
+    main_agent.target = TargetRef::new(format!("agent:{main_id}"));
+    let mut second_agent = agent(node_id, "Researcher");
+    second_agent.target = TargetRef::new(format!("agent:{second_id}"));
+    let main_task = app_chat_task_id(node_id, main_agent.target.as_str());
+    let second_task = app_chat_task_id(node_id, second_agent.target.as_str());
+
+    updates
+        .send(Update::Agents(vec![
+            second_agent.clone(),
+            main_agent.clone(),
+        ]))
+        .expect("send agents");
+    updates
+        .send(Update::Main(Some(main_id)))
+        .expect("pin main agent");
+    updates.send(Update::Linked(true)).expect("link");
+    cx.run_until_parked();
+
+    let feed_json = serde_json::json!({
+        "today": "Markets steady; 1 decision waiting.",
+        "unread": 1,
+        "seen_through": 0,
+        "items": [{
+            "id": Uuid::new_v4(),
+            "sequence": 1,
+            "kind": "ask",
+            "agent": {"id": main_id, "name": "Renoa"},
+            "title": "Renoa",
+            "body": "Review morning digest?",
+            "at_ms": 1_700_000_000_000_i64,
+            "done": false,
+            "action": "answer",
+            "subject_id": main_task.as_uuid().to_string(),
+            "urgency": "normal",
+            "choices": ["Yes", "Later"]
+        }],
+        "next_before": null
+    })
+    .to_string();
+    let apps_path = format!("/v1/host/agents/{main_id}/apps");
+    let apps_json = serde_json::json!({
+        "apps": [
+            {"connection": "groww-mcp", "name": "Groww", "on": true},
+            {"connection": "browse", "name": null, "on": true},
+            {"connection": "paused-app", "name": "Paused", "on": false}
+        ]
+    })
+    .to_string();
+
+    let serve_host = |asked: &mut mpsc::UnboundedReceiver<Command>| {
+        while let Ok(command) = asked.try_recv() {
+            if let Command::Host(call) = command {
+                let body = match call.path.as_str() {
+                    "/v1/host/feed" => feed_json.clone(),
+                    "/v1/host" => r#"{"automations":[]}"#.to_owned(),
+                    p if p == apps_path => apps_json.clone(),
+                    _ => "{}".to_owned(),
+                };
+                let _ = call.answered.send(Answer::Said(body));
+            }
+        }
+    };
+
+    serve_host(&mut asked);
+    cx.run_until_parked();
+    serve_host(&mut asked);
+    cx.run_until_parked();
+
+    // Command-Center Home shows agent cards, connected apps strip, Quick-Ask bar,
+    // and sidebar shows waiting-ask dot, connection status, and clickable apps pill.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("home-agent", 0usize)).is_some());
+        assert!(window.try_find(("home-agent", 1usize)).is_some());
+        assert!(window.try_find("home-apps").is_some());
+        assert!(window.try_find("home-composer").is_some());
+        assert!(window.try_find("home-send").is_some());
+        assert!(window.try_find("sidebar-status").is_some());
+        assert!(window.try_find("sidebar-apps").is_some());
+        assert!(window.try_find(("agent-ask-dot", 0usize)).is_some());
+        assert!(window.try_find(("agent-ask-dot", 1usize)).is_none());
+
+        // Clicking the sidebar connected-apps pill opens the Apps sheet.
+        window.click("sidebar-apps", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            chats.read(cx).sheet.as_ref().map(|shown| shown.up),
+            Some(Up::Sheet(Page::Apps))
+        );
+    })
+    .expect("open Apps sheet from sidebar strip");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(chats.read(cx).sheet.is_none(), "Escape closes Apps sheet");
+        // Clicking the second agent card opens its conversation.
+        window.click(("home-agent", 1usize), cx);
+        window.render_frame(cx);
+    })
+    .expect("close Apps sheet and click Home agent card");
+    cx.run_until_parked();
+
+    chats.read_with(cx, |chats, _| {
+        assert!(!chats.on_home, "clicking Home agent card leaves Home");
+        assert_eq!(chats.chosen_task(), Some(second_task));
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // Return to Home and send a Quick-Ask directly to the pinned main agent.
+        window.click("home-row", cx);
+        window.render_frame(cx);
+    })
+    .expect("return to Home");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(chats.read(cx).on_home);
+        chats.update(cx, |chats, cx| {
+            chats.home_composer.update(cx, |composer, cx| {
+                composer.set_value("Check today's portfolio", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("home-send", cx);
+        window.render_frame(cx);
+        assert!(!chats.read(cx).on_home);
+        assert_eq!(chats.read(cx).chosen_task(), Some(main_task));
+        assert!(chats.read(cx).home_composer.read(cx).value().is_empty());
+    })
+    .expect("send Quick-Ask from Home");
+    cx.run_until_parked();
+
+    let mut quick_sent = None;
+    while let Ok(command) = asked.try_recv() {
+        if let Command::Send {
+            task_id,
+            text,
+            steer: true,
+            ..
+        } = command
+        {
+            quick_sent = Some((task_id, text));
+        }
+    }
+    assert_eq!(
+        quick_sent,
+        Some((main_task, "Check today's portfolio".to_owned()))
+    );
+}
