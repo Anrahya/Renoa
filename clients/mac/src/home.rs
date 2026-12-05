@@ -2,17 +2,21 @@
 //! the owner was away, and what runs next, as the phone's Home shows them.
 //! Answering a question sends the answer to the agent's chat.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use gpui_kit::{Context, EventEmitter, IntoElement, Render, SharedString, Task, Window};
 use renoa_rcp_wire::{HostMethod, TaskId};
+use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
     link::{Command, host::Answer},
     sheets::{
-        Host, Loaded, Member, Page,
+        Host, Loaded, Member, Page, apps,
         routines::held::{Automation, Observation, own},
     },
     theme::Palette,
@@ -35,6 +39,29 @@ pub enum HomeEvent {
     Sheet(Page),
 }
 
+/// An enabled app/MCP connection surfaced on Home and in the sidebar status strip.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ConnectedApp {
+    pub connection: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub on: bool,
+}
+
+impl ConnectedApp {
+    /// Plain human-readable name for display and icon lookup.
+    pub fn label(&self) -> String {
+        apps::label_for(self.name.as_deref(), &self.connection)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HomeApps {
+    #[serde(default)]
+    apps: Vec<ConnectedApp>,
+}
+
 pub struct Home {
     host: Host,
     commands: mpsc::UnboundedSender<Command>,
@@ -42,6 +69,8 @@ pub struct Home {
     feed: Loaded<Held>,
     /// The routines that run next, soonest first.
     coming: Vec<Automation>,
+    /// Enabled apps connected to the owner's primary (or first) agent.
+    apps: Vec<ConnectedApp>,
     reading: bool,
     /// The run asked of each failed routine the Host has not confirmed, by
     /// its feed item: asked again, it is the same run.
@@ -76,6 +105,7 @@ impl Home {
             members,
             feed: Loaded::Waiting,
             coming: Vec::new(),
+            apps: Vec::new(),
             reading: false,
             runs: HashMap::new(),
             refused: None,
@@ -87,9 +117,47 @@ impl Home {
 
     pub fn set_members(&mut self, members: Vec<Member>, cx: &mut Context<Self>) {
         if self.members != members {
+            let prev_target = self.apps_agent();
             self.members = members;
+            if self.apps_agent() != prev_target && self.apps_agent().is_some() && self.linked {
+                self.read_apps(cx);
+            }
             cx.notify();
         }
+    }
+
+    /// Enabled apps connected to the primary agent, sorted alphabetically.
+    pub fn connected_apps(&self) -> &[ConnectedApp] {
+        &self.apps
+    }
+
+    fn apps_agent(&self) -> Option<Uuid> {
+        self.members
+            .iter()
+            .find(|member| member.primary)
+            .or_else(|| self.members.first())
+            .map(|member| member.host_id)
+    }
+
+    /// Reads the connected apps for the primary agent when members arrive
+    /// after the initial feed read.
+    fn read_apps(&mut self, cx: &mut Context<Self>) {
+        let Some(agent_id) = self.apps_agent() else {
+            return;
+        };
+        let host = self.host.clone();
+        cx.spawn(async move |this, cx| {
+            let fetched = host
+                .get::<HomeApps>(format!("/v1/host/agents/{agent_id}/apps"))
+                .await;
+            let _ = this.update(cx, |home, cx| {
+                if let Answer::Said(found) = fetched {
+                    home.apps = enabled_apps(found.apps);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Hears whether Renoa can be reached; once it can again, Home reads
@@ -119,6 +187,7 @@ impl Home {
         }
         self.reading = true;
         let host = self.host.clone();
+        let apps_agent = self.apps_agent();
         cx.spawn(async move |this, cx| {
             let first = host.get::<feed::Page>(feed::page_path(None)).await;
             let read = match first {
@@ -148,6 +217,13 @@ impl Home {
                 _ => None,
             };
             let coming = host.get::<Observation>("/v1/host".to_owned()).await;
+            let fetched_apps = match apps_agent {
+                Some(agent_id) => Some(
+                    host.get::<HomeApps>(format!("/v1/host/agents/{agent_id}/apps"))
+                        .await,
+                ),
+                None => None,
+            };
             let _ = this.update(cx, |home, cx| {
                 home.reading = false;
                 match (read, &mut home.feed) {
@@ -163,6 +239,9 @@ impl Home {
                 }
                 if let Answer::Said(observed) = coming {
                     home.coming = soonest(own(observed.automations));
+                }
+                if let Some(Answer::Said(found)) = fetched_apps {
+                    home.apps = enabled_apps(found.apps);
                 }
                 cx.notify();
             });
@@ -343,6 +422,18 @@ fn soonest(mut routines: Vec<Automation>) -> Vec<Automation> {
     routines
 }
 
+/// Enabled apps deduplicated by connection and sorted alphabetically by label.
+fn enabled_apps(apps: Vec<ConnectedApp>) -> Vec<ConnectedApp> {
+    let mut seen = HashSet::new();
+    let mut enabled: Vec<ConnectedApp> = apps
+        .into_iter()
+        .filter(|app| app.on && seen.insert(app.connection.clone()))
+        .collect();
+    enabled.sort_by_cached_key(|app| app.label().to_ascii_lowercase());
+    enabled
+}
+
+mod cards;
 mod view;
 
 impl Render for Home {

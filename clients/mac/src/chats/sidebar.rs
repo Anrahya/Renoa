@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use chrono::Local;
 use gpui_kit::{
-    Animation, AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement,
+    Animation, AnimationExt as _, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, SpringAnimation, SpringConfig,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, assets::IconName, div,
-    ease_out_quint, prelude::FluentBuilder as _,
+    ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, rgb,
 };
 use renoa_rcp_wire::{TargetSummary, TaskId};
 
@@ -16,6 +16,7 @@ use super::Chats;
 use crate::{
     chat::{Transcript, app_chat_task_id},
     face::{self, Face, Look, Mood, blink},
+    glass,
     link::host_agent,
     stamp,
     theme::Palette,
@@ -23,14 +24,9 @@ use crate::{
 
 use crate::theme::u;
 
-/// The width of the side.
-/// How far from the window's left edge the expand button sits: past macOS's
-/// traffic lights there, at the edge elsewhere.
-#[cfg(target_os = "macos")]
-const REOPEN_LEFT: f32 = 82.;
-#[cfg(not(target_os = "macos"))]
-const REOPEN_LEFT: f32 = 10.;
+mod chrome;
 
+/// The width of the side.
 const WIDTH: f32 = 264.;
 
 /// The height of an agent's row.
@@ -40,7 +36,7 @@ const ROW: f32 = 56.;
 const PIN_GAP: f32 = 13.;
 
 /// How fast the sidebar slides open or closed.
-const SLIDE: Duration = Duration::from_millis(220);
+pub(super) const SLIDE: Duration = Duration::from_millis(220);
 
 /// How the highlight moves to the open chat: a little past it and back, in
 /// about half a second.
@@ -62,6 +58,13 @@ impl Chats {
             .filter(|_| !self.on_home);
         let now = Local::now();
         let has_pin_gap = self.agents.len() > 1;
+        let online_color: Hsla = if glass::is_dark(palette) {
+            rgb(0x34c789).into()
+        } else {
+            rgb(0x1f8a65).into()
+        };
+        let home_state = self.home.read(cx);
+        let app_count = home_state.connected_apps().len();
         let rows = self.agents.iter().enumerate().flat_map(|(index, agent)| {
             let task_id = app_chat_task_id(agent.node_id, agent.target.as_str());
             let transcript = self.transcripts.get(&task_id);
@@ -69,6 +72,8 @@ impl Chats {
             let doing = transcript
                 .and_then(|transcript| transcript.doing())
                 .map(str::to_owned);
+            let waiting_ask = host_agent(agent.target.as_str())
+                .is_some_and(|host_id| home_state.ask_for_agent(host_id).is_some());
             let at = transcript
                 .and_then(|transcript| transcript.lines().iter().rev().find_map(|line| line.at_ms))
                 .map(|at_ms| SharedString::from(stamp::short(at_ms, &now)));
@@ -79,6 +84,40 @@ impl Chats {
                 Mood::Resting
             };
             let is_open = open == Some(index);
+            let presence = if waiting_ask {
+                Some((palette.attention, true))
+            } else if working {
+                Some((palette.clay, false))
+            } else if primary && self.linked {
+                Some((online_color, false))
+            } else {
+                None
+            };
+            let avatar = div()
+                .relative()
+                .flex_none()
+                .child(
+                    Face::new(look, primary, palette, u(30.))
+                        .blinking(self.blinking(task_id))
+                        .mood(mood)
+                        .alive(format!("side-{task_id}")),
+                )
+                .when_some(presence, |wrap, (dot_color, is_ask)| {
+                    let dot = div()
+                        .absolute()
+                        .bottom(u(-1.))
+                        .right(u(-1.))
+                        .size(u(if is_ask { 9. } else { 8. }))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .border_1()
+                        .border_color(palette.sidebar);
+                    if is_ask {
+                        wrap.child(dot.id(("agent-ask-dot", index)).test_support())
+                    } else {
+                        wrap.child(dot)
+                    }
+                });
             let row = div()
                 .id(("agent", index))
                 .relative()
@@ -87,14 +126,13 @@ impl Chats {
                 .items_center()
                 .gap(u(10.))
                 .px(u(10.))
-                .rounded(u(10.))
+                .rounded(u(11.))
                 .cursor_pointer()
-                .when(primary, |row| {
-                    row.border_1().border_color(palette.attention_border)
-                })
                 .when(primary && !is_open, |row| {
-                    row.bg(palette.attention_wash)
-                        .hover(|row| row.bg(palette.hover).border_color(palette.attention))
+                    row.border_1()
+                        .border_color(palette.attention_border)
+                        .bg(glass::tinted_fill(palette.attention, palette))
+                        .hover(|row| row.border_color(palette.attention))
                 })
                 .when(!primary && !is_open, |row| {
                     row.hover(|row| row.bg(palette.hover))
@@ -102,12 +140,7 @@ impl Chats {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_agent(index, window, cx)),
                 )
-                .child(
-                    Face::new(look, primary, palette, u(30.))
-                        .blinking(self.blinking(task_id))
-                        .mood(mood)
-                        .alive(format!("side-{task_id}")),
-                )
+                .child(avatar)
                 .child(
                     div()
                         .flex_1()
@@ -151,9 +184,17 @@ impl Chats {
                         .child(
                             div()
                                 .text_size(u(12.))
-                                .text_color(palette.secondary)
+                                .text_color(if waiting_ask {
+                                    palette.attention
+                                } else if working {
+                                    palette.clay
+                                } else {
+                                    palette.secondary
+                                })
                                 .truncate()
-                                .child(if working {
+                                .child(if waiting_ask {
+                                    SharedString::from("Waiting on you")
+                                } else if working {
                                     doing
                                         .map(SharedString::from)
                                         .unwrap_or_else(|| SharedString::from("Working on it…"))
@@ -201,6 +242,11 @@ impl Chats {
                         },
                     ))
                 });
+        let sidebar_bg = linear_gradient(
+            180.,
+            linear_color_stop(palette.sidebar, 0.),
+            linear_color_stop(palette.background, 1.),
+        );
         let panel = div()
             .w(u(WIDTH))
             .h_full()
@@ -210,9 +256,9 @@ impl Chats {
             .flex_col()
             // Room for the sidebar button, beside macOS's traffic lights.
             .pt(u(44.))
-            .bg(palette.sidebar)
+            .bg(sidebar_bg)
             .border_r_1()
-            .border_color(palette.outline)
+            .border_color(glass::rim(palette))
             .when(self.sidebar_open, |panel| {
                 panel.child(
                     div()
@@ -236,18 +282,19 @@ impl Chats {
                 )
             })
             .child(div().px(u(8.)).child(self.jump_button(palette, cx)))
-            .child(div().pt(u(8.)).child(self.home_row(palette, cx)))
+            .child(div().pt(u(4.)).child(self.home_row(palette, cx)))
             .child(
                 div()
                     .px(u(18.))
-                    .pt(u(10.))
+                    .pt(u(12.))
                     .pb(u(6.))
-                    .text_size(u(11.))
+                    .text_size(u(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.secondary)
-                    .child("Agents"),
+                    .child("AGENTS"),
             )
             .child(list)
+            .child(self.status_strip(app_count, online_color, palette, cx))
             .child(self.sheet_buttons(palette, cx));
         let shell = div().h_full().flex_none().overflow_hidden().child(panel);
         let open = self.sidebar_open;
@@ -266,44 +313,6 @@ impl Chats {
                 },
             )
             .into_any_element()
-    }
-
-    /// Floating expand button, beside macOS's traffic lights, while the sidebar is collapsed.
-    pub(super) fn reopen_sidebar(
-        &self,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let button = div()
-            .id("toggle-sidebar")
-            .absolute()
-            .top(u(9.))
-            .left(u(REOPEN_LEFT))
-            .size(u(28.))
-            .rounded(u(8.))
-            .bg(palette.frosted)
-            .border_1()
-            .border_color(palette.outline)
-            .shadow_2xs()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(palette.secondary)
-            .cursor_pointer()
-            .hover(|button| {
-                button
-                    .bg(palette.selected)
-                    .border_color(palette.outline_strong)
-                    .text_color(palette.text)
-            })
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
-            .child(IconName::PanelLeftOpen)
-            .test_support();
-        button.with_animation(
-            ("reopen-sidebar", self.sidebar_toggled),
-            Animation::new(SLIDE).with_easing(ease_out_quint()),
-            |button, t| button.opacity(t),
-        )
     }
 
     /// What a chat's row says under its name: the last thing said, or
@@ -363,7 +372,7 @@ impl Chats {
     }
 }
 
-/// The open chat's highlight, behind the row at `index`.
+/// The open chat's Liquid Glass highlight pill, behind the row at `index`.
 fn highlight(index: usize, has_pin_gap: bool, palette: Palette) -> impl IntoElement {
     let gap = if index > 0 && has_pin_gap {
         PIN_GAP
@@ -371,13 +380,13 @@ fn highlight(index: usize, has_pin_gap: bool, palette: Palette) -> impl IntoElem
         0.
     };
     let top = u(f32::from(u16::try_from(index).unwrap_or(u16::MAX)) * ROW + gap);
-    div()
+    glass::panel(div(), 11., palette)
         .absolute()
         .left_0()
         .right_0()
         .h(u(ROW))
-        .rounded(u(10.))
-        .bg(palette.selected)
+        .border_color(glass::rim_strong(palette))
+        .shadow_xs()
         .with_spring(
             "highlight",
             SpringAnimation::new(SPRING).to(top),

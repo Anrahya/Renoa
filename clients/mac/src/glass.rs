@@ -37,13 +37,13 @@ pub(crate) fn surface_fill(palette: Palette) -> gpui_kit::Background {
         linear_gradient(
             180.,
             linear_color_stop(palette.surface_raised.opacity(0.86), 0.),
-            linear_color_stop(palette.card.opacity(0.94), 1.),
+            linear_color_stop(palette.frosted, 1.),
         )
     } else {
         linear_gradient(
             180.,
-            linear_color_stop(palette.composer.opacity(0.95), 0.),
-            linear_color_stop(rgba(0xf4f6f1eb), 1.),
+            linear_color_stop(palette.composer.opacity(0.96), 0.),
+            linear_color_stop(palette.frosted, 1.),
         )
     }
 }

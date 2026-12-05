@@ -1,9 +1,9 @@
 //! The chat composer: message input, send button, and stop control for an active turn.
 
 use gpui_kit::{
-    ClickEvent, Context, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathBuilder, PathStyle, StatefulInteractiveElement as _, StrokeOptions, Styled as _,
-    TestSupportExt as _, Window, canvas, component::input::Textarea, div, point,
+    ClickEvent, Context, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathBuilder, PathStyle, StatefulInteractiveElement as _, StrokeOptions,
+    Styled as _, TestSupportExt as _, Window, canvas, component::input::Textarea, div, point,
     prelude::FluentBuilder as _,
 };
 use lyon_tessellation::{LineCap, LineJoin};
@@ -420,32 +420,35 @@ fn send_button(sendable: bool, palette: Palette, cx: &Context<Chats>) -> impl In
                 )
         })
         .test_support()
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    let rem = window.rem_size();
-                    let at = |x: f32, y: f32| {
-                        point(
-                            bounds.origin.x + u(x).to_pixels(rem),
-                            bounds.origin.y + u(y).to_pixels(rem),
-                        )
-                    };
-                    let style = StrokeOptions::default()
-                        .with_line_width(f32::from(u(1.85).to_pixels(rem)))
-                        .with_line_cap(LineCap::Round)
-                        .with_line_join(LineJoin::Round);
-                    let mut up = PathBuilder::fill().with_style(PathStyle::Stroke(style));
-                    up.move_to(at(7., 11.25));
-                    up.line_to(at(7., 2.75));
-                    up.move_to(at(3., 6.75));
-                    up.line_to(at(7., 2.75));
-                    up.line_to(at(11., 6.75));
-                    if let Ok(path) = up.build() {
-                        window.paint_path(path, arrow);
-                    }
-                },
-            )
-            .size(u(14.)),
-        )
+        .child(send_arrow(arrow))
+}
+
+/// Crisp vector upward send arrow painted on the GPU.
+pub(super) fn send_arrow(arrow: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let rem = window.rem_size();
+            let at = |x: f32, y: f32| {
+                point(
+                    bounds.origin.x + u(x).to_pixels(rem),
+                    bounds.origin.y + u(y).to_pixels(rem),
+                )
+            };
+            let style = StrokeOptions::default()
+                .with_line_width(f32::from(u(1.85).to_pixels(rem)))
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round);
+            let mut up = PathBuilder::fill().with_style(PathStyle::Stroke(style));
+            up.move_to(at(7., 11.25));
+            up.line_to(at(7., 2.75));
+            up.move_to(at(3., 6.75));
+            up.line_to(at(7., 2.75));
+            up.line_to(at(11., 6.75));
+            if let Ok(path) = up.build() {
+                window.paint_path(path, arrow);
+            }
+        },
+    )
+    .size(u(14.))
 }

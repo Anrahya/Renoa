@@ -151,11 +151,9 @@ fn segment(text: &str) -> String {
 /// What an app is called, in plain words: its plugin's name, else its
 /// connection's, without the word mcp and with spaces for dashes, such as
 /// Exa for exa-mcp.
-pub(super) fn label(app: &AgentApp) -> String {
-    let words: Vec<&str> = app
-        .name
-        .as_deref()
-        .unwrap_or(&app.connection)
+pub(crate) fn label_for(name: Option<&str>, connection: &str) -> String {
+    let words: Vec<&str> = name
+        .unwrap_or(connection)
         .split(['-', '_', '.', ' '])
         .filter(|word| !word.is_empty() && !word.eq_ignore_ascii_case("mcp"))
         .collect();
@@ -163,8 +161,12 @@ pub(super) fn label(app: &AgentApp) -> String {
     let mut chars = joined.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => app.connection.clone(),
+        None => connection.to_owned(),
     }
+}
+
+pub(super) fn label(app: &AgentApp) -> String {
+    label_for(app.name.as_deref(), &app.connection)
 }
 
 /// Where an app lives, as a person reads an address: its host name.

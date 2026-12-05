@@ -8,9 +8,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use super::{Home, HomeEvent, feed::Item, feed::Kind};
+use super::{Home, HomeEvent, cards, feed::Item, feed::Kind};
 use crate::{
     face::Face,
+    glass, icons,
     sheets::{Loaded, Page, group, pill, schedule, section},
     stamp,
     theme::Palette,
@@ -27,22 +28,20 @@ pub(super) fn render(home: &Home, palette: Palette, cx: &mut Context<Home>) -> i
         .w_full()
         .max_w(u(COLUMN))
         .px(u(32.))
-        .pt(u(48.))
-        .pb(u(32.))
+        .pt(u(40.))
+        .pb(u(28.))
         .flex()
         .flex_col()
-        .gap(u(26.));
+        .gap(u(22.));
+    let has_agents = !home.members.is_empty();
+    let has_apps = !home.apps.is_empty();
     let column = match &home.feed {
         Loaded::Ready(held) => {
             let asks = held.asks();
             let notes = held.notes();
             let quiet = asks.is_empty() && notes.is_empty();
             column
-                .child(top(
-                    &now.format("%A, %-d %B").to_string(),
-                    &held.today,
-                    palette,
-                ))
+                .child(cards::hero(&now, &held.today, palette))
                 .when_some(home.refused.clone(), |column, refused| {
                     column.child(
                         div()
@@ -54,26 +53,50 @@ pub(super) fn render(home: &Home, palette: Palette, cx: &mut Context<Home>) -> i
                 .when(!asks.is_empty(), |column| {
                     column.child(needs_you(home, &asks, palette, cx))
                 })
+                .when(has_agents, |column| {
+                    column.child(cards::agents(home, palette, cx))
+                })
+                .when(has_apps, |column| {
+                    column.child(cards::connected_apps(home, palette, cx))
+                })
                 .when(!notes.is_empty(), |column| {
                     column.child(away(home, &notes, palette, cx))
                 })
-                .when(quiet, |column| {
+                .when(quiet && !has_agents && !has_apps, |column| {
                     column.child(
                         div()
                             .text_color(palette.secondary)
                             .child("Nothing new. Your agents leave notes and questions here."),
                     )
                 })
+                .when(quiet && (has_agents || has_apps), |column| {
+                    column.child(
+                        div()
+                            .text_size(u(12.))
+                            .text_color(palette.secondary)
+                            .child("All caught up — no pending notes or questions."),
+                    )
+                })
         }
         Loaded::Waiting => column
-            .child(top(&now.format("%A, %-d %B").to_string(), "", palette))
+            .child(cards::hero(&now, "", palette))
+            .when(has_agents, |column| {
+                column.child(cards::agents(home, palette, cx))
+            })
+            .when(has_apps, |column| {
+                column.child(cards::connected_apps(home, palette, cx))
+            })
             .child(
                 div()
+                    .text_size(u(12.5))
                     .text_color(palette.secondary)
                     .child("Reading your day…"),
             ),
         Loaded::Unread => column
-            .child(top(&now.format("%A, %-d %B").to_string(), "", palette))
+            .child(cards::hero(&now, "", palette))
+            .when(has_agents, |column| {
+                column.child(cards::agents(home, palette, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -97,30 +120,6 @@ pub(super) fn render(home: &Home, palette: Palette, cx: &mut Context<Home>) -> i
         .flex()
         .justify_center()
         .child(column)
-}
-
-fn top(date: &str, today: &str, palette: Palette) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(u(6.))
-        .child(
-            div()
-                .text_size(u(12.))
-                .text_color(palette.secondary)
-                .child(date.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(u(20.))
-                .line_height(u(28.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(if today.is_empty() {
-                    "Here's your day.".to_owned()
-                } else {
-                    today.to_owned()
-                }),
-        )
 }
 
 /// A small face for an item's agent: its own, or a plain one for an agent
@@ -172,15 +171,18 @@ fn needs_you(
             .into_any_element()
         });
         div()
+            .relative()
+            .overflow_hidden()
             .p(u(15.))
-            .rounded(u(16.))
-            .bg(palette.attention_wash)
+            .rounded(u(18.))
+            .bg(glass::tinted_fill(palette.attention, palette))
             .border_1()
             .border_color(palette.attention_border)
-            .shadow_2xs()
+            .shadow_md()
             .flex()
             .flex_col()
             .gap(u(10.))
+            .child(glass::top_specular(18., palette))
             .child(
                 div()
                     .flex()
@@ -232,12 +234,22 @@ fn needs_you(
         .gap(u(8.))
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap(u(6.))
                 .text_size(u(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.attention)
+                .child(icons::svg(IconName::Sparkles, 12., palette.attention))
                 .child("NEEDS YOU"),
         )
-        .child(div().grid().grid_cols(2).gap(u(12.)).children(cards))
+        .child(
+            div()
+                .grid()
+                .grid_cols(if asks.len() == 1 { 1 } else { 2 })
+                .gap(u(12.))
+                .children(cards),
+        )
 }
 
 fn away(
