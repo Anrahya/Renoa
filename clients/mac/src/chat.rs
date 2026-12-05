@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use self::exchange::parse_message_agent_args;
 pub use self::exchange::{AgentExchange, ExchangeKind, ExchangeTurn};
 use self::trace::{AUTOMATIONS_SURFACE, LiveDraft, parse_automation_submission};
-pub use self::trace::{WorkStep, format_duration, trace_summary_label};
+pub use self::trace::{WorkStep, trace_summary_label, unique_tool_medallions};
 
 /// Who said a line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,7 +273,7 @@ impl Transcript {
                                 self.speaking_until =
                                     Some(Instant::now() + Duration::from_millis(ms));
                             }
-                            let trace = self.take_tool_trace(*command_id);
+                            let trace = self.take_turn_trace(*command_id);
                             self.say_with_trace(Speaker::Agent, text, false, at_ms, fresh, trace);
                             self.last_agent_line
                                 .insert(*command_id, self.lines.len() - 1);
@@ -313,7 +313,7 @@ impl Transcript {
                                 });
                                 changed = merge_range(changed, line_idx..line_idx + 1);
                             } else {
-                                let trace = self.take_tool_trace(*command_id);
+                                let trace = self.take_turn_trace(*command_id);
                                 self.say_with_trace(
                                     Speaker::Agent,
                                     notice,
@@ -326,7 +326,7 @@ impl Transcript {
                         } else if request_line.is_none() {
                             self.restore_folded_note_if_unanswered(*command_id, at_ms, fresh);
                         } else {
-                            let _ = self.take_tool_trace(*command_id);
+                            let _ = self.take_turn_trace(*command_id);
                         }
                     }
                     ExecutionEventKind::ToolStarted {

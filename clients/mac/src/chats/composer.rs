@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     chat::Transcript,
+    glass,
     link::{Command, StopOutcome, StopProblem},
     theme::{Palette, u},
 };
@@ -80,18 +81,20 @@ impl Chats {
                     .pr(u(7.))
                     .py(u(7.))
                     .rounded(u(23.))
-                    .bg(palette.composer)
+                    .overflow_hidden()
+                    .bg(glass::surface_fill(palette))
                     .border_1()
                     .border_color(if dictate_listening {
                         palette.clay.opacity(0.55)
                     } else if dictate_active {
                         palette.clay.opacity(0.35)
                     } else if focused {
-                        palette.outline_strong
+                        glass::rim_strong(palette)
                     } else {
-                        palette.outline
+                        glass::rim(palette)
                     })
-                    .shadow_md()
+                    .shadow_lg()
+                    .child(glass::top_specular(22., palette))
                     .when(dictate_active, |bar| {
                         bar.child(
                             canvas(

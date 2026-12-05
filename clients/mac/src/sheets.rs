@@ -342,23 +342,7 @@ pub fn not_ready<T>(
     }
 }
 
-/// A tile with the first letter of an app's name, where the app has no mark
-/// of its own.
+/// A luminous Liquid-Glass vector badge for an app or MCP connection.
 pub fn mark(name: &str, palette: Palette) -> Div {
-    let letter = name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map_or_else(|| "·".to_owned(), |c| c.to_uppercase().collect());
-    div()
-        .size(u(30.))
-        .flex_none()
-        .rounded(u(8.))
-        .bg(palette.chat_agent)
-        .border_1()
-        .border_color(palette.outline)
-        .flex()
-        .items_center()
-        .justify_center()
-        .font_weight(FontWeight::BOLD)
-        .child(letter)
+    crate::icons::service_badge(name, 34., palette)
 }

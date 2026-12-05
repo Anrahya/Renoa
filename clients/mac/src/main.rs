@@ -7,6 +7,7 @@ mod chats;
 mod device;
 mod dictation;
 mod face;
+mod glass;
 mod home;
 mod icons;
 mod key;
