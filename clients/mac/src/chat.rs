@@ -14,59 +14,10 @@ pub use renoa_rcp_wire::app_chat_task_id;
 use renoa_rcp_wire::{TaskEvent, TaskEventKind};
 use serde::{Deserialize, Serialize};
 
-/// What kind of agent-to-agent exchange a compact pill represents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExchangeKind {
-    /// This chat's agent sent a message to `peer` via `message_agent`.
-    Sent,
-    /// `peer` sent a request to this chat's agent; responses on that command
-    /// fold into [`AgentExchange::replies`] so the main chat stays quiet.
-    Received,
-    /// `peer` replied to an earlier message from this chat's agent.
-    Replied,
-    /// `peer` could not answer an earlier message from this chat's agent.
-    Failed,
-}
-
-/// One folded reply turn inside an [`AgentExchange`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExchangeTurn {
-    pub text: String,
-    pub failed: bool,
-}
-
-/// Compact summary and expandable thread of an agent-to-agent exchange.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentExchange {
-    pub peer: String,
-    pub kind: ExchangeKind,
-    pub replies: Vec<ExchangeTurn>,
-}
-
-impl AgentExchange {
-    /// Short one-line label for the collapsed pill.
-    pub fn pill_label(&self, self_name: &str) -> String {
-        let self_name = self_name.trim();
-        match self.kind {
-            ExchangeKind::Sent => {
-                if self_name.is_empty() {
-                    format!("Messaged {}", self.peer)
-                } else {
-                    format!("{self_name} messaged {}", self.peer)
-                }
-            }
-            ExchangeKind::Received => {
-                if self_name.is_empty() {
-                    format!("{} messaged", self.peer)
-                } else {
-                    format!("{} messaged {self_name}", self.peer)
-                }
-            }
-            ExchangeKind::Replied => format!("{} replied", self.peer),
-            ExchangeKind::Failed => format!("{} couldn't answer", self.peer),
-        }
-    }
-}
+use self::exchange::parse_message_agent_args;
+pub use self::exchange::{AgentExchange, ExchangeKind, ExchangeTurn};
+use self::trace::{AUTOMATIONS_SURFACE, LiveDraft, parse_automation_submission};
+pub use self::trace::{WorkStep, WorkStepKind, format_duration, trace_summary_label};
 
 /// Who said a line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +27,10 @@ pub enum Speaker {
     Agent,
     /// A compact, expandable agent-to-agent exchange pill.
     AgentExchange(AgentExchange),
+    /// A scheduled routine or internal follow-up trigger submitted by the node's automation surface.
+    SystemRun {
+        title: String,
+    },
 }
 
 impl Speaker {
@@ -104,6 +59,9 @@ pub struct Line {
     /// When it was said, in Unix milliseconds. An owner's line has no time of
     /// its own: it takes the time the agent began answering it.
     pub at_ms: Option<i64>,
+    /// Chronological tool calls and folded interim notes from the turn that produced this line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace: Vec<WorkStep>,
 }
 
 /// How long after it was said a line still counts as new: a replay of older
@@ -129,6 +87,17 @@ pub struct Transcript {
     request_lines: HashMap<CommandId, usize>,
     /// In-flight `message_agent` tool calls awaiting a non-error `ToolFinished`.
     pending_sends: HashMap<(CommandId, String), (String, String)>,
+    /// In-flight work trace steps (tool calls + folded interim notes) per command.
+    active_traces: HashMap<CommandId, Vec<WorkStep>>,
+    /// Maps `(command_id, call_id)` to the open tool step's index in `active_traces`.
+    open_tools: HashMap<(CommandId, String), usize>,
+    /// Index of the most recent `Speaker::Agent` line emitted by each command so a
+    /// following tool call on the same command folds that interim narration into the trace.
+    last_agent_line: HashMap<CommandId, usize>,
+    /// Number of recorded `AssistantMessage` events per command (for live draft indexing).
+    recorded_counts: HashMap<CommandId, usize>,
+    /// Ephemeral live reply text currently streaming over `LiveActivity::TextDelta`.
+    draft: Option<LiveDraft>,
     /// Until when the avatar should animate live talking lip-sync.
     speaking_until: Option<Instant>,
 }
@@ -231,6 +200,9 @@ impl Transcript {
                         self.request_lines
                             .insert(command.command_id, self.lines.len() - 1);
                     }
+                } else if !quiet && command.surface.as_str() == AUTOMATIONS_SURFACE {
+                    let (title, body) = parse_automation_submission(text);
+                    self.say(Speaker::SystemRun { title }, &body, false, None, true);
                 } else if !quiet && author.is_principal() {
                     // A quiet command is not the owner speaking.
                     self.say(Speaker::Owner, text, false, None, true);
@@ -271,6 +243,16 @@ impl Transcript {
                     ExecutionEventKind::AssistantMessage { text } => {
                         self.active_command = Some(*command_id);
                         self.doing = None;
+                        let count = self.recorded_counts.entry(*command_id).or_insert(0);
+                        let recorded_idx = *count;
+                        *count += 1;
+                        if self
+                            .draft
+                            .as_ref()
+                            .is_some_and(|d| d.command_id == *command_id && d.index <= recorded_idx)
+                        {
+                            self.draft = None;
+                        }
                         if let Some(&line_idx) = self.request_lines.get(command_id) {
                             let trimmed = text.trim();
                             if !trimmed.is_empty()
@@ -285,24 +267,38 @@ impl Transcript {
                                 });
                                 changed = merge_range(changed, line_idx..line_idx + 1);
                             }
-                        } else {
-                            if fresh && !text.trim().is_empty() {
+                        } else if !text.trim().is_empty() {
+                            if fresh {
                                 let ms = (1_800 + text.len() as u64 * 22).min(5_500);
                                 self.speaking_until =
                                     Some(Instant::now() + Duration::from_millis(ms));
                             }
-                            self.say(Speaker::Agent, text, false, at_ms, fresh);
+                            let trace = self.take_trace(*command_id);
+                            self.say_with_trace(Speaker::Agent, text, false, at_ms, fresh, trace);
+                            self.last_agent_line
+                                .insert(*command_id, self.lines.len() - 1);
                         }
                     }
                     ExecutionEventKind::ExecutionTerminated { terminal } => {
                         self.terminated.insert(*command_id);
                         self.pending_sends.retain(|(cmd, _), _| cmd != command_id);
+                        self.last_agent_line.remove(command_id);
+                        self.recorded_counts.remove(command_id);
+                        if self
+                            .draft
+                            .as_ref()
+                            .is_some_and(|d| d.command_id == *command_id)
+                        {
+                            self.draft = None;
+                        }
                         let request_line = self.request_lines.remove(command_id);
                         if self.active_command == Some(*command_id) {
                             self.active_command = None;
                         }
                         self.working = false;
                         self.doing = None;
+                        let failed_turn = matches!(terminal, ExecutionTerminal::Failed { .. });
+                        self.close_open_tools(*command_id, failed_turn, event.recorded_at_ms);
                         if let ExecutionTerminal::Failed { error } = terminal {
                             let notice = failure_text(error);
                             if let Some(line_idx) = request_line
@@ -317,8 +313,20 @@ impl Transcript {
                                 });
                                 changed = merge_range(changed, line_idx..line_idx + 1);
                             } else {
-                                self.say(Speaker::Agent, notice, true, at_ms, fresh);
+                                let trace = self.take_trace(*command_id);
+                                self.say_with_trace(
+                                    Speaker::Agent,
+                                    notice,
+                                    true,
+                                    at_ms,
+                                    fresh,
+                                    trace,
+                                );
                             }
+                        } else if request_line.is_none() {
+                            self.restore_folded_note_if_unanswered(*command_id, at_ms, fresh);
+                        } else {
+                            let _ = self.take_trace(*command_id);
                         }
                     }
                     ExecutionEventKind::ToolStarted {
@@ -330,30 +338,50 @@ impl Transcript {
                         self.working = true;
                         self.active_command = Some(*command_id);
                         self.doing = activity.as_deref().and_then(normalize_activity);
-                        if name == "message_agent"
-                            && let Some((to, body)) = parse_message_agent_args(arguments)
-                        {
-                            self.pending_sends
-                                .insert((*command_id, call_id.clone()), (to, body));
+                        if name == "message_agent" {
+                            if let Some((to, body)) = parse_message_agent_args(arguments) {
+                                self.pending_sends
+                                    .insert((*command_id, call_id.clone()), (to, body));
+                            }
+                        } else if !self.request_lines.contains_key(command_id) {
+                            self.record_tool_start(
+                                *command_id,
+                                call_id,
+                                name,
+                                arguments,
+                                activity.as_deref(),
+                                event.recorded_at_ms,
+                            );
                         }
                     }
                     ExecutionEventKind::ToolFinished {
-                        call_id, is_error, ..
+                        call_id,
+                        output,
+                        is_error,
                     } => {
                         if let Some((to, body)) =
                             self.pending_sends.remove(&(*command_id, call_id.clone()))
-                            && !*is_error
                         {
-                            self.say(
-                                Speaker::AgentExchange(AgentExchange {
-                                    peer: to,
-                                    kind: ExchangeKind::Sent,
-                                    replies: Vec::new(),
-                                }),
-                                &body,
-                                false,
-                                at_ms,
-                                fresh,
+                            if !*is_error {
+                                self.say(
+                                    Speaker::AgentExchange(AgentExchange {
+                                        peer: to,
+                                        kind: ExchangeKind::Sent,
+                                        replies: Vec::new(),
+                                    }),
+                                    &body,
+                                    false,
+                                    at_ms,
+                                    fresh,
+                                );
+                            }
+                        } else if !self.request_lines.contains_key(command_id) {
+                            self.record_tool_finish(
+                                *command_id,
+                                call_id,
+                                output,
+                                *is_error,
+                                event.recorded_at_ms,
                             );
                         }
                     }
@@ -363,50 +391,46 @@ impl Transcript {
         }
     }
 
-    /// Applies one ephemeral live activity frame, returning whether `doing` changed.
+    /// Applies one ephemeral live activity frame, returning whether visible live state changed.
     pub fn apply_live(&mut self, command_id: CommandId, activity: &LiveActivity) -> bool {
-        if self.terminated.contains(&command_id)
-            || self
-                .latest_command
-                .is_some_and(|latest| latest != command_id)
-        {
-            return false;
-        }
-        match activity {
-            LiveActivity::Activity { text } => {
-                let next = normalize_activity(text);
-                if next == self.doing {
-                    return false;
-                }
-                self.doing = next;
-                true
-            }
-            LiveActivity::TextReset => self.doing.take().is_some(),
-            LiveActivity::TextDelta { .. } => {
-                if !self.request_lines.contains_key(&command_id) {
-                    self.speaking_until = Some(Instant::now() + Duration::from_millis(1_400));
-                }
-                false
-            }
-        }
+        self.apply_live_frame(command_id, activity)
     }
 
     /// Clears transient live activity after the coordinator link drops.
     pub fn clear_live(&mut self) {
         self.doing = None;
+        self.draft = None;
         self.speaking_until = None;
     }
 
-    /// Adds a line, unless it says nothing. An agent exchange pill always
-    /// shows: its label says something even when its text is empty.
+    /// Adds a line, unless it says nothing. An agent exchange or system-run
+    /// chip always shows: its label says something even when its text is empty.
     fn say(&mut self, speaker: Speaker, text: &str, failed: bool, at_ms: Option<i64>, fresh: bool) {
+        self.say_with_trace(speaker, text, failed, at_ms, fresh, Vec::new());
+    }
+
+    fn say_with_trace(
+        &mut self,
+        speaker: Speaker,
+        text: &str,
+        failed: bool,
+        at_ms: Option<i64>,
+        fresh: bool,
+        trace: Vec<WorkStep>,
+    ) {
         let text = text.trim();
-        if !text.is_empty() || matches!(speaker, Speaker::AgentExchange(_)) {
+        if !text.is_empty()
+            || matches!(
+                speaker,
+                Speaker::AgentExchange(_) | Speaker::SystemRun { .. }
+            )
+        {
             self.lines.push(Line {
                 speaker,
                 text: text.to_owned(),
                 failed,
                 at_ms,
+                trace,
             });
             self.arrived.push(fresh.then(Instant::now));
         }
@@ -420,19 +444,6 @@ fn merge_range(existing: Option<Range<usize>>, added: Range<usize>) -> Option<Ra
     })
 }
 
-fn parse_message_agent_args(arguments: &serde_json::Value) -> Option<(String, String)> {
-    let to = arguments.get("to")?.as_str()?.trim();
-    if to.is_empty() {
-        return None;
-    }
-    let text = arguments
-        .get("text")
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .trim();
-    Some((to.to_owned(), text.to_owned()))
-}
-
 /// What a failed turn shows: only a notice the model adapter words for people
 /// (`adapters/model-provider-node`, `conciseMessage`) reaches the owner; any
 /// other failure is plumbing and shows as a plain apology.
@@ -444,6 +455,9 @@ fn failure_text(error: &str) -> &str {
     }
 }
 
+mod exchange;
+mod live;
 mod snapshot;
 #[cfg(test)]
 mod tests;
+mod trace;

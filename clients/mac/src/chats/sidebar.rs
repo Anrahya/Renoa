@@ -312,7 +312,10 @@ impl Chats {
         self.transcripts
             .get(&task_id)
             .and_then(|transcript| transcript.lines().last())
-            .map(|line| line.text.clone().into())
+            .map(|line| match &line.speaker {
+                crate::chat::Speaker::SystemRun { title } => title.clone().into(),
+                _ => line.text.clone().into(),
+            })
             .or_else(|| self.purposes.get(&task_id).cloned())
             .unwrap_or_default()
     }

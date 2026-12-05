@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     cache::ChatCache,
-    chat::{Line, Transcript, app_chat_task_id},
+    chat::{Line, Transcript, WorkStep, app_chat_task_id},
     face::Look,
     home::Home,
     link::{Command, Update, host_agent},
@@ -40,9 +40,13 @@ struct Row {
     live: bool,
     /// What the agent is doing while working (`None` when `line.is_some()` or unknown).
     doing: Option<String>,
+    /// In-flight tool/note steps shown live while working.
+    live_steps: Vec<WorkStep>,
+    /// Ephemeral live reply text currently streaming while working.
+    streaming_text: Option<String>,
     /// Shared-file links in this row whose one-time link request failed.
     failed_shares: BTreeSet<Uuid>,
-    /// Whether this row's compact agent-exchange pill is expanded to show the thread.
+    /// Whether this row's compact pill (exchange, work trace, or system run) is expanded.
     expanded: bool,
 }
 
@@ -153,6 +157,7 @@ impl Chats {
         });
         let home = cx.new(|cx| Home::new(commands.clone(), Vec::new(), cx));
         let _home_events = cx.subscribe_in(&home, window, Self::on_home);
+        cx.observe(&home, |_, _, cx| cx.notify()).detach();
         // The keys reach the chats through whatever has focus inside them,
         // so something must from the start: Home, which shows first.
         let home_focus = cx.focus_handle();
@@ -361,10 +366,14 @@ impl Chats {
         let transcript = self.transcript();
         let lines = transcript.map_or(&[][..], Transcript::lines);
         let line = lines.get(index).cloned();
-        let doing = if line.is_none() {
-            transcript.and_then(|transcript| transcript.doing().map(str::to_owned))
+        let (doing, live_steps, streaming_text) = if line.is_none() {
+            (
+                transcript.and_then(|t| t.doing().map(str::to_owned)),
+                transcript.map_or_else(Vec::new, |t| t.live_steps().to_vec()),
+                transcript.and_then(|t| t.streaming_text().map(str::to_owned)),
+            )
         } else {
-            None
+            (None, Vec::new(), None)
         };
         let failed_shares = self
             .chosen_task()
@@ -382,12 +391,14 @@ impl Chats {
                 .cloned(),
             live: transcript.is_some_and(|transcript| transcript.coming_in(index)),
             doing,
+            live_steps,
+            streaming_text,
             failed_shares,
             expanded,
         }
     }
 
-    /// Toggles an agent-exchange pill open or closed and remeasures its row.
+    /// Toggles an expandable row pill (exchange, work trace, or scheduled run) and remeasures it.
     pub(super) fn toggle_exchange(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(task_id) = self.chosen_task() else {
             return;
@@ -400,22 +411,6 @@ impl Chats {
             scroller.remeasure_items(index..index + 1, cx)
         });
         cx.notify();
-    }
-
-    /// Tells the scroller what changed: rows after the old working row are
-    /// new, and the working row itself became a line or went away.
-    fn show_rows(&mut self, cx: &mut Context<Self>) {
-        let rows = self.rows();
-        let working = self.transcript().is_some_and(Transcript::working);
-        let shown_working = std::mem::replace(&mut self.shown_working, working);
-        self.scroller.update(cx, |scroller, cx| {
-            let shown = scroller.item_count();
-            // A transcript only grows, so the rows never fall below those settled.
-            let settled = shown - usize::from(shown_working);
-            if (rows, working) != (shown, shown_working) {
-                scroller.splice(settled..shown, rows - settled, cx);
-            }
-        });
     }
 }
 

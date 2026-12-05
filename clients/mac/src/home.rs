@@ -181,10 +181,21 @@ impl Home {
         self.members.iter().find(|member| member.host_id == agent)
     }
 
+    /// The newest unanswered question waiting on the owner from `host_agent`.
+    pub fn ask_for_agent(&self, host_agent: Uuid) -> Option<feed::Item> {
+        let Loaded::Ready(held) = &self.feed else {
+            return None;
+        };
+        held.asks()
+            .into_iter()
+            .find(|item| item.agent.id == host_agent)
+            .cloned()
+    }
+
     /// Sends `choice` to the asking agent's chat, naming the question when it
     /// was asked in another conversation, which is then put away. The
     /// question hides at once and shows again if Renoa refuses the answer.
-    fn answer(&mut self, id: Uuid, choice: String, cx: &mut Context<Self>) {
+    pub fn answer(&mut self, id: Uuid, choice: String, cx: &mut Context<Self>) {
         let Some(ask) = self.held().and_then(|held| held.item(id)).cloned() else {
             return;
         };
@@ -248,7 +259,7 @@ impl Home {
         .detach();
     }
 
-    fn dismiss(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub fn dismiss(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let Some(held) = self.held() else {
             return;
         };
