@@ -369,7 +369,7 @@ impl Chats {
         let (doing, live_steps, streaming_text) = if line.is_none() {
             (
                 transcript.and_then(|t| t.doing().map(str::to_owned)),
-                transcript.map_or_else(Vec::new, |t| t.live_steps().to_vec()),
+                transcript.map_or_else(Vec::new, Transcript::live_steps),
                 transcript.and_then(|t| t.streaming_text().map(str::to_owned)),
             )
         } else {

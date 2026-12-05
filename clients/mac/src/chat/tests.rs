@@ -755,21 +755,20 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
             1_300,
             ExecutionEventKind::ToolStarted {
                 call_id: "call-1".to_owned(),
-                name: "mcp__groww__orders".to_owned(),
-                arguments: serde_json::json!({ "status": "open" }),
-                activity: Some("Checking Groww orders".to_owned()),
+                name: "tool_execute".to_owned(),
+                arguments: serde_json::json!({
+                    "reference": "mcp:browse:4f8fae7c49fc113985b45f4e227ac894509da8fda8383755fee978549c7701a2:exa_search",
+                    "arguments": { "query": "Sichuan erjingtiao" }
+                }),
+                activity: None,
             },
         ),
         1_300,
     );
-    // Interim narration folded into live_steps; lines shrunk back to just the SystemRun chip.
+    // Interim narration folded away; live_steps exposes only clean human tool labels (no raw hashes).
     assert_eq!(transcript.lines().len(), 1);
-    assert_eq!(transcript.live_steps().len(), 2);
-    assert_eq!(
-        transcript.live_steps()[0].label,
-        "Let me check your orders first."
-    );
-    assert_eq!(transcript.live_steps()[1].label, "Checking Groww orders");
+    assert_eq!(transcript.live_steps().len(), 1);
+    assert_eq!(transcript.live_steps()[0].label, "Browse · exa search");
 
     transcript.apply(
         &exec(
@@ -826,10 +825,10 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
     let reply = &transcript.lines()[1];
     assert_eq!(reply.speaker, Speaker::Agent);
     assert_eq!(reply.text, "You have 2 open orders.");
-    assert_eq!(reply.trace.len(), 2);
+    assert_eq!(reply.trace.len(), 1);
     assert_eq!(
         crate::chat::trace_summary_label(&reply.trace),
-        "Used 1 tool · 900ms"
+        "Browse · exa search · 800ms"
     );
 
     // 4. An agent reply followed by a trailing tool call with no second message is never lost.

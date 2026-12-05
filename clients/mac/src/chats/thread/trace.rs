@@ -1,5 +1,5 @@
-//! Collapsible work-trace timelines (tool calls + folded interim notes),
-//! live in-flight step rails, and scheduled/follow-up system chips.
+//! Quiet, human-readable work-trace pills (tool steps only — no raw args or
+//! model thinking dumps), live in-flight step rails, and scheduled run chips.
 
 use std::time::Duration;
 
@@ -11,15 +11,15 @@ use gpui_kit::{
 };
 
 use crate::{
-    chat::{WorkStep, WorkStepKind, format_duration, trace_summary_label},
+    chat::{WorkStep, format_duration, trace_summary_label},
     chats::Chats,
     theme::{Palette, u},
 };
 
 const SETTLE: Duration = Duration::from_millis(360);
 
-/// Collapsible work trace pill + expandable step timeline rendered directly
-/// above an agent's final reply.
+/// Collapsible work-trace pill + expandable step list rendered directly above
+/// an agent's final reply.
 pub(super) fn work_trace(
     index: usize,
     steps: &[WorkStep],
@@ -40,6 +40,8 @@ pub(super) fn work_trace(
     let pill = div()
         .id(("work-trace", index))
         .test_support()
+        .max_w_full()
+        .overflow_hidden()
         .px(u(10.))
         .py(u(4.))
         .rounded_full()
@@ -69,10 +71,11 @@ pub(super) fn work_trace(
         .on_click(move |_: &ClickEvent, _, cx| {
             toggle_chats.update(cx, |chats, cx| chats.toggle_exchange(index, cx));
         })
-        .child(div().size(u(6.)).rounded_full().bg(dot_color))
-        .child(SharedString::from(label))
+        .child(div().size(u(6.)).flex_none().rounded_full().bg(dot_color))
+        .child(div().min_w_0().truncate().child(SharedString::from(label)))
         .child(
             div()
+                .flex_none()
                 .text_size(u(11.5))
                 .text_color(palette.secondary)
                 .child(chevron),
@@ -85,7 +88,9 @@ pub(super) fn work_trace(
         .items_start()
         .gap(u(6.))
         .child(pill)
-        .when(expanded, |column| column.child(step_drawer(steps, palette)))
+        .when(expanded, |column| {
+            column.child(step_list_card(steps, false, palette))
+        })
         .into_any_element()
 }
 
@@ -95,17 +100,7 @@ pub(super) fn live_trace(steps: &[WorkStep], palette: Palette) -> impl IntoEleme
         .id("live-trace")
         .test_support()
         .w_full()
-        .max_w(relative(0.88))
-        .px(u(12.))
-        .py(u(8.))
-        .rounded(u(12.))
-        .bg(palette.card)
-        .border_1()
-        .border_color(palette.outline)
-        .flex()
-        .flex_col()
-        .gap(u(6.))
-        .children(steps.iter().map(|step| live_step_row(step, palette)))
+        .child(step_list_card(steps, true, palette))
 }
 
 /// Compact, expandable chip for Host-scheduled routines and internal follow-ups (#307).
@@ -125,6 +120,8 @@ pub(super) fn system_run(
     let chip = div()
         .id(("system-run", index))
         .test_support()
+        .max_w_full()
+        .overflow_hidden()
         .px(u(10.))
         .py(u(4.))
         .rounded_full()
@@ -137,13 +134,25 @@ pub(super) fn system_run(
         .text_size(u(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.secondary)
-        .child(div().size(u(6.)).rounded_full().bg(palette.ochre))
-        .child(SharedString::from(title.to_owned()))
+        .child(
+            div()
+                .size(u(6.))
+                .flex_none()
+                .rounded_full()
+                .bg(palette.ochre),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(SharedString::from(title.to_owned())),
+        )
         .when(has_body, |chip| {
             chip.cursor_pointer()
                 .hover(|style| style.border_color(palette.outline_strong))
                 .child(
                     div()
+                        .flex_none()
                         .text_size(u(11.5))
                         .text_color(palette.secondary)
                         .child(chevron),
@@ -167,6 +176,7 @@ pub(super) fn system_run(
                     .test_support()
                     .max_w(relative(0.86))
                     .w_full()
+                    .overflow_hidden()
                     .px(u(13.))
                     .py(u(9.))
                     .rounded(u(12.))
@@ -193,24 +203,30 @@ pub(super) fn system_run(
         .into_any_element()
 }
 
-fn step_drawer(steps: &[WorkStep], palette: Palette) -> impl IntoElement {
+fn step_list_card(steps: &[WorkStep], live: bool, palette: Palette) -> impl IntoElement {
     div()
         .w_full()
-        .max_w(relative(0.92))
-        .px(u(13.))
-        .py(u(10.))
+        .max_w(relative(0.78))
+        .overflow_hidden()
+        .px(u(12.))
+        .py(u(8.))
         .rounded(u(12.))
         .bg(palette.card)
         .border_1()
         .border_color(palette.outline)
         .flex()
         .flex_col()
-        .gap(u(8.))
-        .children(steps.iter().map(|step| drawer_step_row(step, palette)))
+        .gap(u(6.))
+        .children(
+            steps
+                .iter()
+                .filter(|step| step.is_tool())
+                .map(|step| step_row(step, live, palette)),
+        )
 }
 
-fn live_step_row(step: &WorkStep, palette: Palette) -> AnyElement {
-    let running = step.is_running();
+fn step_row(step: &WorkStep, live: bool, palette: Palette) -> AnyElement {
+    let running = live && step.is_running();
     let failed = step.is_failed();
     let dot_color = if failed {
         palette.danger
@@ -219,14 +235,16 @@ fn live_step_row(step: &WorkStep, palette: Palette) -> AnyElement {
     } else {
         palette.cobalt
     };
-    let duration = step.duration_ms().filter(|&ms| ms > 0).map(format_duration);
-    let summary = match &step.kind {
-        WorkStepKind::Tool { summary, .. } => summary.clone(),
-        WorkStepKind::Note => None,
+    let right_tag = if failed {
+        Some("Failed".to_owned())
+    } else {
+        step.duration_ms().filter(|&ms| ms > 0).map(format_duration)
     };
 
     div()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(u(8.))
@@ -235,170 +253,34 @@ fn live_step_row(step: &WorkStep, palette: Palette) -> AnyElement {
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .items_baseline()
-                .gap(u(6.))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(u(12.))
-                        .font_weight(if running {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if failed {
-                            palette.danger
-                        } else if running {
-                            palette.text
-                        } else {
-                            palette.secondary
-                        })
-                        .child(SharedString::from(step.label.clone())),
-                )
-                .when_some(summary, |row, summary| {
-                    row.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(u(11.5))
-                            .text_color(palette.secondary.opacity(0.75))
-                            .child(SharedString::from(summary)),
-                    )
-                }),
+                .truncate()
+                .text_size(u(12.))
+                .font_weight(if running {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if failed {
+                    palette.danger
+                } else if running {
+                    palette.text
+                } else {
+                    palette.secondary
+                })
+                .child(SharedString::from(step.label.clone())),
         )
-        .when_some(duration, |row, dur| {
+        .when_some(right_tag, |row, tag| {
             row.child(
                 div()
                     .flex_none()
                     .text_size(u(11.))
-                    .text_color(palette.secondary.opacity(0.75))
-                    .child(SharedString::from(dur)),
+                    .text_color(if failed {
+                        palette.danger
+                    } else {
+                        palette.secondary.opacity(0.75)
+                    })
+                    .child(SharedString::from(tag)),
             )
         })
         .into_any_element()
-}
-
-fn drawer_step_row(step: &WorkStep, palette: Palette) -> AnyElement {
-    match &step.kind {
-        WorkStepKind::Note => div()
-            .w_full()
-            .flex()
-            .items_start()
-            .gap(u(8.))
-            .child(
-                div()
-                    .mt(u(6.))
-                    .size(u(5.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(palette.secondary.opacity(0.5)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(u(12.5))
-                    .line_height(u(18.))
-                    .text_color(palette.text_soft)
-                    .child(SharedString::from(step.label.clone())),
-            )
-            .into_any_element(),
-        WorkStepKind::Tool {
-            summary,
-            output,
-            failed,
-            ..
-        } => {
-            let dot_color = if *failed {
-                palette.danger
-            } else {
-                palette.cobalt
-            };
-            let duration = step.duration_ms().filter(|&ms| ms > 0).map(format_duration);
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(u(4.))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(u(8.))
-                        .child(div().size(u(6.)).flex_none().rounded_full().bg(dot_color))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_baseline()
-                                .gap(u(6.))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(u(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if *failed {
-                                            palette.danger
-                                        } else {
-                                            palette.text
-                                        })
-                                        .child(SharedString::from(step.label.clone())),
-                                )
-                                .when_some(summary.clone(), |row, summary| {
-                                    row.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(u(11.5))
-                                            .text_color(palette.secondary)
-                                            .child(SharedString::from(summary)),
-                                    )
-                                }),
-                        )
-                        .when_some(duration, |row, dur| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(u(11.))
-                                    .text_color(palette.secondary)
-                                    .child(SharedString::from(dur)),
-                            )
-                        }),
-                )
-                .when_some(output.clone(), |col, out| {
-                    col.child(
-                        div()
-                            .ml(u(14.))
-                            .px(u(9.))
-                            .py(u(6.))
-                            .rounded(u(8.))
-                            .bg(if *failed {
-                                palette.danger.opacity(0.08)
-                            } else {
-                                palette.chat_agent
-                            })
-                            .border_1()
-                            .border_color(if *failed {
-                                palette.danger.opacity(0.28)
-                            } else {
-                                palette.outline
-                            })
-                            .text_size(u(11.5))
-                            .line_height(u(16.5))
-                            .text_color(if *failed {
-                                palette.danger
-                            } else {
-                                palette.secondary
-                            })
-                            .child(SharedString::from(out)),
-                    )
-                })
-                .into_any_element()
-        }
-    }
 }

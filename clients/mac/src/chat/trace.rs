@@ -1,15 +1,13 @@
-//! Tool-call / interim-note work traces, live streaming drafts, and
-//! automation-run chip parsing for [`super::Transcript`].
+//! Tool-call work traces, live streaming drafts, and automation-run chip parsing
+//! for [`super::Transcript`].
 
-use renoa_protocol::CommandId;
+use renoa_protocol::{CommandId, normalize_activity};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Maximum work steps retained on a single turn so snapshots remain bounded.
 pub(crate) const MAX_TRACE_STEPS: usize = 32;
 
-const MAX_SUMMARY_CHARS: usize = 140;
-const MAX_OUTPUT_CHARS: usize = 360;
 const MAX_TITLE_CHARS: usize = 72;
 
 /// The surface name a node uses for Host-scheduled automation and follow-up runs.
@@ -20,14 +18,12 @@ pub(crate) const AUTOMATIONS_SURFACE: &str = "automations";
 pub enum WorkStepKind {
     Tool {
         name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        output: Option<String>,
         #[serde(default)]
         failed: bool,
     },
     /// Intermediate assistant text emitted before subsequent tool calls in the same turn.
+    /// Kept in-flight so a reply-before-last-tool is restored if no later reply arrives,
+    /// and omitted from the visible trace drawer once the final answer lands.
     Note,
 }
 
@@ -54,6 +50,10 @@ impl WorkStep {
     pub const fn is_running(&self) -> bool {
         matches!(self.kind, WorkStepKind::Tool { .. }) && self.finished_at_ms.is_none()
     }
+
+    pub const fn is_tool(&self) -> bool {
+        matches!(self.kind, WorkStepKind::Tool { .. })
+    }
 }
 
 /// Ephemeral live text streaming into the open turn before its `AssistantMessage` commits.
@@ -67,21 +67,16 @@ pub(crate) struct LiveDraft {
 
 /// Human-readable one-line summary for a collapsed work trace pill.
 pub fn trace_summary_label(steps: &[WorkStep]) -> String {
-    let tool_count = steps
-        .iter()
-        .filter(|step| matches!(step.kind, WorkStepKind::Tool { .. }))
-        .count();
-    let failed_count = steps.iter().filter(|step| step.is_failed()).count();
-    let total_ms = total_duration_ms(steps);
+    let tools: Vec<&WorkStep> = steps.iter().filter(|s| s.is_tool()).collect();
+    let failed_count = tools.iter().filter(|s| s.is_failed()).count();
+    let total_ms = total_duration_ms(&tools);
 
-    let head = if steps.len() == 1 && tool_count == 1 {
-        steps[0].label.clone()
-    } else if tool_count > 0 {
-        let noun = if tool_count == 1 { "tool" } else { "tools" };
-        format!("Used {tool_count} {noun}")
+    let head = if tools.len() == 1 {
+        tools[0].label.clone()
+    } else if !tools.is_empty() {
+        format!("Used {} tools", tools.len())
     } else {
-        let noun = if steps.len() == 1 { "step" } else { "steps" };
-        format!("{} {noun}", steps.len())
+        "Worked".to_owned()
     };
 
     let mut out = head;
@@ -123,10 +118,52 @@ pub fn format_duration(ms: i64) -> String {
     }
 }
 
+/// Produces a concise human label for a tool call, unwrapping `tool_execute`
+/// references (`mcp:<conn>:<hash>:<tool>`, `host:<plugin>:<ver>:<tool>`) so
+/// internal hashes and raw arguments never appear in the personal-assistant UI.
+pub fn label_for_tool(name: &str, args: &Value, activity: Option<&str>) -> String {
+    if let Some(clean) = activity.and_then(normalize_activity) {
+        return clean;
+    }
+    if name == "tool_execute"
+        && let Some(reference) = args.get("reference").and_then(Value::as_str)
+        && let Some(parsed) = humanize_plugin_reference(reference)
+    {
+        return parsed;
+    }
+    humanize_tool_name(name)
+}
+
+fn humanize_plugin_reference(reference: &str) -> Option<String> {
+    let parts: Vec<&str> = reference.split(':').collect();
+    match parts.as_slice() {
+        ["mcp", conn, _hash, tool, ..] if !conn.is_empty() && !tool.is_empty() => {
+            Some(format!("{} · {}", title_words(conn), plain_words(tool)))
+        }
+        ["mcp", conn, tool] if !conn.is_empty() && !tool.is_empty() => {
+            Some(format!("{} · {}", title_words(conn), plain_words(tool)))
+        }
+        ["host", plugin, _ver, tool, ..] if !tool.is_empty() => {
+            let known = humanize_tool_name(tool);
+            if known != title_words(tool) {
+                Some(known)
+            } else {
+                let short_plugin = plugin.strip_prefix("renoa.").unwrap_or(plugin);
+                Some(format!(
+                    "{} · {}",
+                    title_words(short_plugin),
+                    plain_words(tool)
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Converts a raw tool identifier into a concise, readable action label.
 pub fn humanize_tool_name(name: &str) -> String {
     match name {
-        "bash" | "shell" | "run_command" => "Ran shell".to_owned(),
+        "bash" | "shell" | "run_command" => "Ran command".to_owned(),
         "read_file" => "Read file".to_owned(),
         "edit_file" => "Edited file".to_owned(),
         "write_file" => "Wrote file".to_owned(),
@@ -136,9 +173,9 @@ pub fn humanize_tool_name(name: &str) -> String {
         "memory_note" => "Saved memory".to_owned(),
         "memory_zoom" => "Reviewed memory".to_owned(),
         "memory_nudge" => "Updated memory".to_owned(),
-        "plugin_search" => "Searched apps".to_owned(),
+        "plugin_search" => "Checked apps".to_owned(),
         "plugin_manage" => "Configured app".to_owned(),
-        "tool_execute" => "Ran app tool".to_owned(),
+        "tool_execute" => "Used app".to_owned(),
         "code_mode" => "Ran script".to_owned(),
         "follow_up" => "Scheduled follow-up".to_owned(),
         "ask_owner" => "Asked you".to_owned(),
@@ -146,7 +183,7 @@ pub fn humanize_tool_name(name: &str) -> String {
         "set_today" => "Updated today".to_owned(),
         "share_file" => "Shared file".to_owned(),
         "stop_sharing" => "Stopped sharing".to_owned(),
-        "agent_documents" => "Updated agent notes".to_owned(),
+        "agent_documents" => "Updated notes".to_owned(),
         other => {
             if let Some(rest) = other.strip_prefix("mcp__")
                 && let Some((server, tool)) = rest.split_once("__")
@@ -159,75 +196,6 @@ pub fn humanize_tool_name(name: &str) -> String {
             title_words(other)
         }
     }
-}
-
-/// Extracts a concise single-line preview from a tool call's JSON arguments.
-pub fn summarize_tool_args(name: &str, args: &Value) -> Option<String> {
-    let obj = args.as_object()?;
-    let preferred: &[&str] = match name {
-        "bash" | "shell" | "run_command" => &["command", "cmd", "script"],
-        "read_file" | "edit_file" | "write_file" | "share_file" => &["path", "file", "filename"],
-        "grep" | "find" => &["pattern", "query", "path"],
-        "follow_up" => &["note", "prompt"],
-        "ask_owner" | "notify_owner" => &["question", "body", "message"],
-        "tool_execute" => &["tool", "name", "connection"],
-        "code_mode" => &["code", "script"],
-        _ => &[
-            "query", "q", "url", "path", "command", "tool", "name", "title", "note", "message",
-            "text", "symbol", "id",
-        ],
-    };
-    for key in preferred {
-        if let Some(val) = obj.get(*key).and_then(Value::as_str)
-            && let Some(clean) = compact_line(val, MAX_SUMMARY_CHARS)
-        {
-            return Some(clean);
-        }
-    }
-    obj.iter().find_map(|(_, val)| {
-        val.as_str()
-            .and_then(|s| compact_line(s, MAX_SUMMARY_CHARS))
-    })
-}
-
-/// Cleans and truncates a tool output string for bounded preview storage.
-pub fn truncate_output(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = 0usize;
-    let mut truncated = false;
-    for line in trimmed.lines() {
-        let line = line.trim_end();
-        if !out.is_empty() {
-            if chars + 1 > MAX_OUTPUT_CHARS {
-                truncated = true;
-                break;
-            }
-            out.push('\n');
-            chars += 1;
-        }
-        for ch in line.chars() {
-            if ch.is_control() && ch != '\t' {
-                continue;
-            }
-            if chars >= MAX_OUTPUT_CHARS {
-                truncated = true;
-                break;
-            }
-            out.push(ch);
-            chars += 1;
-        }
-        if truncated {
-            break;
-        }
-    }
-    if truncated {
-        out.push('…');
-    }
-    (!out.trim().is_empty()).then_some(out)
 }
 
 /// Splits an automation/follow-up submission (`(Scheduled run "Name", …)\n\n…`)
@@ -261,7 +229,7 @@ fn extract_quoted_run_name(header: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn total_duration_ms(steps: &[WorkStep]) -> Option<i64> {
+fn total_duration_ms(steps: &[&WorkStep]) -> Option<i64> {
     let start = steps.iter().map(|s| s.started_at_ms).min()?;
     let end = steps.iter().filter_map(|s| s.finished_at_ms).max()?;
     Some((end - start).max(0))

@@ -7,19 +7,17 @@ use serde_json::Value;
 
 use super::{
     Line, Speaker, Transcript,
-    trace::{
-        LiveDraft, MAX_TRACE_STEPS, WorkStep, WorkStepKind, humanize_tool_name,
-        summarize_tool_args, truncate_output,
-    },
+    trace::{LiveDraft, MAX_TRACE_STEPS, WorkStep, WorkStepKind, label_for_tool},
 };
 
 impl Transcript {
-    /// Active work steps for the currently running command, shown live before
-    /// the final reply lands.
-    pub fn live_steps(&self) -> &[WorkStep] {
+    /// Active tool steps for the currently running command, shown live before
+    /// the final reply lands (internal notes stay hidden until needed).
+    pub fn live_steps(&self) -> Vec<WorkStep> {
         self.running_command()
             .and_then(|cmd| self.active_traces.get(&cmd))
-            .map_or(&[][..], Vec::as_slice)
+            .map(|steps| steps.iter().filter(|s| s.is_tool()).cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Ephemeral live reply text streaming for the currently running command.
@@ -69,9 +67,7 @@ impl Transcript {
             }
         }
 
-        let label = activity
-            .and_then(normalize_activity)
-            .unwrap_or_else(|| humanize_tool_name(name));
+        let label = label_for_tool(name, arguments, activity);
         let steps = self.active_traces.entry(command_id).or_default();
         if steps.len() < MAX_TRACE_STEPS {
             let idx = steps.len();
@@ -79,8 +75,6 @@ impl Transcript {
                 label,
                 kind: WorkStepKind::Tool {
                     name: name.to_owned(),
-                    summary: summarize_tool_args(name, arguments),
-                    output: None,
                     failed: false,
                 },
                 started_at_ms: at_ms,
@@ -91,12 +85,11 @@ impl Transcript {
         }
     }
 
-    /// Marks an in-flight tool call finished with its bounded output preview.
+    /// Marks an in-flight tool call finished.
     pub(super) fn record_tool_finish(
         &mut self,
         command_id: CommandId,
         call_id: &str,
-        raw_output: &str,
         is_error: bool,
         at_ms: i64,
     ) {
@@ -111,9 +104,8 @@ impl Transcript {
             return;
         };
         step.finished_at_ms = Some(at_ms);
-        if let WorkStepKind::Tool { output, failed, .. } = &mut step.kind {
+        if let WorkStepKind::Tool { failed, .. } = &mut step.kind {
             *failed = is_error;
-            *output = truncate_output(raw_output);
         }
     }
 
@@ -137,10 +129,16 @@ impl Transcript {
         }
     }
 
-    /// Drains the accumulated work trace for `command_id`.
-    pub(super) fn take_trace(&mut self, command_id: CommandId) -> Vec<WorkStep> {
+    /// Drains only the tool steps accumulated for `command_id` to attach to the
+    /// final reply's collapsible work trace (interim narration stays folded out).
+    pub(super) fn take_tool_trace(&mut self, command_id: CommandId) -> Vec<WorkStep> {
         self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
-        self.active_traces.remove(&command_id).unwrap_or_default()
+        self.active_traces
+            .remove(&command_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(WorkStep::is_tool)
+            .collect()
     }
 
     /// If a turn ended cleanly after folding an intermediate assistant note into
@@ -152,7 +150,8 @@ impl Transcript {
         at_ms: Option<i64>,
         fresh: bool,
     ) {
-        let mut remaining = self.take_trace(command_id);
+        self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
+        let mut remaining = self.active_traces.remove(&command_id).unwrap_or_default();
         let Some(note_pos) = remaining
             .iter()
             .rposition(|step| matches!(step.kind, WorkStepKind::Note))
@@ -160,12 +159,13 @@ impl Transcript {
             return;
         };
         let note = remaining.remove(note_pos);
+        let tools: Vec<WorkStep> = remaining.into_iter().filter(WorkStep::is_tool).collect();
         self.lines.push(Line {
             speaker: Speaker::Agent,
             text: note.label,
             failed: false,
             at_ms: Some(note.started_at_ms).or(at_ms),
-            trace: remaining,
+            trace: tools,
         });
         self.arrived.push(fresh.then(Instant::now));
     }

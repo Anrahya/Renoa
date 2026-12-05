@@ -358,6 +358,13 @@ pub(super) fn working(
                 },
             )
     });
+    let active_label = doing.or_else(|| {
+        live_steps
+            .iter()
+            .rev()
+            .find(|s| s.is_running())
+            .map(|s| s.label.as_str())
+    });
     let status_row = div()
         .w_full()
         .flex()
@@ -378,7 +385,12 @@ pub(super) fn working(
                 .gap(u(7.))
                 .text_size(u(13.))
                 .text_color(palette.secondary)
-                .child(div().min_w_0().truncate().child(working_label(doing)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(working_label(active_label)),
+                )
                 .child(div().flex_none().flex().gap(u(3.)).children(dots)),
         );
     div()
