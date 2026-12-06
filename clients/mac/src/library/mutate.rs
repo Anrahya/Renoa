@@ -383,7 +383,6 @@ impl Library {
                             }
                             lib.board = Loaded::Ready(updated);
                         }
-                        lib.dispatch_next_patch(cx);
                     }
                     Answer::Conflict => {
                         lib.pending_ops.remove(&op_key);
@@ -418,6 +417,7 @@ impl Library {
                         lib.notice = Some("Couldn't save that change just now. Try again.".into());
                     }
                 }
+                lib.dispatch_next_patch(cx);
                 cx.notify();
             });
         })

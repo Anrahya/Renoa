@@ -491,3 +491,80 @@ fn failed_checklist_add_preserves_draft_for_restore(cx: &mut TestAppContext) {
         assert!(lib.notice.is_some());
     });
 }
+
+#[gpui_kit::test]
+fn failed_patch_on_one_board_still_dispatches_queued_edit_for_another_board(
+    cx: &mut TestAppContext,
+) {
+    let other_board = |rev: &str, checked: bool| {
+        serde_json::json!({
+            "slug": "ipo-brief",
+            "title": "IPO Brief",
+            "subtitle": "Research snapshot",
+            "kind": "brief",
+            "pinned": false,
+            "archived": false,
+            "revision": rev,
+            "agent_id": null,
+            "updated_by": "owner",
+            "blocks": [{
+                "type": "checklist",
+                "id": "tasks",
+                "title": "Tasks",
+                "items": [{ "id": "read", "label": "Read S-1", "checked": checked }]
+            }],
+            "created_at_ms": 1_700_000_000_000_i64,
+            "updated_at_ms": 1_700_000_100_000_i64
+        })
+        .to_string()
+    };
+
+    let mut scripted = Scripted::open(cx);
+    scripted.serve(cx, |_, path, _| match path {
+        "/v1/host/library" => Answer::Said(page_one_json(None)),
+        "/v1/host/library/shopping-cart" => Answer::Said(board_json("b1:1", false, "agent")),
+        _ => Answer::Missing,
+    });
+
+    // Start a failing patch on shopping-cart (leave it in flight).
+    scripted.lib.update(cx, |lib, cx| {
+        lib.add_checklist_item("groceries".to_owned(), "Will fail".to_owned(), cx);
+    });
+    cx.run_until_parked();
+    let first_call = match scripted.asked.try_recv().expect("first patch call") {
+        Command::Host(call) => call,
+        other => panic!("expected Host call, got {other:?}"),
+    };
+    assert_eq!(first_call.path, "/v1/host/library/shopping-cart/patch");
+
+    // Switch to ipo-brief while shopping-cart patch is still in flight, load it, and toggle an item.
+    scripted.lib.update(cx, |lib, cx| {
+        lib.open_board("ipo-brief".to_owned(), cx);
+    });
+    scripted.serve(cx, |_, path, _| match path {
+        "/v1/host/library/ipo-brief" => Answer::Said(other_board("b2:1", false)),
+        other => panic!("unexpected path: {other}"),
+    });
+    scripted.lib.update(cx, |lib, cx| {
+        lib.toggle_item("tasks".to_owned(), "read".to_owned(), true, cx);
+    });
+
+    // Reject the first board's patch; the second board's queued edit must still dispatch.
+    let _ = first_call.answered.send(Answer::Later);
+    let patched_other = Mutex::new(false);
+    scripted.serve(cx, |method, path, _| match (method, path) {
+        (HostMethod::Post, "/v1/host/library/ipo-brief/patch") => {
+            *patched_other.lock().unwrap() = true;
+            Answer::Said(other_board("b2:2", true))
+        }
+        other => panic!("unexpected call: {other:?}"),
+    });
+
+    assert!(
+        *patched_other.lock().unwrap(),
+        "queued patch for ipo-brief must not be stranded after shopping-cart failure"
+    );
+    scripted.lib.read_with(cx, |lib, _| {
+        assert_eq!(lib.selected_board().unwrap().revision, "b2:2");
+    });
+}
