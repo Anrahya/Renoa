@@ -7,6 +7,14 @@ use std::collections::BTreeSet;
 
 use uuid::Uuid;
 
+use crate::library::model::is_valid_slug;
+
+/// Returns the Library board slug when `url` is strictly `renoa-library:<slug>`.
+pub(crate) fn library_slug(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("renoa-library:")?;
+    is_valid_slug(rest).then(|| rest.to_owned())
+}
+
 /// Returns the shared-file UUID when `url` is strictly `/s/<lowercase-uuid>`,
 /// matching Android's `SHARED_FILE` rule.
 pub(crate) fn shared_file_id(url: &str) -> Option<Uuid> {
@@ -156,7 +164,7 @@ fn rewrite_line(line: &str, failed_shares: &BTreeSet<Uuid>, out: &mut String) {
                 } else {
                     out.push_str(&line[i..end]);
                 }
-            } else if web_link_url(&dest).is_some() {
+            } else if library_slug(&dest).is_some() || web_link_url(&dest).is_some() {
                 out.push_str(&line[i..end]);
             } else {
                 out.push_str(label);
@@ -370,6 +378,25 @@ mod tests {
                 "x"
             );
         }
+    }
+
+    #[test]
+    fn library_slug_accepts_only_canonical_board_slugs() {
+        assert_eq!(
+            library_slug("renoa-library:shopping-cart"),
+            Some("shopping-cart".to_owned())
+        );
+        assert_eq!(library_slug("renoa-library:Shopping-Cart"), None);
+        assert_eq!(library_slug("renoa-library:shopping-cart/extra"), None);
+        assert_eq!(library_slug("renoa-library:shopping--cart"), None);
+        assert_eq!(library_slug("renoa-library:"), None);
+        assert_eq!(
+            prepare_reply_markdown(
+                "See [Cart](renoa-library:shopping-cart) and [Bad](renoa-library:../etc)",
+                &BTreeSet::new(),
+            ),
+            "See [Cart](renoa-library:shopping-cart) and Bad"
+        );
     }
 
     #[test]

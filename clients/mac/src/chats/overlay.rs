@@ -114,7 +114,7 @@ impl Chats {
     /// The chat whose agent's page can open: the one showing, when its agent
     /// is one of the Host's.
     pub(super) fn profile_task(&self) -> Option<TaskId> {
-        let task_id = self.chosen_task().filter(|_| !self.on_home)?;
+        let task_id = self.chosen_task().filter(|_| self.on_chat())?;
         self.agents
             .iter()
             .any(|agent| {
@@ -242,6 +242,7 @@ impl Chats {
             })
             .collect();
         places.insert(0, Place::Home);
+        places.insert(1, Place::Library);
         places.extend(Page::ALL.map(Place::Sheet));
         let jump = cx.new(|cx| Jump::new(places, window, cx));
         let events = cx.subscribe_in(&jump, window, |this, _, event: &JumpEvent, window, cx| {
@@ -252,6 +253,7 @@ impl Chats {
                     this.open_chat(*task_id, window, cx);
                 }
                 Place::Home => this.go_home(window, cx),
+                Place::Library => this.go_library(window, cx),
                 Place::Sheet(page) => this.open_sheet(*page, window, cx),
             }
         });
@@ -313,7 +315,7 @@ impl Chats {
             },
             Move::ToggleSidebar => self.toggle_sidebar(window, cx),
             Move::Dictate => {
-                if self.sheet.is_some() || self.jumping.is_some() || self.on_home {
+                if self.sheet.is_some() || self.jumping.is_some() || !self.on_chat() {
                     return false;
                 }
                 self.toggle_dictation(window, cx);

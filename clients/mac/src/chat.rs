@@ -18,6 +18,7 @@ use self::exchange::parse_message_agent_args;
 pub use self::exchange::{AgentExchange, ExchangeKind, ExchangeTurn};
 use self::trace::{AUTOMATIONS_SURFACE, LiveDraft, parse_automation_submission};
 pub use self::trace::{WorkStep, trace_summary_label, unique_tool_medallions};
+use crate::library::model::LibraryToolEvent;
 
 /// Who said a line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +63,9 @@ pub struct Line {
     /// Chronological tool calls and folded interim notes from the turn that produced this line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<WorkStep>,
+    /// Verified mutating `library` tool updates produced during this turn, rendered as chat cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_updates: Vec<LibraryToolEvent>,
 }
 
 /// How long after it was said a line still counts as new: a replay of older
@@ -91,6 +95,12 @@ pub struct Transcript {
     active_traces: HashMap<CommandId, Vec<WorkStep>>,
     /// Maps `(command_id, call_id)` to the open tool step's index in `active_traces`.
     open_tools: HashMap<(CommandId, String), usize>,
+    /// In-flight `library` tool calls awaiting `ToolFinished` to verify chat cards & live sync.
+    open_library_calls: HashSet<(CommandId, String)>,
+    /// Verified mutating `library` updates accumulated for the open command's next agent line.
+    active_library_updates: HashMap<CommandId, Vec<LibraryToolEvent>>,
+    /// Fresh live `library` updates waiting to trigger an immediate Library view refresh.
+    live_library_events: Vec<LibraryToolEvent>,
     /// Index of the most recent `Speaker::Agent` line emitted by each command so a
     /// following tool call on the same command folds that interim narration into the trace.
     last_agent_line: HashMap<CommandId, usize>,
@@ -274,7 +284,16 @@ impl Transcript {
                                     Some(Instant::now() + Duration::from_millis(ms));
                             }
                             let trace = self.take_turn_trace(*command_id);
-                            self.say_with_trace(Speaker::Agent, text, false, at_ms, fresh, trace);
+                            let library_updates = self.take_library_updates(*command_id);
+                            self.say_with_details(
+                                Speaker::Agent,
+                                text,
+                                false,
+                                at_ms,
+                                fresh,
+                                trace,
+                                library_updates,
+                            );
                             self.last_agent_line
                                 .insert(*command_id, self.lines.len() - 1);
                         }
@@ -282,6 +301,7 @@ impl Transcript {
                     ExecutionEventKind::ExecutionTerminated { terminal } => {
                         self.terminated.insert(*command_id);
                         self.pending_sends.retain(|(cmd, _), _| cmd != command_id);
+                        self.open_library_calls.retain(|(cmd, _)| cmd != command_id);
                         self.last_agent_line.remove(command_id);
                         self.recorded_counts.remove(command_id);
                         if self
@@ -314,19 +334,22 @@ impl Transcript {
                                 changed = merge_range(changed, line_idx..line_idx + 1);
                             } else {
                                 let trace = self.take_turn_trace(*command_id);
-                                self.say_with_trace(
+                                let library_updates = self.take_library_updates(*command_id);
+                                self.say_with_details(
                                     Speaker::Agent,
                                     notice,
                                     true,
                                     at_ms,
                                     fresh,
                                     trace,
+                                    library_updates,
                                 );
                             }
                         } else if request_line.is_none() {
                             self.restore_folded_note_if_unanswered(*command_id, at_ms, fresh);
                         } else {
                             let _ = self.take_turn_trace(*command_id);
+                            let _ = self.take_library_updates(*command_id);
                         }
                     }
                     ExecutionEventKind::ToolStarted {
@@ -355,7 +378,9 @@ impl Transcript {
                         }
                     }
                     ExecutionEventKind::ToolFinished {
-                        call_id, is_error, ..
+                        call_id,
+                        output,
+                        is_error,
                     } => {
                         if let Some((to, body)) =
                             self.pending_sends.remove(&(*command_id, call_id.clone()))
@@ -377,7 +402,9 @@ impl Transcript {
                             self.record_tool_finish(
                                 *command_id,
                                 call_id,
+                                output,
                                 *is_error,
+                                fresh,
                                 event.recorded_at_ms,
                             );
                         }
@@ -403,10 +430,11 @@ impl Transcript {
     /// Adds a line, unless it says nothing. An agent exchange or system-run
     /// chip always shows: its label says something even when its text is empty.
     fn say(&mut self, speaker: Speaker, text: &str, failed: bool, at_ms: Option<i64>, fresh: bool) {
-        self.say_with_trace(speaker, text, failed, at_ms, fresh, Vec::new());
+        self.say_with_details(speaker, text, failed, at_ms, fresh, Vec::new(), Vec::new());
     }
 
-    fn say_with_trace(
+    #[allow(clippy::too_many_arguments)]
+    fn say_with_details(
         &mut self,
         speaker: Speaker,
         text: &str,
@@ -414,6 +442,7 @@ impl Transcript {
         at_ms: Option<i64>,
         fresh: bool,
         trace: Vec<WorkStep>,
+        library_updates: Vec<LibraryToolEvent>,
     ) {
         let text = text.trim();
         if !text.is_empty()
@@ -428,6 +457,7 @@ impl Transcript {
                 failed,
                 at_ms,
                 trace,
+                library_updates,
             });
             self.arrived.push(fresh.then(Instant::now));
         }

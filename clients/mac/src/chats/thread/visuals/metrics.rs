@@ -16,7 +16,7 @@ pub(super) fn is_dark(palette: Palette) -> bool {
 }
 
 /// Curated Renoa sage accent matching Graphite and Paper luminance.
-pub(super) fn sage(palette: Palette) -> Hsla {
+pub(crate) fn sage(palette: Palette) -> Hsla {
     if is_dark(palette) {
         rgb(0x62d49b).into()
     } else {
@@ -41,7 +41,7 @@ pub(super) fn tone_color(tone: Option<Tone>, index: usize, palette: Palette) -> 
 }
 
 /// Renders a responsive row of glossy KPI metric cards with native vector sparklines.
-pub(super) fn render_metrics(spec: &MetricsSpec, palette: Palette) -> AnyElement {
+pub(crate) fn render_metrics(spec: &MetricsSpec, palette: Palette) -> AnyElement {
     let rim = if is_dark(palette) {
         palette.text.opacity(0.08)
     } else {

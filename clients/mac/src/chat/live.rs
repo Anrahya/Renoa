@@ -9,6 +9,7 @@ use super::{
     Line, Speaker, Transcript,
     trace::{LiveDraft, MAX_TRACE_STEPS, WorkStep, WorkStepKind, label_for_tool},
 };
+use crate::library::model::LibraryToolEvent;
 
 impl Transcript {
     /// Active work steps (tools + folded interim progress notes) for the
@@ -65,6 +66,17 @@ impl Transcript {
                     finished_at_ms: Some(at_ms),
                 });
             }
+            if !prev.library_updates.is_empty() {
+                self.active_library_updates
+                    .entry(command_id)
+                    .or_default()
+                    .extend(prev.library_updates);
+            }
+        }
+
+        if name == "library" {
+            self.open_library_calls
+                .insert((command_id, call_id.to_owned()));
         }
 
         let label = label_for_tool(name, arguments, activity);
@@ -85,14 +97,30 @@ impl Transcript {
         }
     }
 
-    /// Marks an in-flight tool call finished.
+    /// Marks an in-flight tool call finished and records verified `library` mutations.
     pub(super) fn record_tool_finish(
         &mut self,
         command_id: CommandId,
         call_id: &str,
+        output: &str,
         is_error: bool,
+        fresh: bool,
         at_ms: i64,
     ) {
+        if self
+            .open_library_calls
+            .remove(&(command_id, call_id.to_owned()))
+            && !is_error
+            && let Some(ev) = LibraryToolEvent::parse_tool_output(output)
+        {
+            if fresh {
+                self.live_library_events.push(ev.clone());
+            }
+            let list = self.active_library_updates.entry(command_id).or_default();
+            if list.len() < MAX_TRACE_STEPS {
+                list.push(ev);
+            }
+        }
         let Some(idx) = self.open_tools.remove(&(command_id, call_id.to_owned())) else {
             return;
         };
@@ -136,6 +164,18 @@ impl Transcript {
         self.active_traces.remove(&command_id).unwrap_or_default()
     }
 
+    /// Drains verified `library` tool updates accumulated for `command_id`.
+    pub(super) fn take_library_updates(&mut self, command_id: CommandId) -> Vec<LibraryToolEvent> {
+        self.active_library_updates
+            .remove(&command_id)
+            .unwrap_or_default()
+    }
+
+    /// Drains fresh live `library` updates so the open Library pane refreshes immediately.
+    pub fn take_live_library_events(&mut self) -> Vec<LibraryToolEvent> {
+        std::mem::take(&mut self.live_library_events)
+    }
+
     /// If a turn ended cleanly after folding an intermediate assistant note into
     /// its trace without emitting a later final message, restore that note as the
     /// visible agent reply so nothing the agent told the owner is ever lost.
@@ -147,6 +187,7 @@ impl Transcript {
     ) {
         self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
         let mut remaining = self.active_traces.remove(&command_id).unwrap_or_default();
+        let library_updates = self.take_library_updates(command_id);
         let Some(note_pos) = remaining
             .iter()
             .rposition(|step| matches!(step.kind, WorkStepKind::Note))
@@ -161,6 +202,7 @@ impl Transcript {
             failed: false,
             at_ms: Some(note.started_at_ms).or(at_ms),
             trace: tools,
+            library_updates,
         });
         self.arrived.push(fresh.then(Instant::now));
     }

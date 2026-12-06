@@ -196,6 +196,7 @@ impl Chats {
         self.sheet = None;
         self.jumping = None;
         self.on_home = true;
+        self.on_library = false;
         window.focus(&self.home_focus, cx);
         self.home.update(cx, |home, cx| home.read(cx));
         cx.notify();
@@ -238,16 +239,19 @@ impl Chats {
         self.cancel_dictation(cx);
         self.user_picked = true;
         self.on_home = false;
+        self.on_library = false;
         self.select(index, window, cx);
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
         cx.notify();
     }
 
-    /// Gives the keys back to whatever shows: Home, or the chat's composer.
+    /// Gives the keys back to whatever shows: Home, Library, or the chat's composer.
     pub(super) fn refocus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.on_home {
             window.focus(&self.home_focus, cx);
+        } else if self.on_library {
+            window.focus(&self.library_focus, cx);
         } else {
             self.composer
                 .update(cx, |composer, cx| composer.focus(window, cx));

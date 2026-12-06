@@ -57,6 +57,8 @@ impl Chats {
                         }
                     }
                     self.home.update(cx, |home, cx| home.set_linked(linked, cx));
+                    self.library
+                        .update(cx, |lib, cx| lib.set_linked(linked, cx));
                     changed = true;
                 }
                 Update::Agents(agents) => {
@@ -120,7 +122,7 @@ impl Chats {
                         let restored = joined(text, &typed);
                         let end = super::dictate::end_position(&restored);
                         let focus_composer =
-                            !self.on_home && self.sheet.is_none() && self.jumping.is_none();
+                            self.on_chat() && self.sheet.is_none() && self.jumping.is_none();
                         self.composer.update(cx, |composer, cx| {
                             composer.set_value(restored, window, cx);
                             if focus_composer {
@@ -150,10 +152,12 @@ impl Chats {
         }
 
         if members_changed {
-            // Home shows each agent as the chats do.
+            // Home and Library show each agent as the chats do.
             let members = self.members();
             self.home
-                .update(cx, |home, cx| home.set_members(members, cx));
+                .update(cx, |home, cx| home.set_members(members.clone(), cx));
+            self.library
+                .update(cx, |lib, cx| lib.set_members(members, cx));
         }
         if roster_dirty {
             self.persist_roster();
@@ -178,7 +182,9 @@ impl Chats {
         self.arrange_agents(window, cx);
         let members = self.members();
         self.home
-            .update(cx, |home, cx| home.set_members(members, cx));
+            .update(cx, |home, cx| home.set_members(members.clone(), cx));
+        self.library
+            .update(cx, |lib, cx| lib.set_members(members, cx));
     }
 
     pub(super) fn hydrate_task_from_cache(&mut self, task_id: TaskId) {
@@ -245,6 +251,7 @@ impl Chats {
         let mut any_applied = false;
         let mut chosen_touched = false;
         let mut refresh_home = false;
+        let mut library_events = Vec::new();
         let mut dirty_tasks: HashSet<TaskId> = HashSet::new();
         let mut remeasure: Option<Range<usize>> = None;
 
@@ -264,6 +271,7 @@ impl Chats {
             let transcript = self.transcripts.entry(event.task_id).or_default();
             let before = transcript.through();
             let timed = transcript.apply(&event, now);
+            library_events.extend(transcript.take_live_library_events());
             if transcript.through() != before {
                 any_applied = true;
                 dirty_tasks.insert(event.task_id);
@@ -311,6 +319,13 @@ impl Chats {
         }
         if refresh_home {
             self.home.update(cx, |home, cx| home.read(cx));
+        }
+        if !library_events.is_empty() {
+            self.library.update(cx, |lib, cx| {
+                for ev in &library_events {
+                    lib.refresh_live(Some(&ev.slug), ev.is_deleted(), cx);
+                }
+            });
         }
 
         any_applied

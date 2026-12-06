@@ -235,6 +235,7 @@ pub fn humanize_tool_name(name: &str) -> String {
         "share_file" => "Shared file".to_owned(),
         "stop_sharing" => "Stopped sharing".to_owned(),
         "agent_documents" => "Updated notes".to_owned(),
+        "library" => "Updated library".to_owned(),
         other => {
             if let Some(rest) = other.strip_prefix("mcp__")
                 && let Some((server, tool)) = rest.split_once("__")

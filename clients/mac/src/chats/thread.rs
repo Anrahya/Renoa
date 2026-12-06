@@ -4,10 +4,11 @@
 mod ask;
 mod exchange;
 mod header;
-pub(super) mod links;
+mod library_card;
+pub(crate) mod links;
 mod prose;
 mod trace;
-mod visuals;
+pub(crate) mod visuals;
 #[cfg(test)]
 pub(super) use visuals::{action_element_id, card_element_id};
 
@@ -56,6 +57,20 @@ impl Agent {
 }
 
 impl Chats {
+    /// Toggles an expandable row pill (exchange, work trace, or scheduled run) and remeasures it.
+    pub(super) fn toggle_exchange(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(task_id) = self.chosen_task() else {
+            return;
+        };
+        let key = (task_id, index);
+        if !self.expanded_exchanges.remove(&key) {
+            self.expanded_exchanges.insert(key);
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.remeasure_items(index..index + 1, cx)
+        });
+        cx.notify();
+    }
     pub(super) fn conversation(
         &self,
         palette: Palette,

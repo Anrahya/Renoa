@@ -102,7 +102,7 @@ impl DictateState {
 impl Chats {
     /// Whether dictation can currently be started or stopped from the active view.
     pub(super) fn can_dictate(&self) -> bool {
-        !self.on_home
+        self.on_chat()
             && self.sheet.is_none()
             && self.jumping.is_none()
             && (self.dictation.active() || (self.linked && self.chosen_task().is_some()))
@@ -168,7 +168,7 @@ impl Chats {
         let Some(task_id) = self.chosen_task() else {
             return;
         };
-        if self.on_home || !self.linked || self.sheet.is_some() || self.jumping.is_some() {
+        if !self.on_chat() || !self.linked || self.sheet.is_some() || self.jumping.is_some() {
             return;
         }
         self.dictation.generation = self.dictation.generation.wrapping_add(1);
@@ -232,7 +232,7 @@ impl Chats {
             let started = this.update(cx, |this, cx| {
                 let stale = this.dictation.generation != generation
                     || this.chosen_task() != Some(task_id)
-                    || this.on_home
+                    || !this.on_chat()
                     || this.sheet.is_some()
                     || this.jumping.is_some();
                 if stale {
@@ -314,7 +314,7 @@ impl Chats {
             return false;
         }
         if self.chosen_task() != Some(task_id)
-            || self.on_home
+            || !self.on_chat()
             || self.sheet.is_some()
             || self.jumping.is_some()
         {
