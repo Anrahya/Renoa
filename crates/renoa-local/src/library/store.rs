@@ -392,11 +392,12 @@ pub(super) fn delete_sync(
     principal: Option<Uuid>,
     raw_slug: &str,
     operation_id: Option<Uuid>,
+    expected_revision: Option<&str>,
 ) -> Result<bool, LibraryError> {
     let slug = validate_slug(raw_slug)?;
     let op_id = receipts::validate_operation_id(operation_id)?;
     let req_hash = op_id
-        .map(|_| receipts::request_hash("delete", &slug, &()))
+        .map(|_| receipts::request_hash("delete", &slug, &expected_revision))
         .transpose()?;
     let principal_text = principal.map(|id| id.to_string());
     let mut db = catalog::open_verified(database)?;
@@ -407,6 +408,24 @@ pub(super) fn delete_sync(
         && let Some(replayed) = receipts::lookup(&tx, id, principal_text.as_deref(), hash)?
     {
         return Ok(replayed);
+    }
+    if let Some(expected) = expected_revision
+        && let Some((board_id, rev)) = tx
+            .query_row(
+                "SELECT board_id, revision FROM host_library_items
+                 WHERE slug = ?1 AND (principal_id IS NULL OR principal_id = ?2)",
+                params![slug, principal_text],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(HostCatalogError::from)?
+    {
+        let current = revision_token(&board_id, u64::try_from(rev).unwrap_or(1));
+        if current != expected {
+            return Err(LibraryError::RevisionConflict {
+                current: Some(current),
+            });
+        }
     }
     let removed = tx
         .execute(

@@ -153,7 +153,10 @@ fn render_board(
             None => "Updated by Renoa".to_owned(),
         },
     };
-    let armed_delete = lib.confirm_delete.as_deref() == Some(item.slug.as_str());
+    let armed_delete = lib
+        .confirm_delete
+        .as_ref()
+        .is_some_and(|(slug, _)| slug == &item.slug);
     let pinned = item.pinned;
     let archived = item.archived;
     let linked = lib.linked;

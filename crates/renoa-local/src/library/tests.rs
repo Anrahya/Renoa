@@ -403,7 +403,7 @@ async fn enforces_concurrency_principal_isolation_and_agent_delete() {
         Err(LibraryError::PermissionDenied)
     ));
     assert!(
-        !lib.delete(Some(bob), "food-safety", None)
+        !lib.delete(Some(bob), "food-safety", None, None)
             .await
             .expect("non-owner delete")
     );
@@ -498,12 +498,12 @@ async fn assert_archive_and_agent_delete_survival(
         .expect("board survives agent deletion");
     assert_eq!(survivor.agent_id, None);
     assert!(
-        lib.delete(Some(alice), "food-safety", None)
+        lib.delete(Some(alice), "food-safety", None, None)
             .await
             .expect("delete")
     );
     assert!(
-        !lib.delete(Some(alice), "food-safety", None)
+        !lib.delete(Some(alice), "food-safety", None, None)
             .await
             .expect("delete again")
     );
@@ -588,7 +588,7 @@ async fn assert_stale_writes_after_delete_and_recreate(
 ) {
     // Deleting and recreating the slug produces a distinct incarnation revision.
     assert!(
-        lib.delete(Some(owner), "cart", Some(Uuid::new_v4()))
+        lib.delete(Some(owner), "cart", Some(Uuid::new_v4()), None)
             .await
             .expect("delete")
     );
@@ -642,7 +642,7 @@ async fn assert_stale_writes_after_delete_and_recreate(
             "cart",
             LibraryPatch {
                 operation_id: Some(Uuid::new_v4()),
-                expected_revision: Some(first_revision),
+                expected_revision: Some(first_revision.clone()),
                 pinned: Some(true),
                 ..LibraryPatch::default()
             },
@@ -652,6 +652,34 @@ async fn assert_stale_writes_after_delete_and_recreate(
         stale_patch,
         Err(LibraryError::RevisionConflict { .. })
     ));
+
+    // Conditional DELETE carrying the deleted incarnation's revision fails and preserves V2.
+    let stale_delete = lib
+        .delete(
+            Some(owner),
+            "cart",
+            Some(Uuid::new_v4()),
+            Some(&first_revision),
+        )
+        .await;
+    assert!(matches!(
+        stale_delete,
+        Err(LibraryError::RevisionConflict { .. })
+    ));
+    assert_eq!(
+        lib.get(Some(owner), "cart").await.expect("v2 intact").title,
+        "Cart V2"
+    );
+    assert!(
+        lib.delete(
+            Some(owner),
+            "cart",
+            Some(Uuid::new_v4()),
+            Some(&second.revision),
+        )
+        .await
+        .expect("matching revision deletes")
+    );
 }
 
 #[tokio::test]

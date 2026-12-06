@@ -74,11 +74,6 @@ impl Transcript {
             }
         }
 
-        if name == "library" {
-            self.open_library_calls
-                .insert((command_id, call_id.to_owned()));
-        }
-
         let label = label_for_tool(name, arguments, activity);
         let steps = self.active_traces.entry(command_id).or_default();
         if steps.len() < MAX_TRACE_STEPS {
@@ -97,15 +92,16 @@ impl Transcript {
         }
     }
 
-    /// Marks an in-flight tool call finished and records verified `library` mutations.
-    pub(super) fn record_tool_finish(
+    /// Records a verified `library` tool completion for live refresh (including
+    /// delegated agent-to-agent turns) and chat cards (for regular turns).
+    pub(super) fn record_library_finish(
         &mut self,
         command_id: CommandId,
         call_id: &str,
         output: &str,
         is_error: bool,
         fresh: bool,
-        at_ms: i64,
+        is_request: bool,
     ) {
         if self
             .open_library_calls
@@ -116,11 +112,23 @@ impl Transcript {
             if fresh {
                 self.live_library_events.push(ev.clone());
             }
-            let list = self.active_library_updates.entry(command_id).or_default();
-            if list.len() < MAX_TRACE_STEPS {
-                list.push(ev);
+            if !is_request {
+                let list = self.active_library_updates.entry(command_id).or_default();
+                if list.len() < MAX_TRACE_STEPS {
+                    list.push(ev);
+                }
             }
         }
+    }
+
+    /// Marks an in-flight tool call finished.
+    pub(super) fn record_tool_finish(
+        &mut self,
+        command_id: CommandId,
+        call_id: &str,
+        is_error: bool,
+        at_ms: i64,
+    ) {
         let Some(idx) = self.open_tools.remove(&(command_id, call_id.to_owned())) else {
             return;
         };
@@ -174,6 +182,49 @@ impl Transcript {
     /// Drains fresh live `library` updates so the open Library pane refreshes immediately.
     pub fn take_live_library_events(&mut self) -> Vec<LibraryToolEvent> {
         std::mem::take(&mut self.live_library_events)
+    }
+
+    /// Adds a line, unless it says nothing. An agent exchange or system-run
+    /// chip always shows: its label says something even when its text is empty.
+    pub(super) fn say(
+        &mut self,
+        speaker: Speaker,
+        text: &str,
+        failed: bool,
+        at_ms: Option<i64>,
+        fresh: bool,
+    ) {
+        self.say_with_details(speaker, text, failed, at_ms, fresh, Vec::new(), Vec::new());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn say_with_details(
+        &mut self,
+        speaker: Speaker,
+        text: &str,
+        failed: bool,
+        at_ms: Option<i64>,
+        fresh: bool,
+        trace: Vec<WorkStep>,
+        library_updates: Vec<LibraryToolEvent>,
+    ) {
+        let text = text.trim();
+        if !text.is_empty()
+            || matches!(
+                speaker,
+                Speaker::AgentExchange(_) | Speaker::SystemRun { .. }
+            )
+        {
+            self.lines.push(Line {
+                speaker,
+                text: text.to_owned(),
+                failed,
+                at_ms,
+                trace,
+                library_updates,
+            });
+            self.arrived.push(fresh.then(Instant::now));
+        }
     }
 
     /// If a turn ended cleanly after folding an intermediate assistant note into

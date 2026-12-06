@@ -307,6 +307,8 @@ pub struct BlockItemRef {
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryDelete {
     pub operation_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 /// Structured summary parsed from a successful `library` tool call's JSON output.
@@ -378,18 +380,18 @@ impl LibraryToolEvent {
     }
 }
 
-/// Validates a canonical Library board slug (matching Host storage rules):
-/// 1..=63 chars of `[a-z0-9-]`, no leading/trailing `-`, no `--`.
+/// Validates a canonical Library board slug (matching Host `validate_slug`):
+/// 1..=63 chars of `[a-z0-9-]`, starting and ending with `[a-z0-9]`.
 pub fn is_valid_slug(raw: &str) -> bool {
-    let len = raw.len();
-    if len == 0 || len > 63 {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
         return false;
     }
-    if raw.starts_with('-') || raw.ends_with('-') || raw.contains("--") {
-        return false;
-    }
-    raw.bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let valid_body = |b: u8| valid_edge(b) || b == b'-';
+    valid_edge(bytes[0])
+        && valid_edge(bytes[bytes.len() - 1])
+        && bytes.iter().all(|&b| valid_body(b))
 }
 
 /// Formats an optional numeric amount with a currency symbol or code.

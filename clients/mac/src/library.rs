@@ -9,7 +9,10 @@ mod mutate;
 mod tests;
 mod view;
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, Render, SharedString, Task, Window,
@@ -40,10 +43,16 @@ pub struct Library {
     selected_slug: Option<String>,
     board: Loaded<LibraryItem>,
     show_archived: bool,
-    confirm_delete: Option<String>,
+    /// Armed two-step delete target `(slug, expected_revision)`.
+    confirm_delete: Option<(String, String)>,
     notice: Option<SharedString>,
     /// Stable `operation_id` per in-flight mutation key so retries stay idempotent.
     pending_ops: HashMap<String, Uuid>,
+    /// Slug currently running a Host patch, plus serialized FIFO queue of follow-up patches.
+    patch_in_flight: Option<String>,
+    patch_queue: VecDeque<mutate::QueuedPatch>,
+    /// Failed quick-add drafts queued to restore into empty inputs on next render.
+    restore_drafts: HashMap<String, String>,
     /// Lazy window-bound inputs: sidebar filter and per-checklist quick-add fields.
     filter_input: Option<Entity<InputState>>,
     add_inputs: HashMap<String, Entity<InputState>>,
@@ -88,6 +97,9 @@ impl Library {
             confirm_delete: None,
             notice: None,
             pending_ops: HashMap::new(),
+            patch_in_flight: None,
+            patch_queue: VecDeque::new(),
+            restore_drafts: HashMap::new(),
             filter_input: None,
             add_inputs: HashMap::new(),
             add_inputs_slug: None,
@@ -203,6 +215,7 @@ impl Library {
             self.board = Loaded::Waiting;
             self.confirm_delete = None;
             self.notice = None;
+            self.restore_drafts.clear();
             self.add_inputs.clear();
             self.add_inputs_slug = Some(slug.clone());
         }
@@ -347,30 +360,34 @@ impl Library {
     ) -> Entity<InputState> {
         if self.add_inputs_slug != self.selected_slug {
             self.add_inputs.clear();
+            self.restore_drafts.clear();
             self.add_inputs_slug = self.selected_slug.clone();
         }
-        if let Some(existing) = self.add_inputs.get(block_id) {
-            return existing.clone();
-        }
-        let state = cx.new(|cx| InputState::new(window, cx).placeholder("Add item…"));
-        let bid = block_id.to_owned();
-        cx.subscribe_in(
-            &state,
-            window,
-            move |this, input, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    let value = input.read(cx).value().trim().to_owned();
-                    if !value.is_empty() {
-                        input.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.add_checklist_item(bid.clone(), value, cx);
+        let state = if let Some(existing) = self.add_inputs.get(block_id) {
+            existing.clone()
+        } else {
+            let state = cx.new(|cx| InputState::new(window, cx).placeholder("Add item…"));
+            let bid = block_id.to_owned();
+            cx.subscribe_in(
+                &state,
+                window,
+                move |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.submit_add_input(bid.clone(), window, cx);
                     }
-                }
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
-        )
-        .detach();
-        self.add_inputs.insert(block_id.to_owned(), state.clone());
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            )
+            .detach();
+            self.add_inputs.insert(block_id.to_owned(), state.clone());
+            state
+        };
+        if let Some(draft) = self.restore_drafts.remove(block_id)
+            && state.read(cx).value().trim().is_empty()
+        {
+            state.update(cx, |s, cx| s.set_value(draft, window, cx));
+        }
         state
     }
 

@@ -150,10 +150,11 @@ fn tool_output_parser_accepts_mutations_and_rejects_reads_and_bad_slugs() {
 
     assert!(is_valid_slug("shopping-cart"));
     assert!(is_valid_slug("q4-2026"));
+    assert!(is_valid_slug("meal--plan"));
     assert!(!is_valid_slug(""));
     assert!(!is_valid_slug("Upper"));
-    assert!(!is_valid_slug("bad--slug"));
     assert!(!is_valid_slug("-leading"));
+    assert!(!is_valid_slug("trailing-"));
     assert_eq!(format_amount(120.0, Some("INR")), "₹120");
     assert_eq!(format_amount(12.5, Some("USD")), "$12.50");
 }
@@ -335,19 +336,40 @@ fn delete_requires_two_steps_and_live_refresh_reloads_open_board(cx: &mut TestAp
         assert_eq!(lib.selected_board().unwrap().revision, "b1:4");
     });
 
-    // First delete click only arms confirmation without calling Host.
+    // First delete click only arms confirmation with the displayed revision without calling Host.
     scripted.lib.update(cx, |lib, cx| lib.request_delete(cx));
     scripted.serve(cx, |_, path, _| panic!("first click must not call {path}"));
     assert_eq!(
         scripted
             .lib
             .read_with(cx, |lib, _| lib.confirm_delete.clone()),
-        Some("shopping-cart".to_owned())
+        Some(("shopping-cart".to_owned(), "b1:4".to_owned()))
     );
 
-    // Second delete click deletes with operation_id.
-    let deleted_body = Mutex::new(None);
+    // Second delete click gets 409 Conflict -> reloads newer revision and requires re-confirmation.
     scripted.lib.update(cx, |lib, cx| lib.request_delete(cx));
+    scripted.serve(cx, |method, path, body| match (method, path) {
+        (HostMethod::Post, "/v1/host/library/shopping-cart/delete") => {
+            let parsed: serde_json::Value = serde_json::from_str(body.unwrap()).unwrap();
+            assert_eq!(parsed["expected_revision"], "b1:4");
+            Answer::Conflict
+        }
+        (HostMethod::Get, "/v1/host/library/shopping-cart") => {
+            Answer::Said(board_json("b1:5", true, "agent"))
+        }
+        (HostMethod::Get, "/v1/host/library") => Answer::Said(page_one_json(None)),
+        other => panic!("unexpected call: {other:?}"),
+    });
+    scripted.lib.read_with(cx, |lib, _| {
+        assert_eq!(lib.selected_board().unwrap().revision, "b1:5");
+        assert!(lib.confirm_delete.is_none());
+        assert!(lib.notice.is_some());
+    });
+
+    // Re-arm and confirm against b1:5 deletes with operation_id + expected_revision.
+    scripted.lib.update(cx, |lib, cx| lib.request_delete(cx));
+    scripted.lib.update(cx, |lib, cx| lib.request_delete(cx));
+    let deleted_body = Mutex::new(None);
     scripted.serve(cx, |method, path, body| {
         assert_eq!(method, HostMethod::Post);
         assert_eq!(path, "/v1/host/library/shopping-cart/delete");
@@ -357,8 +379,115 @@ fn delete_requires_two_steps_and_live_refresh_reloads_open_board(cx: &mut TestAp
     let body: serde_json::Value =
         serde_json::from_str(&deleted_body.into_inner().unwrap().unwrap()).unwrap();
     assert!(Uuid::parse_str(body["operation_id"].as_str().unwrap()).is_ok());
+    assert_eq!(body["expected_revision"], "b1:5");
     scripted.lib.read_with(cx, |lib, _| {
         assert_eq!(lib.active_count(), 0);
         assert!(lib.selected_board().is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn rapid_successive_toggles_serialize_and_chain_revisions_without_conflict(
+    cx: &mut TestAppContext,
+) {
+    let two_item_board = |rev: &str, milk: bool, eggs: bool| {
+        serde_json::json!({
+            "slug": "shopping-cart",
+            "title": "Shopping Cart",
+            "subtitle": "Weekly groceries",
+            "kind": "living",
+            "pinned": true,
+            "archived": false,
+            "revision": rev,
+            "agent_id": null,
+            "updated_by": "owner",
+            "blocks": [{
+                "type": "checklist",
+                "id": "groceries",
+                "title": "Groceries",
+                "currency": "INR",
+                "items": [
+                    { "id": "milk", "label": "Milk", "checked": milk },
+                    { "id": "eggs", "label": "Eggs", "checked": eggs }
+                ]
+            }],
+            "created_at_ms": 1_700_000_000_000_i64,
+            "updated_at_ms": 1_700_000_100_000_i64
+        })
+        .to_string()
+    };
+
+    let mut scripted = Scripted::open(cx);
+    scripted.serve(cx, |_, path, _| match path {
+        "/v1/host/library" => Answer::Said(page_one_json(None)),
+        "/v1/host/library/shopping-cart" => Answer::Said(two_item_board("b1:1", false, false)),
+        _ => Answer::Missing,
+    });
+
+    // Fire two toggles back-to-back before the first Host call returns.
+    scripted.lib.update(cx, |lib, cx| {
+        lib.toggle_item("groceries".to_owned(), "milk".to_owned(), true, cx);
+        lib.toggle_item("groceries".to_owned(), "eggs".to_owned(), true, cx);
+    });
+
+    let seen_revs = Mutex::new(Vec::new());
+    scripted.serve(cx, |method, path, body| {
+        assert_eq!(method, HostMethod::Post);
+        assert_eq!(path, "/v1/host/library/shopping-cart/patch");
+        let parsed: serde_json::Value = serde_json::from_str(body.unwrap()).unwrap();
+        let rev = parsed["expected_revision"].as_str().unwrap().to_owned();
+        let item_id = parsed["toggle_item"]["item_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        seen_revs
+            .lock()
+            .unwrap()
+            .push((item_id.clone(), rev.clone()));
+        match (item_id.as_str(), rev.as_str()) {
+            ("milk", "b1:1") => Answer::Said(two_item_board("b1:2", true, false)),
+            ("eggs", "b1:2") => Answer::Said(two_item_board("b1:3", true, true)),
+            other => panic!("unexpected revision chain: {other:?}"),
+        }
+    });
+
+    assert_eq!(
+        seen_revs.into_inner().unwrap(),
+        vec![
+            ("milk".to_owned(), "b1:1".to_owned()),
+            ("eggs".to_owned(), "b1:2".to_owned()),
+        ]
+    );
+    scripted.lib.read_with(cx, |lib, _| {
+        let board = lib.selected_board().expect("board open");
+        assert_eq!(board.revision, "b1:3");
+        assert!(lib.notice.is_none());
+        let Block::Checklist { items, .. } = &board.blocks[0] else {
+            panic!("checklist");
+        };
+        assert!(items[0].checked && items[1].checked);
+    });
+}
+
+#[gpui_kit::test]
+fn failed_checklist_add_preserves_draft_for_restore(cx: &mut TestAppContext) {
+    let mut scripted = Scripted::open(cx);
+    scripted.serve(cx, |_, path, _| match path {
+        "/v1/host/library" => Answer::Said(page_one_json(None)),
+        "/v1/host/library/shopping-cart" => Answer::Said(board_json("b1:1", false, "agent")),
+        _ => Answer::Missing,
+    });
+
+    scripted.lib.update(cx, |lib, cx| {
+        lib.add_checklist_item("groceries".to_owned(), "Decaf coffee".to_owned(), cx);
+    });
+    scripted.serve(cx, |_, _, _| Answer::Lost);
+
+    scripted.lib.read_with(cx, |lib, _| {
+        assert_eq!(
+            lib.restore_drafts.get("groceries").map(String::as_str),
+            Some("Decaf coffee")
+        );
+        assert!(lib.notice.is_some());
     });
 }

@@ -321,7 +321,7 @@ async fn run_delete(
     slug: &str,
 ) -> Result<ToolOutput, ToolError> {
     let removed = library
-        .delete(turn.principal, slug, None)
+        .delete(turn.principal, slug, None, None)
         .await
         .map_err(|e| map_error(&e, false))?;
     encode_json(&json!({

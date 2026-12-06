@@ -1037,3 +1037,65 @@ fn library_tool_completions_attach_chat_cards_and_ignore_spoofed_or_failed_calls
         Some("Added Milk")
     );
 }
+
+#[test]
+fn delegated_agent_request_library_edit_emits_live_refresh() {
+    let mut transcript = Transcript::default();
+    let task_id = TaskId::new();
+    let append_json = r#"{"action":"append","slug":"shopping-cart","title":"Shopping Cart","kind":"living","revision":"b1:2","block_count":1,"updated_by":"agent","block_id":"groceries","item_label":"Bread"}"#;
+
+    // Incoming agent-to-agent Request command (tracked in request_lines as an exchange pill).
+    let req = from_agent(
+        task_id,
+        1,
+        "Renoa",
+        AgentMessageKind::Request,
+        "Add Bread to the Shopping Cart",
+    );
+    let cmd = command_id_of(&req);
+    transcript.apply(&req, 1_000);
+    let exec = |seq, ms, kind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: ExecutionId::new(),
+                sequence: seq,
+                recorded_at_ms: ms,
+                kind,
+            },
+        },
+    };
+    transcript.apply(
+        &exec(
+            2,
+            1_100,
+            ExecutionEventKind::ToolStarted {
+                call_id: "delegated-lib".to_owned(),
+                name: "library".to_owned(),
+                arguments: serde_json::json!({}),
+                activity: None,
+            },
+        ),
+        1_100,
+    );
+    transcript.apply(
+        &exec(
+            3,
+            1_200,
+            ExecutionEventKind::ToolFinished {
+                call_id: "delegated-lib".to_owned(),
+                output: append_json.to_owned(),
+                is_error: false,
+            },
+        ),
+        1_200,
+    );
+    let live = transcript.take_live_library_events();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].slug, "shopping-cart");
+    assert_eq!(live[0].item_label.as_deref(), Some("Bread"));
+}

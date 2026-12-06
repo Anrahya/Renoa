@@ -388,7 +388,12 @@ mod tests {
         );
         assert_eq!(library_slug("renoa-library:Shopping-Cart"), None);
         assert_eq!(library_slug("renoa-library:shopping-cart/extra"), None);
-        assert_eq!(library_slug("renoa-library:shopping--cart"), None);
+        assert_eq!(
+            library_slug("renoa-library:meal--plan"),
+            Some("meal--plan".to_owned())
+        );
+        assert_eq!(library_slug("renoa-library:-leading"), None);
+        assert_eq!(library_slug("renoa-library:trailing-"), None);
         assert_eq!(library_slug("renoa-library:"), None);
         assert_eq!(
             prepare_reply_markdown(

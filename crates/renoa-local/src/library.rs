@@ -171,16 +171,21 @@ impl Library {
     /// Deletes a board reachable by `principal`, returning whether a row was removed.
     ///
     /// # Errors
-    /// Returns [`LibraryError::Invalid`], [`LibraryError::OperationReused`], or storage errors.
+    /// Returns [`LibraryError::Invalid`], [`LibraryError::RevisionConflict`],
+    /// [`LibraryError::OperationReused`], or storage errors.
     pub async fn delete(
         &self,
         principal: Option<Uuid>,
         slug: &str,
         operation_id: Option<Uuid>,
+        expected_revision: Option<&str>,
     ) -> Result<bool, LibraryError> {
         let db = self.database.clone();
         let slug = slug.to_owned();
-        tokio::task::spawn_blocking(move || store::delete_sync(&db, principal, &slug, operation_id))
-            .await?
+        let expected = expected_revision.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            store::delete_sync(&db, principal, &slug, operation_id, expected.as_deref())
+        })
+        .await?
     }
 }

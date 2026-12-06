@@ -361,6 +361,10 @@ impl Transcript {
                         self.working = true;
                         self.active_command = Some(*command_id);
                         self.doing = activity.as_deref().and_then(normalize_activity);
+                        if name == "library" {
+                            self.open_library_calls
+                                .insert((*command_id, call_id.clone()));
+                        }
                         if name == "message_agent" {
                             if let Some((to, body)) = parse_message_agent_args(arguments) {
                                 self.pending_sends
@@ -382,6 +386,15 @@ impl Transcript {
                         output,
                         is_error,
                     } => {
+                        let is_request = self.request_lines.contains_key(command_id);
+                        self.record_library_finish(
+                            *command_id,
+                            call_id,
+                            output,
+                            *is_error,
+                            fresh,
+                            is_request,
+                        );
                         if let Some((to, body)) =
                             self.pending_sends.remove(&(*command_id, call_id.clone()))
                         {
@@ -398,13 +411,11 @@ impl Transcript {
                                     fresh,
                                 );
                             }
-                        } else if !self.request_lines.contains_key(command_id) {
+                        } else if !is_request {
                             self.record_tool_finish(
                                 *command_id,
                                 call_id,
-                                output,
                                 *is_error,
-                                fresh,
                                 event.recorded_at_ms,
                             );
                         }
@@ -425,42 +436,6 @@ impl Transcript {
         self.doing = None;
         self.draft = None;
         self.speaking_until = None;
-    }
-
-    /// Adds a line, unless it says nothing. An agent exchange or system-run
-    /// chip always shows: its label says something even when its text is empty.
-    fn say(&mut self, speaker: Speaker, text: &str, failed: bool, at_ms: Option<i64>, fresh: bool) {
-        self.say_with_details(speaker, text, failed, at_ms, fresh, Vec::new(), Vec::new());
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn say_with_details(
-        &mut self,
-        speaker: Speaker,
-        text: &str,
-        failed: bool,
-        at_ms: Option<i64>,
-        fresh: bool,
-        trace: Vec<WorkStep>,
-        library_updates: Vec<LibraryToolEvent>,
-    ) {
-        let text = text.trim();
-        if !text.is_empty()
-            || matches!(
-                speaker,
-                Speaker::AgentExchange(_) | Speaker::SystemRun { .. }
-            )
-        {
-            self.lines.push(Line {
-                speaker,
-                text: text.to_owned(),
-                failed,
-                at_ms,
-                trace,
-                library_updates,
-            });
-            self.arrived.push(fresh.then(Instant::now));
-        }
     }
 }
 

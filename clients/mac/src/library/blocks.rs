@@ -124,7 +124,6 @@ fn render_checklist(
     let linked = lib.linked;
     let bid_clear = block_id.to_owned();
     let bid_add = block_id.to_owned();
-    let add_input_submit = add_input.clone();
 
     let header = div()
         .w_full()
@@ -326,11 +325,7 @@ fn render_checklist(
                     btn.cursor_pointer()
                         .hover(|b| b.bg(palette.hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let val = add_input_submit.read(cx).value().trim().to_owned();
-                            if !val.is_empty() {
-                                add_input_submit.update(cx, |s, cx| s.set_value("", window, cx));
-                                this.add_checklist_item(bid_add.clone(), val, cx);
-                            }
+                            this.submit_add_input(bid_add.clone(), window, cx);
                         }))
                 })
                 .child(icons::svg(
