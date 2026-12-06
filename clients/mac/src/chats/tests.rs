@@ -173,6 +173,7 @@ fn the_chats_follow_the_first_agent_show_its_turn_and_send_what_the_owner_types(
         text,
         steer: true,
         sent: None,
+        ..
     }) = chat_command(&mut asked)
     else {
         panic!("Enter sends the message to join any running turn");
@@ -2044,6 +2045,7 @@ fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
         text,
         steer: true,
         sent: None,
+        ..
     }) = chat_command(&mut asked)
     else {
         panic!("clicking an inline visual action must send its reply");
@@ -2077,6 +2079,7 @@ fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
                     failed: false,
                     at_ms: Some(1_700_000_000_000),
                     trace: Vec::new(),
+                    library_updates: Vec::new(),
                 },
                 crate::chat::Line {
                     speaker: crate::chat::Speaker::Agent,
@@ -2084,6 +2087,7 @@ fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
                     failed: false,
                     at_ms: Some(1_700_000_001_000),
                     trace: Vec::new(),
+                    library_updates: Vec::new(),
                 },
             ],
             working: false,
@@ -2552,4 +2556,273 @@ fn home_command_center_quick_ask_and_sidebar_status_indicators(cx: &mut TestAppC
         quick_sent,
         Some((main_task, "Check today's portfolio".to_owned()))
     );
+}
+
+#[gpui_kit::test]
+fn library_sidebar_board_blocks_inline_chat_card_live_sync_and_ask_bar(cx: &mut TestAppContext) {
+    let main_id = Uuid::from_u128(0xbb);
+    let node_id = NodeId::from_uuid(Uuid::from_u128(0x11));
+    let main_agent = TargetSummary {
+        node_id,
+        target: TargetRef::new(format!("agent:{main_id}")),
+        name: "Renoa".to_owned(),
+        purpose: None,
+        primary: true,
+    };
+    let main_task = app_chat_task_id(main_agent.node_id, main_agent.target.as_str());
+
+    let (window, chats, mut asked, updates) = open(cx);
+    updates.send(Update::Linked(true)).expect("chats listen");
+    updates
+        .send(Update::Agents(vec![main_agent]))
+        .expect("chats listen");
+    updates
+        .send(Update::Main(Some(main_id)))
+        .expect("chats listen");
+    cx.run_until_parked();
+
+    let list_json = serde_json::json!({
+        "items": [{
+            "slug": "shopping-cart",
+            "title": "Shopping Cart",
+            "subtitle": "Weekly groceries",
+            "kind": "living",
+            "pinned": true,
+            "archived": false,
+            "revision": "b1:1",
+            "agent_id": main_id.to_string(),
+            "updated_by": "agent",
+            "block_count": 6,
+            "created_at_ms": 1_700_000_000_000_i64,
+            "updated_at_ms": 1_700_000_100_000_i64
+        }],
+        "next_cursor": null
+    })
+    .to_string();
+    let board_json = serde_json::json!({
+        "slug": "shopping-cart",
+        "title": "Shopping Cart",
+        "subtitle": "Weekly groceries",
+        "kind": "living",
+        "pinned": true,
+        "archived": false,
+        "revision": "b1:1",
+        "agent_id": main_id.to_string(),
+        "updated_by": "agent",
+        "blocks": [
+            {
+                "type": "checklist",
+                "id": "groceries",
+                "title": "Groceries",
+                "currency": "INR",
+                "items": [
+                    { "id": "milk", "label": "Milk", "meta": "2L", "amount": 120.0, "checked": false }
+                ]
+            },
+            {
+                "type": "entries",
+                "id": "notes",
+                "title": "Store Notes",
+                "items": [{
+                    "id": "e1",
+                    "title": "Organic Dairy",
+                    "subtitle": "Corner shop",
+                    "status": "success",
+                    "status_label": "In Stock",
+                    "fields": [{ "label": "Aisle", "value": "3" }],
+                    "body": "Fresh stock on mornings.",
+                    "date": "Today"
+                }]
+            },
+            {
+                "type": "metrics",
+                "id": "budget",
+                "title": "Weekly Spend",
+                "items": [{ "label": "Estimate", "value": "₹120", "note": "1 item", "status": "info" }]
+            },
+            {
+                "type": "table",
+                "id": "stores",
+                "title": "Comparison",
+                "columns": ["Store", "Total"],
+                "rows": [["Local", "₹120"]]
+            },
+            {
+                "type": "chart",
+                "id": "trend",
+                "title": "Spend Trend",
+                "chart_type": "area",
+                "x": ["W1", "W2"],
+                "series": [{ "name": "Groceries", "values": [400.0, 450.0] }]
+            },
+            {
+                "type": "markdown",
+                "id": "summary",
+                "title": "Notes",
+                "body": "Remember reusable bags."
+            }
+        ],
+        "created_at_ms": 1_700_000_000_000_i64,
+        "updated_at_ms": 1_700_000_100_000_i64
+    })
+    .to_string();
+
+    let serve_host = |asked: &mut mpsc::UnboundedReceiver<Command>, seen: &mut Vec<String>| {
+        let mut sent = Vec::new();
+        while let Ok(command) = asked.try_recv() {
+            match command {
+                Command::Host(call) => {
+                    seen.push(call.path.clone());
+                    let body = match call.path.as_str() {
+                        "/v1/host/library" => list_json.clone(),
+                        "/v1/host/library/shopping-cart" => board_json.clone(),
+                        "/v1/host/feed" => {
+                            r#"{"today":"Quiet","unread":0,"seen_through":0,"items":[],"next_before":null}"#
+                                .to_owned()
+                        }
+                        "/v1/host" => r#"{"automations":[]}"#.to_owned(),
+                        _ => "{}".to_owned(),
+                    };
+                    let _ = call.answered.send(crate::link::host::Answer::Said(body));
+                }
+                Command::Send {
+                    task_id,
+                    text,
+                    context,
+                    ..
+                } => sent.push((task_id, text, context)),
+                _ => {}
+            }
+        }
+        sent
+    };
+
+    let mut seen_paths = Vec::new();
+    serve_host(&mut asked, &mut seen_paths);
+    cx.run_until_parked();
+    serve_host(&mut asked, &mut seen_paths);
+    cx.run_until_parked();
+
+    // 1. Click Library in the sidebar and render all 6 block types + Ask bar.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("library-row").is_some());
+        window.click("library-row", cx);
+        window.render_frame(cx);
+    })
+    .expect("open Library from sidebar");
+    cx.run_until_parked();
+    serve_host(&mut asked, &mut seen_paths);
+    cx.run_until_parked();
+    serve_host(&mut asked, &mut seen_paths);
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(chats.read(cx).on_library);
+        assert!(window.try_find("library-view").is_some());
+        assert!(window.try_find("lib-pin-btn").is_some());
+        assert!(window.try_find("library-composer").is_some());
+
+        // 2. Ask Renoa from the docked board bar sends board context & opens chat.
+        chats.update(cx, |chats, cx| {
+            chats.library_composer.update(cx, |composer, cx| {
+                composer.set_value("Add eggs", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("library-send", cx);
+        window.render_frame(cx);
+        assert!(!chats.read(cx).on_library);
+        assert_eq!(chats.read(cx).chosen_task(), Some(main_task));
+    })
+    .expect("render Library and send Ask bar");
+    cx.run_until_parked();
+    let sent = serve_host(&mut asked, &mut seen_paths);
+    assert_eq!(
+        sent,
+        vec![(
+            main_task,
+            "Add eggs".to_owned(),
+            Some("Sent from Library board \"Shopping Cart\" (slug: shopping-cart).".to_owned()),
+        )]
+    );
+
+    // 3. Deliver a live `library` tool completion + reply -> triggers live Library refresh
+    // and renders a clickable inline chat card that opens the board in Library.
+    seen_paths.clear();
+    let cmd = CommandId::new();
+    let now = crate::notice::now_ms();
+    let exec = |seq, kind| TaskEvent {
+        event_id: renoa_rcp_wire::TaskEventId::new(),
+        task_id: main_task,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: ExecutionId::new(),
+                sequence: seq,
+                recorded_at_ms: now,
+                kind,
+            },
+        },
+    };
+    let append_out = r#"{"action":"append","slug":"shopping-cart","title":"Shopping Cart","kind":"living","revision":"b1:2","block_count":6,"updated_by":"agent","block_id":"groceries","item_label":"Eggs"}"#;
+    updates
+        .send(Update::Events(vec![
+            exec(
+                1,
+                ExecutionEventKind::ToolStarted {
+                    call_id: "c-lib".to_owned(),
+                    name: "library".to_owned(),
+                    arguments: serde_json::json!({}),
+                    activity: None,
+                },
+            ),
+            exec(
+                2,
+                ExecutionEventKind::ToolFinished {
+                    call_id: "c-lib".to_owned(),
+                    output: append_out.to_owned(),
+                    is_error: false,
+                },
+            ),
+            exec(
+                3,
+                ExecutionEventKind::AssistantMessage {
+                    text: "Added Eggs to [Shopping Cart](renoa-library:shopping-cart).".to_owned(),
+                },
+            ),
+        ]))
+        .expect("chats listen");
+    cx.run_until_parked();
+    serve_host(&mut asked, &mut seen_paths);
+    cx.run_until_parked();
+
+    assert!(
+        seen_paths.iter().any(|p| p == "/v1/host/library"),
+        "live library tool finish refreshes board list: {seen_paths:?}"
+    );
+    assert!(
+        seen_paths
+            .iter()
+            .any(|p| p == "/v1/host/library/shopping-cart"),
+        "live library tool finish refreshes open board: {seen_paths:?}"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("library-card", 0usize)).is_some(),
+            "inline Library chat card renders under reply"
+        );
+        window.click(("library-card", 0usize), cx);
+        window.render_frame(cx);
+        assert!(
+            chats.read(cx).on_library,
+            "clicking inline chat card opens Library view"
+        );
+    })
+    .expect("click inline Library chat card");
 }

@@ -25,6 +25,7 @@ use crate::{
     chat::{Line, Transcript, WorkStep, app_chat_task_id},
     face::Look,
     home::Home,
+    library::Library,
     link::{Command, Update, host_agent},
     theme::Palette,
 };
@@ -88,6 +89,7 @@ pub struct Chats {
     expanded_exchanges: HashSet<(TaskId, usize)>,
     composer: Entity<TextareaState>,
     home_composer: Entity<TextareaState>,
+    library_composer: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     /// Whether the scroller's last row is the agent at work.
     shown_working: bool,
@@ -104,14 +106,18 @@ pub struct Chats {
     /// How many sheets have opened, so each rises afresh.
     sheets_opened: usize,
     home: Entity<Home>,
+    library: Entity<Library>,
     /// Whether Home shows rather than the chosen chat.
     on_home: bool,
+    /// Whether Library shows rather than Home or the chosen chat.
+    on_library: bool,
     /// Whether the left sidebar is shown.
     sidebar_open: bool,
     /// Counts sidebar toggles so each open or collapse animates once.
     sidebar_toggled: usize,
-    /// Holds the keys while Home shows: Home tracks it.
+    /// Holds the keys while Home or Library shows.
     home_focus: FocusHandle,
+    library_focus: FocusHandle,
     _home_events: Subscription,
     /// The chats the owner opened, for Ctrl+Tab.
     recent: recent::Recent,
@@ -157,12 +163,16 @@ impl Chats {
                 .submit_on_enter(true)
         });
         let home_composer = Self::new_home_composer(window, cx);
+        let library_composer = Self::new_library_composer(window, cx);
         let home = cx.new(|cx| Home::new(commands.clone(), Vec::new(), cx));
+        let library = cx.new(|cx| Library::new(commands.clone(), Vec::new(), cx));
         let _home_events = cx.subscribe_in(&home, window, Self::on_home);
         cx.observe(&home, |_, _, cx| cx.notify()).detach();
+        cx.observe(&library, |_, _, cx| cx.notify()).detach();
         // The keys reach the chats through whatever has focus inside them,
         // so something must from the start: Home, which shows first.
         let home_focus = cx.focus_handle();
+        let library_focus = cx.focus_handle();
         window.focus(&home_focus, cx);
         cx.subscribe_in(
             &composer,
@@ -233,6 +243,7 @@ impl Chats {
             expanded_exchanges: HashSet::new(),
             composer,
             home_composer,
+            library_composer,
             scroller,
             shown_working: false,
             opened: Instant::now(),
@@ -244,10 +255,13 @@ impl Chats {
             jumping: None,
             sheets_opened: 0,
             home,
+            library,
             on_home: true,
+            on_library: false,
             sidebar_open: true,
             sidebar_toggled: 0,
             home_focus,
+            library_focus,
             _home_events,
             recent: recent::Recent::default(),
             setup_links: connect::SetupLinks::default(),
@@ -259,14 +273,9 @@ impl Chats {
         chats
     }
 
-    /// Shows or hides the left sidebar and keeps focus in the active view.
-    pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_open = !self.sidebar_open;
-        self.sidebar_toggled += 1;
-        if self.sheet.is_none() && self.jumping.is_none() {
-            self.refocus(window, cx);
-        }
-        cx.notify();
+    /// Whether a conversation (not Home or Library) is currently displayed.
+    pub(super) const fn on_chat(&self) -> bool {
+        !self.on_home && !self.on_library
     }
 
     fn chosen_task(&self) -> Option<TaskId> {
@@ -341,7 +350,7 @@ impl Chats {
         }
         self.chosen = Some(Chosen { task_id, name });
         let end = dictate::end_position(&draft);
-        let focus_composer = !self.on_home && self.sheet.is_none() && self.jumping.is_none();
+        let focus_composer = self.on_chat() && self.sheet.is_none() && self.jumping.is_none();
         self.composer.update(cx, |composer, cx| {
             composer.set_value(draft, window, cx);
             if focus_composer {
@@ -400,21 +409,6 @@ impl Chats {
             expanded,
         }
     }
-
-    /// Toggles an expandable row pill (exchange, work trace, or scheduled run) and remeasures it.
-    pub(super) fn toggle_exchange(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(task_id) = self.chosen_task() else {
-            return;
-        };
-        let key = (task_id, index);
-        if !self.expanded_exchanges.remove(&key) {
-            self.expanded_exchanges.insert(key);
-        }
-        self.scroller.update(cx, |scroller, cx| {
-            scroller.remeasure_items(index..index + 1, cx)
-        });
-        cx.notify();
-    }
 }
 
 impl Render for Chats {
@@ -428,6 +422,8 @@ impl Render for Chats {
         let sidebar = self.sidebar(palette, cx);
         let main_content = if self.on_home {
             self.home_pane(palette, window, cx).into_any_element()
+        } else if self.on_library {
+            self.library_pane(palette, window, cx).into_any_element()
         } else {
             self.conversation(palette, window, cx).into_any_element()
         };
@@ -479,6 +475,7 @@ mod dictate;
 mod home;
 mod jump;
 pub(crate) mod keys;
+mod library;
 mod overlay;
 mod recent;
 mod switcher;
@@ -488,5 +485,5 @@ mod screens;
 mod sidebar;
 #[cfg(test)]
 mod tests;
-mod thread;
+pub(crate) mod thread;
 mod updates;

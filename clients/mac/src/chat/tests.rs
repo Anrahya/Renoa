@@ -260,6 +260,7 @@ fn line(speaker: Speaker, text: &str, minute: i64) -> Line {
         failed: false,
         at_ms: Some(minute * MINUTE_MS),
         trace: Vec::new(),
+        library_updates: Vec::new(),
     }
 }
 
@@ -904,4 +905,197 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
     assert_eq!(transcript.lines()[2].text, "Reminder set for 5 PM.");
     assert_eq!(transcript.lines()[2].trace.len(), 1);
     assert_eq!(transcript.lines()[2].trace[0].label, "Scheduled follow-up");
+}
+
+#[test]
+fn library_tool_completions_attach_chat_cards_and_ignore_spoofed_or_failed_calls() {
+    let mut transcript = Transcript::default();
+    let task_id = TaskId::new();
+    let cmd = CommandId::new();
+    let exec = |seq, ms, kind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: ExecutionId::new(),
+                sequence: seq,
+                recorded_at_ms: ms,
+                kind,
+            },
+        },
+    };
+    let append_json = r#"{"action":"append","slug":"shopping-cart","title":"Shopping Cart","kind":"living","revision":"b1:2","block_count":1,"updated_by":"agent","block_id":"groceries","item_label":"Milk"}"#;
+
+    // 1. Spoofed non-library tool emitting identical JSON is ignored.
+    transcript.apply(
+        &exec(
+            1,
+            1_000,
+            ExecutionEventKind::ToolStarted {
+                call_id: "spoof".to_owned(),
+                name: "bash".to_owned(),
+                arguments: serde_json::json!({}),
+                activity: None,
+            },
+        ),
+        1_000,
+    );
+    transcript.apply(
+        &exec(
+            2,
+            1_100,
+            ExecutionEventKind::ToolFinished {
+                call_id: "spoof".to_owned(),
+                output: append_json.to_owned(),
+                is_error: false,
+            },
+        ),
+        1_100,
+    );
+    assert!(transcript.take_live_library_events().is_empty());
+
+    // 2. Failed library tool call is ignored.
+    transcript.apply(
+        &exec(
+            3,
+            1_200,
+            ExecutionEventKind::ToolStarted {
+                call_id: "failed-lib".to_owned(),
+                name: "library".to_owned(),
+                arguments: serde_json::json!({}),
+                activity: None,
+            },
+        ),
+        1_200,
+    );
+    transcript.apply(
+        &exec(
+            4,
+            1_300,
+            ExecutionEventKind::ToolFinished {
+                call_id: "failed-lib".to_owned(),
+                output: append_json.to_owned(),
+                is_error: true,
+            },
+        ),
+        1_300,
+    );
+    assert!(transcript.take_live_library_events().is_empty());
+
+    // 3. Verified library tool call attaches card to the agent reply and emits live refresh.
+    transcript.apply(
+        &exec(
+            5,
+            1_400,
+            ExecutionEventKind::ToolStarted {
+                call_id: "real-lib".to_owned(),
+                name: "library".to_owned(),
+                arguments: serde_json::json!({}),
+                activity: None,
+            },
+        ),
+        1_400,
+    );
+    transcript.apply(
+        &exec(
+            6,
+            1_500,
+            ExecutionEventKind::ToolFinished {
+                call_id: "real-lib".to_owned(),
+                output: append_json.to_owned(),
+                is_error: false,
+            },
+        ),
+        1_500,
+    );
+    let live = transcript.take_live_library_events();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].slug, "shopping-cart");
+    assert_eq!(live[0].item_label.as_deref(), Some("Milk"));
+
+    transcript.apply(
+        &exec(
+            7,
+            1_600,
+            ExecutionEventKind::AssistantMessage {
+                text: "Added Milk to your [Shopping Cart](renoa-library:shopping-cart).".to_owned(),
+            },
+        ),
+        1_600,
+    );
+    assert_eq!(transcript.lines().len(), 1);
+    assert_eq!(transcript.lines()[0].library_updates.len(), 1);
+    assert_eq!(
+        transcript.lines()[0].library_updates[0].headline(),
+        "Updated Shopping Cart"
+    );
+    assert_eq!(
+        transcript.lines()[0].library_updates[0].detail().as_deref(),
+        Some("Added Milk")
+    );
+}
+
+#[test]
+fn delegated_agent_request_library_edit_emits_live_refresh() {
+    let mut transcript = Transcript::default();
+    let task_id = TaskId::new();
+    let append_json = r#"{"action":"append","slug":"shopping-cart","title":"Shopping Cart","kind":"living","revision":"b1:2","block_count":1,"updated_by":"agent","block_id":"groceries","item_label":"Bread"}"#;
+
+    // Incoming agent-to-agent Request command (tracked in request_lines as an exchange pill).
+    let req = from_agent(
+        task_id,
+        1,
+        "Renoa",
+        AgentMessageKind::Request,
+        "Add Bread to the Shopping Cart",
+    );
+    let cmd = command_id_of(&req);
+    transcript.apply(&req, 1_000);
+    let exec = |seq, ms, kind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: ExecutionId::new(),
+                sequence: seq,
+                recorded_at_ms: ms,
+                kind,
+            },
+        },
+    };
+    transcript.apply(
+        &exec(
+            2,
+            1_100,
+            ExecutionEventKind::ToolStarted {
+                call_id: "delegated-lib".to_owned(),
+                name: "library".to_owned(),
+                arguments: serde_json::json!({}),
+                activity: None,
+            },
+        ),
+        1_100,
+    );
+    transcript.apply(
+        &exec(
+            3,
+            1_200,
+            ExecutionEventKind::ToolFinished {
+                call_id: "delegated-lib".to_owned(),
+                output: append_json.to_owned(),
+                is_error: false,
+            },
+        ),
+        1_200,
+    );
+    let live = transcript.take_live_library_events();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].slug, "shopping-cart");
+    assert_eq!(live[0].item_label.as_deref(), Some("Bread"));
 }

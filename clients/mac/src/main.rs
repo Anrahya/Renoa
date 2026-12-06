@@ -11,6 +11,7 @@ mod glass;
 mod home;
 mod icons;
 mod key;
+mod library;
 mod link;
 mod menus;
 mod notice;

@@ -2,12 +2,12 @@
 //! interactive charts (`gpui-component::chart`), Pele diagrams (`bezel-mermaid`),
 //! and A2UI-style clickable action controls.
 
-mod breakdown;
-mod charts;
+pub(crate) mod breakdown;
+pub(crate) mod charts;
 mod diagram;
-mod metrics;
+pub(crate) mod metrics;
 pub(super) mod parse;
-mod spec;
+pub(crate) mod spec;
 #[cfg(test)]
 mod tests;
 

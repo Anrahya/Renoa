@@ -9,6 +9,7 @@ use super::{
     Line, Speaker, Transcript,
     trace::{LiveDraft, MAX_TRACE_STEPS, WorkStep, WorkStepKind, label_for_tool},
 };
+use crate::library::model::LibraryToolEvent;
 
 impl Transcript {
     /// Active work steps (tools + folded interim progress notes) for the
@@ -65,6 +66,12 @@ impl Transcript {
                     finished_at_ms: Some(at_ms),
                 });
             }
+            if !prev.library_updates.is_empty() {
+                self.active_library_updates
+                    .entry(command_id)
+                    .or_default()
+                    .extend(prev.library_updates);
+            }
         }
 
         let label = label_for_tool(name, arguments, activity);
@@ -82,6 +89,35 @@ impl Transcript {
             });
             self.open_tools
                 .insert((command_id, call_id.to_owned()), idx);
+        }
+    }
+
+    /// Records a verified `library` tool completion for live refresh (including
+    /// delegated agent-to-agent turns) and chat cards (for regular turns).
+    pub(super) fn record_library_finish(
+        &mut self,
+        command_id: CommandId,
+        call_id: &str,
+        output: &str,
+        is_error: bool,
+        fresh: bool,
+        is_request: bool,
+    ) {
+        if self
+            .open_library_calls
+            .remove(&(command_id, call_id.to_owned()))
+            && !is_error
+            && let Some(ev) = LibraryToolEvent::parse_tool_output(output)
+        {
+            if fresh {
+                self.live_library_events.push(ev.clone());
+            }
+            if !is_request {
+                let list = self.active_library_updates.entry(command_id).or_default();
+                if list.len() < MAX_TRACE_STEPS {
+                    list.push(ev);
+                }
+            }
         }
     }
 
@@ -136,6 +172,61 @@ impl Transcript {
         self.active_traces.remove(&command_id).unwrap_or_default()
     }
 
+    /// Drains verified `library` tool updates accumulated for `command_id`.
+    pub(super) fn take_library_updates(&mut self, command_id: CommandId) -> Vec<LibraryToolEvent> {
+        self.active_library_updates
+            .remove(&command_id)
+            .unwrap_or_default()
+    }
+
+    /// Drains fresh live `library` updates so the open Library pane refreshes immediately.
+    pub fn take_live_library_events(&mut self) -> Vec<LibraryToolEvent> {
+        std::mem::take(&mut self.live_library_events)
+    }
+
+    /// Adds a line, unless it says nothing. An agent exchange or system-run
+    /// chip always shows: its label says something even when its text is empty.
+    pub(super) fn say(
+        &mut self,
+        speaker: Speaker,
+        text: &str,
+        failed: bool,
+        at_ms: Option<i64>,
+        fresh: bool,
+    ) {
+        self.say_with_details(speaker, text, failed, at_ms, fresh, Vec::new(), Vec::new());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn say_with_details(
+        &mut self,
+        speaker: Speaker,
+        text: &str,
+        failed: bool,
+        at_ms: Option<i64>,
+        fresh: bool,
+        trace: Vec<WorkStep>,
+        library_updates: Vec<LibraryToolEvent>,
+    ) {
+        let text = text.trim();
+        if !text.is_empty()
+            || matches!(
+                speaker,
+                Speaker::AgentExchange(_) | Speaker::SystemRun { .. }
+            )
+        {
+            self.lines.push(Line {
+                speaker,
+                text: text.to_owned(),
+                failed,
+                at_ms,
+                trace,
+                library_updates,
+            });
+            self.arrived.push(fresh.then(Instant::now));
+        }
+    }
+
     /// If a turn ended cleanly after folding an intermediate assistant note into
     /// its trace without emitting a later final message, restore that note as the
     /// visible agent reply so nothing the agent told the owner is ever lost.
@@ -147,6 +238,7 @@ impl Transcript {
     ) {
         self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
         let mut remaining = self.active_traces.remove(&command_id).unwrap_or_default();
+        let library_updates = self.take_library_updates(command_id);
         let Some(note_pos) = remaining
             .iter()
             .rposition(|step| matches!(step.kind, WorkStepKind::Note))
@@ -161,6 +253,7 @@ impl Transcript {
             failed: false,
             at_ms: Some(note.started_at_ms).or(at_ms),
             trace: tools,
+            library_updates,
         });
         self.arrived.push(fresh.then(Instant::now));
     }

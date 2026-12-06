@@ -27,7 +27,7 @@ struct SlicePoint {
 }
 
 /// Renders a crisp donut PieChart with legend and hover tooltips.
-pub(super) fn render_pie(
+pub(crate) fn render_pie(
     chart_id: usize,
     spec: &PieChartSpec,
     live: bool,

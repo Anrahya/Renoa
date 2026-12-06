@@ -6,8 +6,8 @@ use std::time::Duration;
 use gpui_kit::{
     Animation, AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, assets::IconName, div,
-    ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, assets::IconName,
+    div, ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _,
 };
 use renoa_rcp_wire::{TargetSummary, TaskId};
 
@@ -53,7 +53,7 @@ impl Chats {
             .position(|agent| {
                 Some(app_chat_task_id(agent.node_id, agent.target.as_str())) == chosen
             })
-            .filter(|_| !self.on_home);
+            .filter(|_| self.on_chat());
         let has_pin_gap = self.agents.len() > 1;
         let home_state = self.home.read(cx);
         let rows = self.agents.iter().enumerate().flat_map(|(index, agent)| {
@@ -222,6 +222,7 @@ impl Chats {
             })
             .child(div().px(u(8.)).child(self.jump_button(palette, cx)))
             .child(div().pt(u(2.)).child(self.home_row(palette, cx)))
+            .child(div().pt(u(2.)).child(self.library_row(palette, cx)))
             .child(
                 div()
                     .px(u(16.))
@@ -310,6 +311,16 @@ impl Chats {
             .copied()
             .or_else(|| crate::face::look::fallback_for_target(agent.target.as_str()));
         (look, primary)
+    }
+
+    /// Shows or hides the left sidebar and keeps focus in the active view.
+    pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.sidebar_toggled += 1;
+        if self.sheet.is_none() && self.jumping.is_none() {
+            self.refocus(window, cx);
+        }
+        cx.notify();
     }
 }
 

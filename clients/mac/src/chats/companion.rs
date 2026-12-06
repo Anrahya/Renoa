@@ -160,7 +160,7 @@ impl Chats {
         palette: Palette,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.companion.open || self.on_home {
+        if !self.companion.open || !self.on_chat() {
             return None;
         }
         let chosen = self.chosen.as_ref()?;

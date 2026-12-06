@@ -18,8 +18,8 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use super::{
-    Agent,
-    links::{prepare_reply_markdown, shared_file_id, web_link_url},
+    Agent, library_card,
+    links::{library_slug, prepare_reply_markdown, shared_file_id, web_link_url},
     trace,
     visuals::{self, parse::Segment},
 };
@@ -92,7 +92,14 @@ pub(super) fn agent_line(
             .child(SharedString::from(line.text.clone()))
             .into_any_element()
     } else {
-        render_agent_body(index, &line.text, failed_shares, live, chats, palette)
+        render_agent_body(
+            index,
+            &line.text,
+            failed_shares,
+            live,
+            chats.clone(),
+            palette,
+        )
     };
 
     let trace_el = line
@@ -100,6 +107,7 @@ pub(super) fn agent_line(
         .iter()
         .any(WorkStep::is_tool)
         .then(|| trace::provenance_thread(index, &line.trace, palette));
+    let library_cards = library_card::render_cards(index, &line.library_updates, chats, palette);
     let show_footer = reply_stamp.is_some() || !line.failed;
     let footer = show_footer.then(|| {
         div()
@@ -133,7 +141,7 @@ pub(super) fn agent_line(
             })
     });
 
-    let block = if trace_el.is_some() || footer.is_some() {
+    let block = if trace_el.is_some() || library_cards.is_some() || footer.is_some() {
         div()
             .w_full()
             .flex()
@@ -141,6 +149,7 @@ pub(super) fn agent_line(
             .gap(u(6.))
             .children(trace_el)
             .child(body)
+            .children(library_cards)
             .children(footer)
             .into_any_element()
     } else {
@@ -278,7 +287,7 @@ fn render_markdown_segment(
         .inline_code_style(inline_style)
         .list_style(list_style)
         .blockquote_style(blockquote_style)
-        .on_link_click(move |url, event, _, cx| {
+        .on_link_click(move |url, event, window, cx| {
             if event.is_right_click() {
                 return;
             }
@@ -286,6 +295,8 @@ fn render_markdown_segment(
                 chats.update(cx, |chats, cx| {
                     chats.open_shared_file(row_index, share_id, cx)
                 });
+            } else if let Some(slug) = library_slug(url.as_ref()) {
+                chats.update(cx, |chats, cx| chats.open_library_board(&slug, window, cx));
             } else if let Some(web_url) = web_link_url(url.as_ref()) {
                 cx.open_url(&web_url);
             }

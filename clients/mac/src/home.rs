@@ -306,6 +306,7 @@ impl Home {
         let send = Command::Send {
             task_id: chat,
             text,
+            context: None,
             steer: false,
             sent: Some(sent),
         };

@@ -93,7 +93,12 @@ pub(super) async fn delete(
         );
     }
     match library
-        .delete(Some(principal.as_uuid()), slug, request.operation_id)
+        .delete(
+            Some(principal.as_uuid()),
+            slug,
+            request.operation_id,
+            request.expected_revision.as_deref(),
+        )
         .await
     {
         Ok(deleted) => Reply::json(&json!({ "slug": slug, "deleted": deleted })),

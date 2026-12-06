@@ -133,7 +133,7 @@ pub(super) fn legend_row(
 
 /// Renders a multi-series smooth AreaChart with vertical top-down gradient fills,
 /// smart Y-axis domain framing, and formatted hover tooltips.
-pub(super) fn render_area(
+pub(crate) fn render_area(
     chart_id: usize,
     spec: &SeriesChartSpec,
     live: bool,
@@ -191,7 +191,7 @@ pub(super) fn render_area(
 /// `gpui_component::chart::LineChart` holds one series, so multi-series specs
 /// render via `AreaChart` with transparent fills to preserve every series and
 /// its multi-row crosshair tooltip.
-pub(super) fn render_line(
+pub(crate) fn render_line(
     chart_id: usize,
     spec: &SeriesChartSpec,
     live: bool,
@@ -272,7 +272,7 @@ struct BarPoint {
 }
 
 /// Renders a rounded, gradient-lit native BarChart with hover dimming and tooltips.
-pub(super) fn render_bar(
+pub(crate) fn render_bar(
     chart_id: usize,
     spec: &BarChartSpec,
     live: bool,
@@ -342,7 +342,7 @@ struct CandlePoint {
 }
 
 /// Renders an interactive OHLC CandlestickChart with hover highlight band and OHLC tooltips.
-pub(super) fn render_candlestick(
+pub(crate) fn render_candlestick(
     chart_id: usize,
     spec: &CandlestickChartSpec,
     live: bool,

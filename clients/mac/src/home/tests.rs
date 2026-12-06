@@ -59,6 +59,7 @@ fn answered(asked: Vec<Command>) -> (TaskId, String, tokio::sync::oneshot::Sende
             text,
             steer: false,
             sent: Some(took),
+            ..
         },
     ] = <[Command; 2]>::try_from(asked)
         .unwrap_or_else(|asked| panic!("follow, then send: {asked:?}"))

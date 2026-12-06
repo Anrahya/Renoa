@@ -403,6 +403,8 @@ pub struct LibraryPatch {
 pub struct LibraryDelete {
     #[serde(default)]
     pub operation_id: Option<Uuid>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
 }
 
 impl LibraryPatch {

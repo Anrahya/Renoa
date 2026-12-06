@@ -39,6 +39,17 @@ icon_assets!(
         Wallet,
         PanelRight,
         PanelRightOpen,
+        Library,
+        Pin,
+        PinOff,
+        Archive,
+        ArchiveRestore,
+        Trash,
+        Plus,
+        ArrowRight,
+        ChevronRight,
+        ChevronDown,
+        RefreshCw,
     ]
 );
 
@@ -134,6 +145,12 @@ pub fn service_visual(key: &str, palette: Palette) -> ServiceVisual {
         return ServiceVisual {
             icon: IconName::Wallet,
             tint: emerald,
+        };
+    }
+    if contains_any(&lower, &["library", "board"]) {
+        return ServiceVisual {
+            icon: IconName::Library,
+            tint: palette.cobalt,
         };
     }
     if contains_any(&lower, &["memory", "mnem", "recall"]) {
@@ -332,6 +349,17 @@ mod tests {
             IconName::Wallet,
             IconName::PanelRight,
             IconName::PanelRightOpen,
+            IconName::Library,
+            IconName::Pin,
+            IconName::PinOff,
+            IconName::Archive,
+            IconName::ArchiveRestore,
+            IconName::Trash,
+            IconName::Plus,
+            IconName::ArrowRight,
+            IconName::ChevronRight,
+            IconName::ChevronDown,
+            IconName::RefreshCw,
         ] {
             let path = icon.path();
             assert!(

@@ -34,6 +34,7 @@ pub enum Place {
         slot: Option<u8>,
     },
     Home,
+    Library,
     Sheet(Page),
 }
 
@@ -42,6 +43,7 @@ impl Place {
         match self {
             Self::Agent { name, .. } => name.as_ref(),
             Self::Home => "Home",
+            Self::Library => "Library",
             Self::Sheet(page) => page.title(),
         }
     }
@@ -182,6 +184,7 @@ impl Render for Jump {
                         }
                     }
                     Place::Home => labelled(row, IconName::House, "Home", "⌘0", palette),
+                    Place::Library => labelled(row, IconName::Library, "Library", "", palette),
                     Place::Sheet(page) => {
                         labelled(row, page.icon(), page.title(), page.keys(), palette)
                     }
@@ -260,7 +263,7 @@ fn labelled(
             .child(icon),
     )
     .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(title))
-    .child(keycap(keys, palette))
+    .when(!keys.is_empty(), |row| row.child(keycap(keys, palette)))
 }
 
 #[cfg(test)]
@@ -296,6 +299,7 @@ mod tests {
                 .map(|place| match place {
                     Place::Agent { name, .. } => name.to_string(),
                     Place::Home => "Home".to_owned(),
+                    Place::Library => "Library".to_owned(),
                     Place::Sheet(page) => page.title().to_owned(),
                 })
                 .collect()
