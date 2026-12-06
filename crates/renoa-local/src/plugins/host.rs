@@ -114,6 +114,7 @@ impl HostPluginId {
                 owner::TODAY,
                 owner::share::SHARE,
                 owner::share::STOP,
+                owner::library::TOOL,
             ],
             Self::Automations => &[crate::capabilities::FOLLOW_UP],
             Self::Agents => &[
@@ -139,7 +140,8 @@ impl HostPluginId {
             | owner::share::SHARE
             | owner::share::STOP
             | owner::site::MANAGE
-            | owner::app::MANAGE => Some(Self::Owner),
+            | owner::app::MANAGE
+            | owner::library::TOOL => Some(Self::Owner),
             _ => None,
         }
     }

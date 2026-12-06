@@ -42,6 +42,11 @@ fn name(operation: &Operation) -> &'static str {
         Operation::SiteUnpublish(_) => "site_unpublish",
         Operation::LiveAppsList => "live_apps_list",
         Operation::LiveAppStop(_) => "live_app_stop",
+        Operation::LibraryList => "library_list",
+        Operation::LibraryGet(_) => "library_get",
+        Operation::LibraryUpsert(_) => "library_upsert",
+        Operation::LibraryPatch(_) => "library_patch",
+        Operation::LibraryDelete(_) => "library_delete",
     }
 }
 
@@ -52,7 +57,7 @@ fn status(method: HostMethod, path: &str) -> u16 {
 /// One route to each operation, with the operation's name.
 fn routes() -> Vec<(HostMethod, String, &'static str)> {
     let id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
-    vec![
+    let mut routes = vec![
         (Get, "/v1/host".to_owned(), "observe"),
         (Get, "/v1/host/agents/options".to_owned(), "agent_options"),
         (Get, format!("/v1/host/agents/{id}"), "agent_definition"),
@@ -140,6 +145,27 @@ fn routes() -> Vec<(HostMethod, String, &'static str)> {
         ),
         (Get, "/v1/host/apps".to_owned(), "live_apps_list"),
         (Post, "/v1/host/apps/demo/stop".to_owned(), "live_app_stop"),
+    ];
+    routes.extend(library_routes());
+    routes
+}
+
+fn library_routes() -> Vec<(HostMethod, String, &'static str)> {
+    use HostMethod::{Get, Post, Put};
+    vec![
+        (Get, "/v1/host/library".to_owned(), "library_list"),
+        (Get, "/v1/host/library/recipes".to_owned(), "library_get"),
+        (Put, "/v1/host/library/recipes".to_owned(), "library_upsert"),
+        (
+            Post,
+            "/v1/host/library/recipes/patch".to_owned(),
+            "library_patch",
+        ),
+        (
+            Post,
+            "/v1/host/library/recipes/delete".to_owned(),
+            "library_delete",
+        ),
     ]
 }
 
@@ -187,6 +213,11 @@ fn every_operation_has_a_route_and_every_route_one_operation() {
         "site_unpublish",
         "live_apps_list",
         "live_app_stop",
+        "library_list",
+        "library_get",
+        "library_upsert",
+        "library_patch",
+        "library_delete",
     ]
     .into_iter()
     .collect();
@@ -214,6 +245,10 @@ fn a_known_path_with_another_method_is_refused_and_an_unknown_path_is_not_found(
     assert_eq!(status(Get, "/v1/host/sites/demo/unpublish"), 405);
     assert_eq!(status(Post, "/v1/host/apps"), 405);
     assert_eq!(status(Get, "/v1/host/apps/demo/stop"), 405);
+    assert_eq!(status(Post, "/v1/host/library"), 405);
+    assert_eq!(status(Post, "/v1/host/library/recipes"), 405);
+    assert_eq!(status(Get, "/v1/host/library/recipes/patch"), 405);
+    assert_eq!(status(Get, "/v1/host/library/recipes/delete"), 405);
     for path in [
         "/v1/hostile",
         "/v1/host/",

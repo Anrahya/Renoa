@@ -213,6 +213,7 @@ fn assert_model_context(path: &Path, configured_endpoint: &str) {
                 "set_today",
                 "share_file",
                 "stop_sharing",
+                "library",
             ]
         );
         let encoded_tools = serde_json::to_string(tools).expect("encode model-visible tools");

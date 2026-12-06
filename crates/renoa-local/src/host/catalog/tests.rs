@@ -1065,3 +1065,57 @@ fn assert_stdio_check_constraints(upgraded: &rusqlite::Connection, digest: &str)
         )
         .expect("valid plugin_mcp_servers stdio row");
 }
+
+#[test]
+fn schema_57_upgrades_to_58_with_library_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("host.sqlite3");
+    initialize(&path).expect("initialize current catalog");
+    {
+        let connection = open_verified(&path).expect("open current catalog");
+        crate::library::restore_schema_57(&connection);
+        connection
+            .execute_batch(
+                "UPDATE host_metadata SET schema_version = 57 WHERE singleton = 1;
+                 PRAGMA user_version = 57;",
+            )
+            .expect("set schema 57");
+    }
+    initialize(&path).expect("upgrade schema 57 to 58");
+    let upgraded = open_verified(&path).expect("open verified schema 58");
+    let count: i64 = upgraded
+        .query_row("SELECT COUNT(*) FROM host_library_items", [], |r| r.get(0))
+        .expect("query host_library_items");
+    assert_eq!(count, 0);
+    // Schema 58 enforces that a board cannot be both pinned and archived.
+    assert!(
+        upgraded
+            .execute(
+                "INSERT INTO host_library_items(slug, title, kind, pinned, archived, blocks_json, created_at_ms, updated_at_ms)
+                 VALUES ('bad', 'Bad', 'reused', 1, 1, '[]', 1, 1)",
+                [],
+            )
+            .is_err(),
+        "archived + pinned row must be rejected by CHECK constraint"
+    );
+
+    // Schema 57 cutover also creates `host_library_items`.
+    let cutover_path = dir.path().join("cutover.sqlite3");
+    initialize(&cutover_path).expect("initialize cutover fixture");
+    {
+        let connection = open_verified(&cutover_path).expect("open cutover fixture");
+        crate::library::restore_schema_57(&connection);
+        connection
+            .execute_batch(
+                "UPDATE host_metadata SET schema_version = 57 WHERE singleton = 1;
+                 PRAGMA user_version = 57;",
+            )
+            .expect("set cutover schema 57");
+    }
+    super::cutover(&cutover_path).expect("cutover schema 57 to 58");
+    let cut = open_verified(&cutover_path).expect("open cutover schema 58");
+    let cut_count: i64 = cut
+        .query_row("SELECT COUNT(*) FROM host_library_items", [], |r| r.get(0))
+        .expect("query cutover host_library_items");
+    assert_eq!(cut_count, 0);
+}
