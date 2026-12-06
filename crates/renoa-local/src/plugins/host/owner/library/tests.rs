@@ -98,7 +98,7 @@ async fn library_tool_creates_appends_patches_lists_gets_and_deletes() {
     .await
     .expect("upsert");
     assert!(saved.contains("[Food Safety](renoa-library:food-safety)"));
-    assert!(saved.contains("rev 1"));
+    assert!(saved.contains(":1,"));
 
     // Weekly routine appends a verdict by stable id without rewriting the whole board.
     let appended = run(
@@ -118,7 +118,7 @@ async fn library_tool_creates_appends_patches_lists_gets_and_deletes() {
     )
     .await
     .expect("append entry");
-    assert!(appended.contains("rev 2"));
+    assert!(appended.contains(":2)"));
 
     // List & get show the board and entry.
     let listed = run(&tools, json!({"action": "list"})).await.expect("list");

@@ -1068,6 +1068,11 @@ fn assert_stdio_check_constraints(upgraded: &rusqlite::Connection, digest: &str)
 
 #[test]
 fn schema_57_upgrades_to_58_with_library_table() {
+    use crate::plugins::manager::integration_id;
+    const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const STDIO_ENDPOINT: &str =
+        "stdio:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("host.sqlite3");
     initialize(&path).expect("initialize current catalog");
@@ -1091,19 +1096,41 @@ fn schema_57_upgrades_to_58_with_library_table() {
     assert!(
         upgraded
             .execute(
-                "INSERT INTO host_library_items(slug, title, kind, pinned, archived, blocks_json, created_at_ms, updated_at_ms)
-                 VALUES ('bad', 'Bad', 'reused', 1, 1, '[]', 1, 1)",
+                "INSERT INTO host_library_items(slug, board_id, title, kind, pinned, archived, blocks_json, created_at_ms, updated_at_ms)
+                 VALUES ('bad', '00000000-0000-0000-0000-000000000001', 'Bad', 'reused', 1, 1, '[]', 1, 1)",
                 [],
             )
             .is_err(),
         "archived + pinned row must be rejected by CHECK constraint"
     );
 
-    // Schema 57 cutover also creates `host_library_items`.
+    // Schema 57 cutover preserves existing stdio MCP integrations and creates
+    // both `host_library_items` and `host_library_operations`.
+    let pkg_integration = integration_id(DIGEST, "browse");
     let cutover_path = dir.path().join("cutover.sqlite3");
     initialize(&cutover_path).expect("initialize cutover fixture");
     {
         let connection = open_verified(&cutover_path).expect("open cutover fixture");
+        connection
+            .execute(
+                "INSERT INTO installed_plugins(plugin_digest, name) VALUES (?1, 'fixture')",
+                [DIGEST],
+            )
+            .expect("seed installed plugin");
+        connection
+            .execute(
+                "INSERT INTO mcp_integrations(integration_id, kind, endpoint, request_headers_json, stdio_config_json)
+                 VALUES ('direct-stdio', 'direct_stdio', ?1, '{}', '{\"command\":\"browse\"}')",
+                [STDIO_ENDPOINT],
+            )
+            .expect("seed direct_stdio integration");
+        connection
+            .execute(
+                "INSERT INTO plugin_mcp_servers(plugin_digest, server_id, integration_id, transport, endpoint, request_headers_json, stdio_config_json)
+                 VALUES (?1, 'browse', ?2, 'stdio', ?3, '{}', '{\"command\":\"browse\"}')",
+                rusqlite::params![DIGEST, &pkg_integration, STDIO_ENDPOINT],
+            )
+            .expect("seed plugin stdio server");
         crate::library::restore_schema_57(&connection);
         connection
             .execute_batch(
@@ -1112,10 +1139,32 @@ fn schema_57_upgrades_to_58_with_library_table() {
             )
             .expect("set cutover schema 57");
     }
-    super::cutover(&cutover_path).expect("cutover schema 57 to 58");
+    super::cutover(&cutover_path).expect("cutover schema 57 to 58 with stdio integrations");
     let cut = open_verified(&cutover_path).expect("open cutover schema 58");
     let cut_count: i64 = cut
         .query_row("SELECT COUNT(*) FROM host_library_items", [], |r| r.get(0))
         .expect("query cutover host_library_items");
     assert_eq!(cut_count, 0);
+    let op_count: i64 = cut
+        .query_row("SELECT COUNT(*) FROM host_library_operations", [], |r| {
+            r.get(0)
+        })
+        .expect("query cutover host_library_operations");
+    assert_eq!(op_count, 0);
+    let direct_cfg: String = cut
+        .query_row(
+            "SELECT stdio_config_json FROM mcp_integrations WHERE integration_id = 'direct-stdio'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("direct_stdio survives cutover");
+    assert_eq!(direct_cfg, r#"{"command":"browse"}"#);
+    let pkg_cfg: String = cut
+        .query_row(
+            "SELECT stdio_config_json FROM plugin_mcp_servers WHERE integration_id = ?1",
+            [&pkg_integration],
+            |r| r.get(0),
+        )
+        .expect("plugin stdio server survives cutover");
+    assert_eq!(pkg_cfg, r#"{"command":"browse"}"#);
 }

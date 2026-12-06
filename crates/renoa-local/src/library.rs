@@ -2,12 +2,13 @@
 //!
 //! Each board lives in `host_library_items` (schema 58) keyed by a stable slug,
 //! with composable generic blocks (`checklist`, `entries`, `metrics`, `table`,
-//! `chart`, `markdown`). Agents write through the single resident `library` tool
-//! under `renoa.owner`; surfaces read and edit directly over `/v1/host/library`
-//! without waking a model.
+//! `chart`, `markdown`), incarnation-scoped revision tokens (`<board_id>:<seq>`),
+//! and `operation_id` receipts (`host_library_operations`) for idempotent retries.
 
 mod chart;
+mod list;
 mod patch;
+mod receipts;
 pub mod schema;
 mod store;
 #[cfg(test)]
@@ -24,16 +25,17 @@ use uuid::Uuid;
 use crate::host::catalog::HostCatalogError;
 pub use schema::{
     AddChecklistItem, Block, BlockItemRef, BoardKind, CandlePoint, ChartSeries, ChartType,
-    ChecklistItem, FieldPair, LabeledValue, LedgerEntry, LibraryError, LibraryItem, LibraryPatch,
-    LibrarySummary, LibraryUpsert, MAX_BLOCKS_BYTES, MetricCard, ToggleChecklistItem, Tone,
-    UpsertLedgerEntry,
+    ChecklistItem, FieldPair, LabeledValue, LedgerEntry, LibraryDelete, LibraryError, LibraryItem,
+    LibraryPage, LibraryPatch, LibrarySummary, LibraryUpsert, MAX_BLOCKS_BYTES, MetricCard,
+    ToggleChecklistItem, Tone, UpsertLedgerEntry,
 };
 
-/// Schema 58: durable living boards owned by this Host.
+/// Schema 58: durable living boards and mutation receipts owned by this Host.
 pub(crate) fn initialize(tx: &Transaction<'_>) -> Result<(), HostCatalogError> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS host_library_items (
             slug TEXT PRIMARY KEY CHECK (length(slug) BETWEEN 1 AND 63),
+            board_id TEXT NOT NULL CHECK (length(board_id) = 36),
             principal_id TEXT CHECK (principal_id IS NULL OR length(principal_id) = 36),
             agent_id TEXT REFERENCES host_agents(agent_id) ON DELETE SET NULL,
             title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
@@ -50,7 +52,14 @@ pub(crate) fn initialize(tx: &Transaction<'_>) -> Result<(), HostCatalogError> {
             CHECK (NOT (archived = 1 AND pinned = 1))
         ) STRICT;
         CREATE INDEX IF NOT EXISTS host_library_items_by_order
-            ON host_library_items(archived, pinned DESC, updated_at_ms DESC);",
+            ON host_library_items(archived, pinned DESC, updated_at_ms DESC, slug ASC);
+        CREATE TABLE IF NOT EXISTS host_library_operations (
+            operation_id TEXT PRIMARY KEY CHECK (length(operation_id) = 36),
+            principal_id TEXT CHECK (principal_id IS NULL OR length(principal_id) = 36),
+            request_sha256 TEXT NOT NULL CHECK (length(request_sha256) = 64),
+            result_json TEXT NOT NULL CHECK (json_valid(result_json)),
+            created_at_ms INTEGER NOT NULL
+        ) STRICT;",
     )?;
     Ok(())
 }
@@ -59,7 +68,10 @@ pub(crate) fn initialize(tx: &Transaction<'_>) -> Result<(), HostCatalogError> {
 #[cfg(test)]
 pub(crate) fn restore_schema_57(connection: &rusqlite::Connection) {
     connection
-        .execute_batch("DROP TABLE IF EXISTS host_library_items;")
+        .execute_batch(
+            "DROP TABLE IF EXISTS host_library_operations;
+             DROP TABLE IF EXISTS host_library_items;",
+        )
         .expect("restore schema 57");
 }
 
@@ -82,18 +94,23 @@ impl Library {
         }
     }
 
-    /// Lists boards reachable by `principal`, ordered pinned-first then newest.
+    /// Lists one page of boards reachable by `principal`, ordered active-first,
+    /// pinned-first, newest-first, then slug ascending.
     ///
     /// # Errors
-    /// Returns [`LibraryError::Catalog`] or [`LibraryError::Background`] if storage fails.
+    /// Returns [`LibraryError::Invalid`] for a malformed cursor, or storage errors.
     pub async fn list(
         &self,
         principal: Option<Uuid>,
         include_archived: bool,
-    ) -> Result<Vec<LibrarySummary>, LibraryError> {
+        cursor: Option<&str>,
+    ) -> Result<LibraryPage, LibraryError> {
         let db = self.database.clone();
-        tokio::task::spawn_blocking(move || store::list_sync(&db, principal, include_archived))
-            .await?
+        let cursor = cursor.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            list::list_sync(&db, principal, include_archived, cursor.as_deref(), None)
+        })
+        .await?
     }
 
     /// Reads one board by `slug`.
@@ -115,7 +132,7 @@ impl Library {
     ///
     /// # Errors
     /// Returns [`LibraryError::Invalid`], [`LibraryError::PermissionDenied`],
-    /// [`LibraryError::RevisionConflict`], or storage errors.
+    /// [`LibraryError::RevisionConflict`], [`LibraryError::OperationReused`], or storage errors.
     pub async fn upsert(
         &self,
         agent: Option<AgentId>,
@@ -135,7 +152,8 @@ impl Library {
     ///
     /// # Errors
     /// Returns [`LibraryError::Invalid`], [`LibraryError::NotFound`],
-    /// [`LibraryError::PermissionDenied`], [`LibraryError::RevisionConflict`], or storage errors.
+    /// [`LibraryError::PermissionDenied`], [`LibraryError::RevisionConflict`],
+    /// [`LibraryError::OperationReused`], or storage errors.
     pub async fn patch(
         &self,
         agent: Option<AgentId>,
@@ -152,10 +170,16 @@ impl Library {
     /// Deletes a board reachable by `principal`, returning whether a row was removed.
     ///
     /// # Errors
-    /// Returns [`LibraryError::Invalid`] or storage errors.
-    pub async fn delete(&self, principal: Option<Uuid>, slug: &str) -> Result<bool, LibraryError> {
+    /// Returns [`LibraryError::Invalid`], [`LibraryError::OperationReused`], or storage errors.
+    pub async fn delete(
+        &self,
+        principal: Option<Uuid>,
+        slug: &str,
+        operation_id: Option<Uuid>,
+    ) -> Result<bool, LibraryError> {
         let db = self.database.clone();
         let slug = slug.to_owned();
-        tokio::task::spawn_blocking(move || store::delete_sync(&db, principal, &slug)).await?
+        tokio::task::spawn_blocking(move || store::delete_sync(&db, principal, &slug, operation_id))
+            .await?
     }
 }

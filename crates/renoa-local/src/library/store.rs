@@ -1,4 +1,5 @@
-//! SQLite CRUD transactions for `host_library_items`.
+//! SQLite CRUD transactions for `host_library_items` with incarnation-scoped
+//! revision tokens and `operation_id` receipts.
 
 use std::{
     path::Path,
@@ -12,32 +13,18 @@ use uuid::Uuid;
 use crate::host::catalog::{self, HostCatalogError};
 
 use super::{
-    patch,
-    schema::{
-        Block, BoardKind, LibraryError, LibraryItem, LibraryPatch, LibrarySummary, LibraryUpsert,
-        MAX_LIST_ITEMS,
-    },
+    patch, receipts,
+    schema::{Block, BoardKind, LibraryError, LibraryItem, LibraryPatch, LibraryUpsert},
     validate::{self, validate_slug, validate_subtitle, validate_title},
 };
 
-const LIST_ALL_SQL: &str =
-    "SELECT slug, title, subtitle, kind, pinned, archived, revision, agent_id,
-        json_array_length(blocks_json), created_at_ms, updated_at_ms
- FROM host_library_items
- WHERE (principal_id IS NULL OR principal_id = ?1)
- ORDER BY archived ASC, pinned DESC, updated_at_ms DESC
- LIMIT ?2";
-
-const LIST_ACTIVE_SQL: &str =
-    "SELECT slug, title, subtitle, kind, pinned, archived, revision, agent_id,
-        json_array_length(blocks_json), created_at_ms, updated_at_ms
- FROM host_library_items
- WHERE (principal_id IS NULL OR principal_id = ?1) AND archived = 0
- ORDER BY archived ASC, pinned DESC, updated_at_ms DESC
- LIMIT ?2";
+pub(super) fn revision_token(board_id: &str, seq: u64) -> String {
+    format!("{board_id}:{seq}")
+}
 
 struct StoredRow {
     slug: String,
+    board_id: String,
     principal_id: Option<String>,
     agent_id: Option<String>,
     title: String,
@@ -52,10 +39,15 @@ struct StoredRow {
 }
 
 impl StoredRow {
+    fn revision_token(&self) -> String {
+        revision_token(&self.board_id, self.revision)
+    }
+
     fn into_item(self) -> Result<LibraryItem, LibraryError> {
         let blocks: Vec<Block> = serde_json::from_str(&self.blocks_json)
             .map_err(|e| HostCatalogError::Invalid(format!("corrupt library blocks: {e}")))?;
         let kind = parse_stored_kind(&self.kind)?;
+        let revision = self.revision_token();
         Ok(LibraryItem {
             slug: self.slug,
             title: self.title,
@@ -63,7 +55,7 @@ impl StoredRow {
             kind,
             pinned: self.pinned,
             archived: self.archived,
-            revision: self.revision,
+            revision,
             agent_id: self.agent_id,
             blocks,
             created_at_ms: self.created_at_ms,
@@ -87,94 +79,30 @@ fn read_row(
 ) -> Result<Option<StoredRow>, HostCatalogError> {
     let row = conn
         .query_row(
-            "SELECT slug, principal_id, agent_id, title, subtitle, kind, pinned, archived,
-                    revision, blocks_json, created_at_ms, updated_at_ms
+            "SELECT slug, board_id, principal_id, agent_id, title, subtitle, kind,
+                    pinned, archived, revision, blocks_json, created_at_ms, updated_at_ms
              FROM host_library_items WHERE slug = ?1",
             [slug],
             |row| {
                 Ok(StoredRow {
                     slug: row.get(0)?,
-                    principal_id: row.get(1)?,
-                    agent_id: row.get(2)?,
-                    title: row.get(3)?,
-                    subtitle: row.get(4)?,
-                    kind: row.get(5)?,
-                    pinned: row.get::<_, i64>(6)? != 0,
-                    archived: row.get::<_, i64>(7)? != 0,
-                    revision: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(1),
-                    blocks_json: row.get(9)?,
-                    created_at_ms: row.get(10)?,
-                    updated_at_ms: row.get(11)?,
+                    board_id: row.get(1)?,
+                    principal_id: row.get(2)?,
+                    agent_id: row.get(3)?,
+                    title: row.get(4)?,
+                    subtitle: row.get(5)?,
+                    kind: row.get(6)?,
+                    pinned: row.get::<_, i64>(7)? != 0,
+                    archived: row.get::<_, i64>(8)? != 0,
+                    revision: u64::try_from(row.get::<_, i64>(9)?).unwrap_or(1),
+                    blocks_json: row.get(10)?,
+                    created_at_ms: row.get(11)?,
+                    updated_at_ms: row.get(12)?,
                 })
             },
         )
         .optional()?;
     Ok(row)
-}
-
-pub(super) fn list_sync(
-    database: &Path,
-    principal: Option<Uuid>,
-    include_archived: bool,
-) -> Result<Vec<LibrarySummary>, LibraryError> {
-    let db = catalog::open_read_only(database)?;
-    let principal_text = principal.map(|id| id.to_string());
-    let sql = if include_archived {
-        LIST_ALL_SQL
-    } else {
-        LIST_ACTIVE_SQL
-    };
-    let mut stmt = db.prepare(sql).map_err(HostCatalogError::from)?;
-    let rows = stmt
-        .query_map(
-            params![principal_text, i64::try_from(MAX_LIST_ITEMS).unwrap_or(200)],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)? != 0,
-                    row.get::<_, i64>(5)? != 0,
-                    u64::try_from(row.get::<_, i64>(6)?).unwrap_or(1),
-                    row.get::<_, Option<String>>(7)?,
-                    usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, i64>(10)?,
-                ))
-            },
-        )
-        .map_err(HostCatalogError::from)?;
-    let mut out = Vec::new();
-    for entry in rows {
-        let (
-            slug,
-            title,
-            subtitle,
-            kind,
-            pinned,
-            archived,
-            revision,
-            agent_id,
-            block_count,
-            created_at_ms,
-            updated_at_ms,
-        ) = entry.map_err(HostCatalogError::from)?;
-        out.push(LibrarySummary {
-            slug,
-            title,
-            subtitle,
-            kind: parse_stored_kind(&kind)?,
-            pinned,
-            archived,
-            revision,
-            agent_id,
-            block_count,
-            created_at_ms,
-            updated_at_ms,
-        });
-    }
-    Ok(out)
 }
 
 pub(super) fn get_sync(
@@ -197,6 +125,10 @@ pub(super) fn upsert_sync(
     mut upsert: LibraryUpsert,
 ) -> Result<LibraryItem, LibraryError> {
     let slug = validate_slug(raw_slug)?;
+    let op_id = receipts::validate_operation_id(upsert.operation_id)?;
+    let req_hash = op_id
+        .map(|_| receipts::request_hash("upsert", &slug, &upsert))
+        .transpose()?;
     let title = validate_title(&upsert.title)?;
     let subtitle = validate_subtitle(upsert.subtitle.as_deref())?;
     let blocks_json = validate::validate_and_normalize_blocks(&mut upsert.blocks)?;
@@ -207,6 +139,11 @@ pub(super) fn upsert_sync(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(HostCatalogError::from)?;
+    if let (Some(id), Some(hash)) = (op_id, req_hash.as_deref())
+        && let Some(replayed) = receipts::lookup(&tx, id, principal_text.as_deref(), hash)?
+    {
+        return Ok(replayed);
+    }
     let now = now_ms();
     let existing = read_row(&tx, &slug)?;
     let write = WriteFields {
@@ -223,8 +160,7 @@ pub(super) fn upsert_sync(
     } else {
         insert_new_row(&tx, &upsert, &write)?
     };
-    tx.commit().map_err(HostCatalogError::from)?;
-    Ok(LibraryItem {
+    let item = LibraryItem {
         slug,
         title,
         subtitle,
@@ -236,7 +172,12 @@ pub(super) fn upsert_sync(
         blocks: upsert.blocks,
         created_at_ms: meta.created_at_ms,
         updated_at_ms: now,
-    })
+    };
+    if let (Some(id), Some(hash)) = (op_id, req_hash.as_deref()) {
+        receipts::record(&tx, id, principal_text.as_deref(), hash, &item, now)?;
+    }
+    tx.commit().map_err(HostCatalogError::from)?;
+    Ok(item)
 }
 
 struct WriteFields<'a> {
@@ -250,7 +191,7 @@ struct WriteFields<'a> {
 }
 
 struct SavedMeta {
-    revision: u64,
+    revision: String,
     created_at_ms: i64,
     kind: BoardKind,
     pinned: bool,
@@ -266,11 +207,12 @@ fn update_existing_row(
     write: &WriteFields<'_>,
 ) -> Result<SavedMeta, LibraryError> {
     row.check_owner(principal)?;
-    if let Some(expected) = upsert.expected_revision
-        && row.revision != expected
+    let current = row.revision_token();
+    if let Some(ref expected) = upsert.expected_revision
+        && expected != &current
     {
         return Err(LibraryError::RevisionConflict {
-            current: row.revision,
+            current: Some(current),
         });
     }
     let (next_rev, next_rev_sql) = next_revision(row.revision)?;
@@ -299,7 +241,7 @@ fn update_existing_row(
     )
     .map_err(HostCatalogError::from)?;
     Ok(SavedMeta {
-        revision: next_rev,
+        revision: revision_token(&row.board_id, next_rev),
         created_at_ms: row.created_at_ms,
         kind,
         pinned,
@@ -313,21 +255,23 @@ fn insert_new_row(
     upsert: &LibraryUpsert,
     write: &WriteFields<'_>,
 ) -> Result<SavedMeta, LibraryError> {
-    if let Some(expected) = upsert.expected_revision
-        && expected != 0
+    if let Some(ref expected) = upsert.expected_revision
+        && !expected.is_empty()
     {
-        return Err(LibraryError::RevisionConflict { current: 0 });
+        return Err(LibraryError::RevisionConflict { current: None });
     }
+    let board_id = Uuid::new_v4().to_string();
     let kind = upsert.kind.unwrap_or_default();
     let archived = upsert.archived.unwrap_or(false);
     let pinned = resolve_pinned(upsert.pinned, false, archived)?;
     tx.execute(
         "INSERT INTO host_library_items(
-             slug, principal_id, agent_id, title, subtitle, kind,
+             slug, board_id, principal_id, agent_id, title, subtitle, kind,
              pinned, archived, revision, blocks_json, created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12)",
         params![
             write.slug,
+            board_id,
             write.principal_text,
             write.agent_text,
             write.title,
@@ -342,7 +286,7 @@ fn insert_new_row(
     )
     .map_err(HostCatalogError::from)?;
     Ok(SavedMeta {
-        revision: 1,
+        revision: revision_token(&board_id, 1),
         created_at_ms: write.now,
         kind,
         pinned,
@@ -359,6 +303,10 @@ pub(super) fn patch_sync(
     patch: LibraryPatch,
 ) -> Result<LibraryItem, LibraryError> {
     let slug = validate_slug(raw_slug)?;
+    let op_id = receipts::validate_operation_id(patch.operation_id)?;
+    let req_hash = op_id
+        .map(|_| receipts::request_hash("patch", &slug, &patch))
+        .transpose()?;
     if patch.is_empty() {
         return Err(LibraryError::Invalid(
             "library patch requires at least one field to change".to_owned(),
@@ -370,24 +318,32 @@ pub(super) fn patch_sync(
     if let Some(ref sub) = patch.subtitle {
         validate_subtitle(Some(sub))?;
     }
+    let principal_text = principal.map(|id| id.to_string());
 
     let mut db = catalog::open_verified(database)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(HostCatalogError::from)?;
+    if let (Some(id), Some(hash)) = (op_id, req_hash.as_deref())
+        && let Some(replayed) = receipts::lookup(&tx, id, principal_text.as_deref(), hash)?
+    {
+        return Ok(replayed);
+    }
     let row = read_row(&tx, &slug)?.ok_or(LibraryError::NotFound)?;
     row.check_owner(principal)?;
-    if let Some(expected) = patch.expected_revision
-        && row.revision != expected
+    let current = row.revision_token();
+    if let Some(ref expected) = patch.expected_revision
+        && expected != &current
     {
         return Err(LibraryError::RevisionConflict {
-            current: row.revision,
+            current: Some(current),
         });
     }
+    let board_id = row.board_id.clone();
+    let (next_rev, next_rev_sql) = next_revision(row.revision)?;
     let mut item = row.into_item()?;
     patch::apply_patch(&mut item, patch)?;
     let blocks_json = validate::validate_and_normalize_blocks(&mut item.blocks)?;
-    let (next_rev, next_rev_sql) = next_revision(item.revision)?;
     let now = now_ms();
     let stored_agent = agent.map(|id| id.to_string()).or(item.agent_id.clone());
     tx.execute(
@@ -410,10 +366,13 @@ pub(super) fn patch_sync(
         ],
     )
     .map_err(HostCatalogError::from)?;
-    tx.commit().map_err(HostCatalogError::from)?;
-    item.revision = next_rev;
+    item.revision = revision_token(&board_id, next_rev);
     item.agent_id = stored_agent;
     item.updated_at_ms = now;
+    if let (Some(id), Some(hash)) = (op_id, req_hash.as_deref()) {
+        receipts::record(&tx, id, principal_text.as_deref(), hash, &item, now)?;
+    }
+    tx.commit().map_err(HostCatalogError::from)?;
     Ok(item)
 }
 
@@ -421,13 +380,23 @@ pub(super) fn delete_sync(
     database: &Path,
     principal: Option<Uuid>,
     raw_slug: &str,
+    operation_id: Option<Uuid>,
 ) -> Result<bool, LibraryError> {
     let slug = validate_slug(raw_slug)?;
+    let op_id = receipts::validate_operation_id(operation_id)?;
+    let req_hash = op_id
+        .map(|_| receipts::request_hash("delete", &slug, &()))
+        .transpose()?;
     let principal_text = principal.map(|id| id.to_string());
     let mut db = catalog::open_verified(database)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(HostCatalogError::from)?;
+    if let (Some(id), Some(hash)) = (op_id, req_hash.as_deref())
+        && let Some(replayed) = receipts::lookup(&tx, id, principal_text.as_deref(), hash)?
+    {
+        return Ok(replayed);
+    }
     let removed = tx
         .execute(
             "DELETE FROM host_library_items
@@ -435,11 +404,15 @@ pub(super) fn delete_sync(
             params![slug, principal_text],
         )
         .map_err(HostCatalogError::from)?;
+    let deleted = removed > 0;
+    if let (Some(id), Some(hash)) = (op_id, req_hash.as_deref()) {
+        receipts::record(&tx, id, principal_text.as_deref(), hash, &deleted, now_ms())?;
+    }
     tx.commit().map_err(HostCatalogError::from)?;
-    Ok(removed > 0)
+    Ok(deleted)
 }
 
-fn parse_stored_kind(raw: &str) -> Result<BoardKind, LibraryError> {
+pub(super) fn parse_stored_kind(raw: &str) -> Result<BoardKind, LibraryError> {
     BoardKind::parse(raw)
         .map_err(|e| LibraryError::Catalog(HostCatalogError::Invalid(format!("corrupt kind: {e}"))))
 }

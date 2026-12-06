@@ -91,7 +91,7 @@ enum Operation {
     SiteUnpublish(String),
     LiveAppsList,
     LiveAppStop(String),
-    LibraryList,
+    LibraryList(Option<String>),
     LibraryGet(String),
     LibraryUpsert(String),
     LibraryPatch(String),
@@ -148,7 +148,8 @@ fn operations_at(segments: &[&str]) -> Vec<(HostMethod, Operation)> {
         ["sites", name, "unpublish"] => vec![(Post, Op::SiteUnpublish((*name).to_owned()))],
         ["apps"] => vec![(Get, Op::LiveAppsList)],
         ["apps", name, "stop"] => vec![(Post, Op::LiveAppStop((*name).to_owned()))],
-        ["library"] => vec![(Get, Op::LibraryList)],
+        ["library"] => vec![(Get, Op::LibraryList(None))],
+        ["library", "after", cursor] => vec![(Get, Op::LibraryList(Some((*cursor).to_owned())))],
         ["library", slug] => vec![
             (Get, Op::LibraryGet((*slug).to_owned())),
             (Put, Op::LibraryUpsert((*slug).to_owned())),
@@ -364,7 +365,9 @@ impl HostControl {
             Operation::SiteUnpublish(name) => sites::unpublish(&self.sites, principal, &name).await,
             Operation::LiveAppsList => live_apps::list(&self.apps, principal).await,
             Operation::LiveAppStop(name) => live_apps::stop(&self.apps, principal, &name).await,
-            Operation::LibraryList => library::list(&self.library, principal).await,
+            Operation::LibraryList(cursor) => {
+                library::list(&self.library, principal, cursor.as_deref()).await
+            }
             Operation::LibraryGet(slug) => library::get(&self.library, principal, &slug).await,
             Operation::LibraryUpsert(slug) => {
                 let request = decode(body, library::UPSERT_BODY_LIMIT, library::UPSERT_HINT)?;
@@ -375,7 +378,8 @@ impl HostControl {
                 library::patch(&self.library, principal, &slug, request).await
             }
             Operation::LibraryDelete(slug) => {
-                library::delete(&self.library, principal, &slug).await
+                let request = decode(body, BODY_LIMIT, library::DELETE_HINT)?;
+                library::delete(&self.library, principal, &slug, request).await
             }
             Operation::MainAgentSet => {
                 let change = decode(

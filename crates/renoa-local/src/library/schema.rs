@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::host::catalog::HostCatalogError;
 
@@ -23,8 +24,13 @@ pub enum LibraryError {
     NotFound,
     #[error("This library board belongs to another person.")]
     PermissionDenied,
-    #[error("Library board was updated elsewhere (current revision is {current}).")]
-    RevisionConflict { current: u64 },
+    #[error(
+        "Library board was updated elsewhere (current revision is {}).",
+        current.as_deref().unwrap_or("none")
+    )]
+    RevisionConflict { current: Option<String> },
+    #[error("operation {0} was already used for another library change")]
+    OperationReused(Uuid),
     #[error("Invalid library board: {0}")]
     Invalid(String),
     #[error(transparent)]
@@ -279,11 +285,17 @@ pub struct LibrarySummary {
     pub kind: BoardKind,
     pub pinned: bool,
     pub archived: bool,
-    pub revision: u64,
+    pub revision: String,
     pub agent_id: Option<String>,
     pub block_count: usize,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryPage {
+    pub items: Vec<LibrarySummary>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,16 +306,18 @@ pub struct LibraryItem {
     pub kind: BoardKind,
     pub pinned: bool,
     pub archived: bool,
-    pub revision: u64,
+    pub revision: String,
     pub agent_id: Option<String>,
     pub blocks: Vec<Block>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryUpsert {
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
     pub title: String,
     #[serde(default)]
     pub subtitle: Option<String>,
@@ -314,16 +328,18 @@ pub struct LibraryUpsert {
     #[serde(default)]
     pub archived: Option<bool>,
     #[serde(default)]
-    pub expected_revision: Option<u64>,
+    pub expected_revision: Option<String>,
     #[serde(default)]
     pub blocks: Vec<Block>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryPatch {
     #[serde(default)]
-    pub expected_revision: Option<u64>,
+    pub operation_id: Option<Uuid>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -348,6 +364,13 @@ pub struct LibraryPatch {
     pub remove_entry: Option<BlockItemRef>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryDelete {
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
+}
+
 impl LibraryPatch {
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -365,7 +388,7 @@ impl LibraryPatch {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleChecklistItem {
     pub block_id: String,
@@ -373,7 +396,7 @@ pub struct ToggleChecklistItem {
     pub checked: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AddChecklistItem {
     pub block_id: String,
@@ -382,7 +405,7 @@ pub struct AddChecklistItem {
     pub item: ChecklistItem,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpsertLedgerEntry {
     pub block_id: String,
@@ -391,7 +414,7 @@ pub struct UpsertLedgerEntry {
     pub entry: LedgerEntry,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockItemRef {
     pub block_id: String,

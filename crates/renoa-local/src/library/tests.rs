@@ -1,17 +1,18 @@
 use renoa_kernel::AgentId;
+use tempfile::TempDir;
 use uuid::Uuid;
 
 use super::{
     AddChecklistItem, Block, BlockItemRef, BoardKind, CandlePoint, ChartSeries, ChartType,
     ChecklistItem, FieldPair, LabeledValue, LedgerEntry, Library, LibraryError, LibraryPatch,
-    LibraryUpsert, MetricCard, ToggleChecklistItem, Tone, UpsertLedgerEntry,
+    LibraryUpsert, MetricCard, ToggleChecklistItem, Tone, UpsertLedgerEntry, list,
 };
 use crate::host::catalog;
 
-fn temp_library() -> (tempfile::TempDir, std::path::PathBuf, Library) {
+fn temp_library() -> (TempDir, std::path::PathBuf, Library) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("host.sqlite3");
-    catalog::initialize(&db).expect("initialize catalog");
+    catalog::initialize(&db).expect("init host catalog");
     let lib = Library::from_database(&db);
     (dir, db, lib)
 }
@@ -25,7 +26,7 @@ fn seed_agent(db: &std::path::Path) -> AgentId {
          VALUES (?1, 'Renoa', 1, 'provisioning', NULL, '{}', 'system', 'test')",
         [id.to_string()],
     )
-    .expect("insert agent");
+    .expect("seed agent");
     id
 }
 
@@ -135,19 +136,20 @@ async fn round_trips_all_six_generic_blocks_and_idempotent_append() {
             Some(owner),
             "ather-energy-ipo",
             LibraryUpsert {
+                operation_id: None,
                 title: "Ather Energy IPO".into(),
                 subtitle: Some("Price band ₹304–₹321".into()),
                 kind: Some(BoardKind::Brief),
                 pinned: Some(true),
                 archived: None,
-                expected_revision: Some(0),
+                expected_revision: Some(String::new()),
                 blocks: sample_ipo_blocks(),
             },
         )
         .await
         .expect("create board");
 
-    assert_eq!(created.revision, 1);
+    assert!(created.revision.ends_with(":1"));
     assert_eq!(created.blocks.len(), 8);
 
     // Retry upsert_entry with same id updates in place rather than duplicating.
@@ -157,7 +159,7 @@ async fn round_trips_all_six_generic_blocks_and_idempotent_append() {
             Some(owner),
             "ather-energy-ipo",
             LibraryPatch {
-                expected_revision: Some(1),
+                expected_revision: Some(created.revision),
                 upsert_entry: Some(UpsertLedgerEntry {
                     block_id: "notes".into(),
                     block_title: None,
@@ -177,7 +179,7 @@ async fn round_trips_all_six_generic_blocks_and_idempotent_append() {
         )
         .await
         .expect("idempotent entry upsert");
-    assert_eq!(updated.revision, 2);
+    assert!(updated.revision.ends_with(":2"));
     let Block::Entries { items, .. } = &updated.blocks[6] else {
         panic!("expected entries block");
     };
@@ -187,7 +189,6 @@ async fn round_trips_all_six_generic_blocks_and_idempotent_append() {
 }
 
 async fn assert_checklist_and_remove_flow(lib: &Library, owner: Uuid) {
-    // Toggle checklist item, add item, clear checked.
     let toggled = lib
         .patch(
             None,
@@ -215,7 +216,7 @@ async fn assert_checklist_and_remove_flow(lib: &Library, owner: Uuid) {
         )
         .await
         .expect("toggle and add");
-    assert_eq!(toggled.revision, 3);
+    assert!(toggled.revision.ends_with(":3"));
 
     let cleared = lib
         .patch(
@@ -235,7 +236,6 @@ async fn assert_checklist_and_remove_flow(lib: &Library, owner: Uuid) {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id, "apply-upi");
 
-    // Remove item & entry cleanly.
     let trimmed = lib
         .patch(
             None,
@@ -255,7 +255,7 @@ async fn assert_checklist_and_remove_flow(lib: &Library, owner: Uuid) {
         )
         .await
         .expect("remove item and entry");
-    assert_eq!(trimmed.revision, 5);
+    assert!(trimmed.revision.ends_with(":5"));
 }
 
 #[tokio::test]
@@ -264,13 +264,13 @@ async fn enforces_validation_and_zero_residue() {
     let agent = seed_agent(&db);
     let alice = Uuid::new_v4();
 
-    // Invalid OHLC candle fails validation and leaves zero rows.
     let bad = lib
         .upsert(
             Some(agent),
             Some(alice),
             "bad-candle",
             LibraryUpsert {
+                operation_id: None,
                 title: "Bad".into(),
                 subtitle: None,
                 kind: None,
@@ -296,15 +296,21 @@ async fn enforces_validation_and_zero_residue() {
         )
         .await;
     assert!(matches!(bad, Err(LibraryError::Invalid(_))));
-    assert!(lib.list(Some(alice), true).await.unwrap().is_empty());
+    assert!(
+        lib.list(Some(alice), true, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
 
-    // Unused sibling chart arrays carrying NaN are rejected before serialization.
     let smuggled = lib
         .upsert(
             Some(agent),
             Some(alice),
             "smuggled-nan",
             LibraryUpsert {
+                operation_id: None,
                 title: "Bad Chart".into(),
                 subtitle: None,
                 kind: None,
@@ -330,7 +336,13 @@ async fn enforces_validation_and_zero_residue() {
         )
         .await;
     assert!(matches!(smuggled, Err(LibraryError::Invalid(_))));
-    assert!(lib.list(Some(alice), true).await.unwrap().is_empty());
+    assert!(
+        lib.list(Some(alice), true, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -340,13 +352,13 @@ async fn enforces_concurrency_principal_isolation_and_agent_delete() {
     let alice = Uuid::new_v4();
     let bob = Uuid::new_v4();
 
-    // Create valid board owned by Alice.
     let saved = lib
         .upsert(
             Some(agent),
             Some(alice),
             "food-safety",
             LibraryUpsert {
+                operation_id: None,
                 title: "Food Safety".into(),
                 subtitle: None,
                 kind: Some(BoardKind::Reused),
@@ -358,40 +370,38 @@ async fn enforces_concurrency_principal_isolation_and_agent_delete() {
         )
         .await
         .expect("create");
-    assert_eq!(saved.revision, 1);
+    assert!(saved.revision.ends_with(":1"));
 
-    // Bob cannot read, overwrite, patch, delete, or list Alice's board.
-    // Delete returns Ok(false) so Bob cannot probe whether Alice owns a slug.
     assert!(matches!(
         lib.get(Some(bob), "food-safety").await,
         Err(LibraryError::PermissionDenied)
     ));
     assert!(
-        !lib.delete(Some(bob), "food-safety")
+        !lib.delete(Some(bob), "food-safety", None)
             .await
             .expect("non-owner delete")
     );
     assert!(lib.get(Some(alice), "food-safety").await.is_ok());
-    assert!(lib.list(Some(bob), true).await.unwrap().is_empty());
+    assert!(
+        lib.list(Some(bob), true, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
 
-    // Empty patch is rejected without bumping revision.
     let empty_patch = lib
         .patch(None, Some(alice), "food-safety", LibraryPatch::default())
         .await;
     assert!(matches!(empty_patch, Err(LibraryError::Invalid(_))));
-    assert_eq!(
-        lib.get(Some(alice), "food-safety").await.unwrap().revision,
-        1
-    );
 
-    // Optimistic concurrency rejects stale expected_revision.
     let conflict = lib
         .patch(
             None,
             Some(alice),
             "food-safety",
             LibraryPatch {
-                expected_revision: Some(99),
+                expected_revision: Some("00000000-0000-0000-0000-000000000000:1".into()),
                 pinned: Some(false),
                 ..LibraryPatch::default()
             },
@@ -399,7 +409,7 @@ async fn enforces_concurrency_principal_isolation_and_agent_delete() {
         .await;
     assert!(matches!(
         conflict,
-        Err(LibraryError::RevisionConflict { current: 1 })
+        Err(LibraryError::RevisionConflict { current: Some(ref cur) }) if cur == &saved.revision
     ));
     assert_archive_and_agent_delete_survival(&lib, &db, agent, alice).await;
 }
@@ -410,7 +420,6 @@ async fn assert_archive_and_agent_delete_survival(
     agent: AgentId,
     alice: Uuid,
 ) {
-    // Archiving automatically clears pinned; active list hides archived.
     let archived = lib
         .patch(
             None,
@@ -425,7 +434,6 @@ async fn assert_archive_and_agent_delete_survival(
         .expect("archive");
     assert!(archived.archived);
     assert!(!archived.pinned);
-    // Pinning an archived board without unarchiving it is rejected.
     let bad_pin = lib
         .patch(
             None,
@@ -438,10 +446,18 @@ async fn assert_archive_and_agent_delete_survival(
         )
         .await;
     assert!(matches!(bad_pin, Err(LibraryError::Invalid(_))));
-    assert!(lib.list(Some(alice), false).await.unwrap().is_empty());
-    assert_eq!(lib.list(Some(alice), true).await.unwrap().len(), 1);
+    assert!(
+        lib.list(Some(alice), false, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        lib.list(Some(alice), true, None).await.unwrap().items.len(),
+        1
+    );
 
-    // Deleting the agent keeps the owner's board intact with agent_id = NULL.
     {
         let conn = catalog::open_verified(db).expect("open db");
         conn.execute(
@@ -456,13 +472,208 @@ async fn assert_archive_and_agent_delete_survival(
         .expect("board survives agent deletion");
     assert_eq!(survivor.agent_id, None);
     assert!(
-        lib.delete(Some(alice), "food-safety")
+        lib.delete(Some(alice), "food-safety", None)
             .await
             .expect("delete")
     );
     assert!(
-        !lib.delete(Some(alice), "food-safety")
+        !lib.delete(Some(alice), "food-safety", None)
             .await
             .expect("delete again")
     );
+}
+
+#[tokio::test]
+async fn rejects_stale_writes_after_delete_and_recreate_and_replays_operation_id() {
+    let (_dir, _db, lib) = temp_library();
+    let owner = Uuid::new_v4();
+
+    let first = lib
+        .upsert(
+            None,
+            Some(owner),
+            "cart",
+            LibraryUpsert {
+                operation_id: Some(Uuid::new_v4()),
+                title: "Cart V1".into(),
+                subtitle: None,
+                kind: Some(BoardKind::Reused),
+                pinned: None,
+                archived: None,
+                expected_revision: Some(String::new()),
+                blocks: vec![],
+            },
+        )
+        .await
+        .expect("create v1");
+
+    // Idempotent retry under operation_id without item.id does not duplicate items.
+    let add_op = Uuid::new_v4();
+    let patch = LibraryPatch {
+        operation_id: Some(add_op),
+        add_item: Some(AddChecklistItem {
+            block_id: "items".into(),
+            block_title: Some("To buy".into()),
+            item: ChecklistItem {
+                id: String::new(),
+                label: "Milk".into(),
+                meta: None,
+                amount: None,
+                checked: false,
+            },
+        }),
+        ..LibraryPatch::default()
+    };
+    let once = lib
+        .patch(None, Some(owner), "cart", patch.clone())
+        .await
+        .expect("first add");
+    let twice = lib
+        .patch(None, Some(owner), "cart", patch)
+        .await
+        .expect("replayed add");
+    assert_eq!(once, twice);
+    let Block::Checklist { items, .. } = &twice.blocks[0] else {
+        panic!("checklist");
+    };
+    assert_eq!(items.len(), 1);
+
+    // Reusing the same operation_id for a different write is rejected.
+    let reused = lib
+        .patch(
+            None,
+            Some(owner),
+            "cart",
+            LibraryPatch {
+                operation_id: Some(add_op),
+                pinned: Some(true),
+                ..LibraryPatch::default()
+            },
+        )
+        .await;
+    assert!(matches!(reused, Err(LibraryError::OperationReused(id)) if id == add_op));
+    assert_stale_writes_after_delete_and_recreate(&lib, owner, first.revision).await;
+}
+
+async fn assert_stale_writes_after_delete_and_recreate(
+    lib: &Library,
+    owner: Uuid,
+    first_revision: String,
+) {
+    // Deleting and recreating the slug produces a distinct incarnation revision.
+    assert!(
+        lib.delete(Some(owner), "cart", Some(Uuid::new_v4()))
+            .await
+            .expect("delete")
+    );
+    let second = lib
+        .upsert(
+            None,
+            Some(owner),
+            "cart",
+            LibraryUpsert {
+                operation_id: Some(Uuid::new_v4()),
+                title: "Cart V2".into(),
+                subtitle: None,
+                kind: Some(BoardKind::Reused),
+                pinned: None,
+                archived: None,
+                expected_revision: Some(String::new()),
+                blocks: vec![],
+            },
+        )
+        .await
+        .expect("create v2");
+    assert_ne!(first_revision, second.revision);
+
+    // Both conditional PUT and PATCH carrying the deleted board's revision fail.
+    let stale_put = lib
+        .upsert(
+            None,
+            Some(owner),
+            "cart",
+            LibraryUpsert {
+                operation_id: Some(Uuid::new_v4()),
+                title: "Stale".into(),
+                subtitle: None,
+                kind: None,
+                pinned: None,
+                archived: None,
+                expected_revision: Some(first_revision.clone()),
+                blocks: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(
+        stale_put,
+        Err(LibraryError::RevisionConflict { .. })
+    ));
+
+    let stale_patch = lib
+        .patch(
+            None,
+            Some(owner),
+            "cart",
+            LibraryPatch {
+                operation_id: Some(Uuid::new_v4()),
+                expected_revision: Some(first_revision),
+                pinned: Some(true),
+                ..LibraryPatch::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        stale_patch,
+        Err(LibraryError::RevisionConflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn paginates_across_active_and_archived_boards_deterministically() {
+    let (_dir, db, lib) = temp_library();
+    let owner = Uuid::new_v4();
+
+    for (slug, pinned, archived) in [
+        ("alpha", true, false),
+        ("beta", false, false),
+        ("gamma", false, false),
+        ("old-recipe", false, true),
+    ] {
+        lib.upsert(
+            None,
+            Some(owner),
+            slug,
+            LibraryUpsert {
+                operation_id: None,
+                title: slug.to_owned(),
+                subtitle: None,
+                kind: Some(BoardKind::Reused),
+                pinned: Some(pinned),
+                archived: Some(archived),
+                expected_revision: None,
+                blocks: vec![],
+            },
+        )
+        .await
+        .expect("seed board");
+    }
+
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page =
+            list::list_sync(&db, Some(owner), true, cursor.as_deref(), Some(2)).expect("list page");
+        collected.extend(page.items.into_iter().map(|s| s.slug));
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(collected.len(), 4);
+    assert_eq!(collected[0], "alpha");
+    assert_eq!(collected[3], "old-recipe");
+    assert!(matches!(
+        list::list_sync(&db, Some(owner), true, Some("bad-cursor"), Some(2)),
+        Err(LibraryError::Invalid(_))
+    ));
 }

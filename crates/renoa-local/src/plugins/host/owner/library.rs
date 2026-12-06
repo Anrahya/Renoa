@@ -30,6 +30,8 @@ enum Input {
     List {
         #[serde(default)]
         include_archived: Option<bool>,
+        #[serde(default)]
+        cursor: Option<String>,
     },
     Get {
         slug: String,
@@ -46,7 +48,7 @@ enum Input {
         #[serde(default)]
         archived: Option<bool>,
         #[serde(default)]
-        expected_revision: Option<u64>,
+        expected_revision: Option<String>,
         #[serde(default)]
         blocks: Vec<Block>,
     },
@@ -56,7 +58,7 @@ enum Input {
         #[serde(default)]
         block_title: Option<String>,
         #[serde(default)]
-        expected_revision: Option<u64>,
+        expected_revision: Option<String>,
         #[serde(default)]
         item: Option<ChecklistItem>,
         #[serde(default)]
@@ -65,7 +67,7 @@ enum Input {
     Patch {
         slug: String,
         #[serde(default)]
-        expected_revision: Option<u64>,
+        expected_revision: Option<String>,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
@@ -114,12 +116,13 @@ pub(super) fn spec() -> ToolSpec {
                     "description": "Board slug (lowercase letters, digits, hyphens). Required for get, upsert, append, patch, delete."
                 },
                 "include_archived": { "type": "boolean" },
+                "cursor": { "type": "string", "description": "Pagination cursor returned by a previous list call." },
                 "title": { "type": "string", "minLength": 1, "maxLength": 120 },
                 "subtitle": { "type": "string", "maxLength": 200 },
                 "kind": { "type": "string", "enum": ["reused", "brief"] },
                 "pinned": { "type": "boolean" },
                 "archived": { "type": "boolean" },
-                "expected_revision": { "type": "integer", "minimum": 0 },
+                "expected_revision": { "type": "string", "description": "Opaque revision token from a prior get/list (or empty string on upsert to require creation)." },
                 "blocks": {
                     "type": "array",
                     "description": "Typed blocks for upsert: {type: \"checklist\"|\"entries\"|\"metrics\"|\"table\"|\"chart\"|\"markdown\", id?, title?, ...}."
@@ -173,7 +176,10 @@ impl Tool for LibraryTool {
 async fn run_action(turn: &OwnerTurn, input: Input) -> Result<ToolOutput, ToolError> {
     let library = Library::from_database(&turn.database);
     match input {
-        Input::List { include_archived } => run_list(&library, turn, include_archived).await,
+        Input::List {
+            include_archived,
+            cursor,
+        } => run_list(&library, turn, include_archived, cursor.as_deref()).await,
         Input::Get { slug } => {
             let item = library
                 .get(turn.principal, &slug)
@@ -198,6 +204,7 @@ async fn run_action(turn: &OwnerTurn, input: Input) -> Result<ToolOutput, ToolEr
                 turn,
                 &slug,
                 LibraryUpsert {
+                    operation_id: None,
                     title,
                     subtitle,
                     kind,
@@ -277,7 +284,7 @@ async fn run_upsert(
         .await
         .map_err(|e| map_error(&e, true))?;
     Ok(ToolOutput::text(format!(
-        "Saved [{}](renoa-library:{}) (rev {}, {} blocks). Include this link in your reply so the owner can open it.",
+        "Saved [{}](renoa-library:{}) (rev {}, {} blocks).",
         saved.title,
         saved.slug,
         saved.revision,
@@ -307,7 +314,7 @@ async fn run_delete(
     slug: &str,
 ) -> Result<ToolOutput, ToolError> {
     let removed = library
-        .delete(turn.principal, slug)
+        .delete(turn.principal, slug, None)
         .await
         .map_err(|e| map_error(&e, false))?;
     if removed {
@@ -323,15 +330,17 @@ async fn run_list(
     library: &Library,
     turn: &OwnerTurn,
     include_archived: Option<bool>,
+    cursor: Option<&str>,
 ) -> Result<ToolOutput, ToolError> {
-    let listed = library
-        .list(turn.principal, include_archived.unwrap_or(false))
+    let page = library
+        .list(turn.principal, include_archived.unwrap_or(false), cursor)
         .await
         .map_err(|e| map_error(&e, false))?;
-    if listed.is_empty() {
+    if page.items.is_empty() {
         return Ok(ToolOutput::text("Library is empty."));
     }
-    let lines = listed
+    let mut lines: Vec<String> = page
+        .items
         .into_iter()
         .map(|b| {
             let pin = if b.pinned { " [pinned]" } else { "" };
@@ -350,9 +359,11 @@ async fn run_list(
                 b.block_count
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(ToolOutput::text(lines))
+        .collect();
+    if let Some(next) = page.next_cursor {
+        lines.push(format!("Next page cursor: {next}"));
+    }
+    Ok(ToolOutput::text(lines.join("\n")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,7 +373,7 @@ async fn run_append(
     slug: &str,
     block_id: &str,
     block_title: Option<String>,
-    expected_revision: Option<u64>,
+    expected_revision: Option<String>,
     item: Option<ChecklistItem>,
     entry: Option<LedgerEntry>,
 ) -> Result<ToolOutput, ToolError> {
@@ -417,7 +428,9 @@ fn map_error(error: &LibraryError, is_upsert: bool) -> ToolError {
         LibraryError::PermissionDenied => {
             ToolError::invalid_input(LibraryError::NotFound.to_string())
         }
-        LibraryError::RevisionConflict { .. } => ToolError::invalid_input(error.to_string()),
+        LibraryError::RevisionConflict { .. } | LibraryError::OperationReused(_) => {
+            ToolError::invalid_input(error.to_string())
+        }
         LibraryError::Catalog(_) | LibraryError::Background(_) => {
             renoa_telemetry::event(
                 "renoa.host",

@@ -94,9 +94,9 @@ pub use host::{
 };
 pub use library::{
     AddChecklistItem, Block, BlockItemRef, BoardKind, CandlePoint, ChartSeries, ChartType,
-    ChecklistItem, FieldPair, LabeledValue, LedgerEntry, Library, LibraryError, LibraryItem,
-    LibraryPatch, LibrarySummary, LibraryUpsert, MAX_BLOCKS_BYTES, MetricCard, ToggleChecklistItem,
-    Tone, UpsertLedgerEntry,
+    ChecklistItem, FieldPair, LabeledValue, LedgerEntry, Library, LibraryDelete, LibraryError,
+    LibraryItem, LibraryPage, LibraryPatch, LibrarySummary, LibraryUpsert, MAX_BLOCKS_BYTES,
+    MetricCard, ToggleChecklistItem, Tone, UpsertLedgerEntry,
 };
 pub use mcp::{
     McpAdapterError, McpCatalogSnapshot, McpCatalogTool, McpConnectionStatus, McpCredentialError,

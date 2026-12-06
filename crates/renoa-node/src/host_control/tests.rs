@@ -42,7 +42,8 @@ fn name(operation: &Operation) -> &'static str {
         Operation::SiteUnpublish(_) => "site_unpublish",
         Operation::LiveAppsList => "live_apps_list",
         Operation::LiveAppStop(_) => "live_app_stop",
-        Operation::LibraryList => "library_list",
+        Operation::LibraryList(None) => "library_list",
+        Operation::LibraryList(Some(_)) => "library_list_after",
         Operation::LibraryGet(_) => "library_get",
         Operation::LibraryUpsert(_) => "library_upsert",
         Operation::LibraryPatch(_) => "library_patch",
@@ -154,6 +155,11 @@ fn library_routes() -> Vec<(HostMethod, String, &'static str)> {
     use HostMethod::{Get, Post, Put};
     vec![
         (Get, "/v1/host/library".to_owned(), "library_list"),
+        (
+            Get,
+            "/v1/host/library/after/0:0:100:recipes".to_owned(),
+            "library_list_after",
+        ),
         (Get, "/v1/host/library/recipes".to_owned(), "library_get"),
         (Put, "/v1/host/library/recipes".to_owned(), "library_upsert"),
         (
@@ -214,6 +220,7 @@ fn every_operation_has_a_route_and_every_route_one_operation() {
         "live_apps_list",
         "live_app_stop",
         "library_list",
+        "library_list_after",
         "library_get",
         "library_upsert",
         "library_patch",

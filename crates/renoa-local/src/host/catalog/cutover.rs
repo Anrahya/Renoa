@@ -55,7 +55,15 @@ fn migrate(
         transaction.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
     match version {
         SCHEMA_VERSION => {}
-        version if (1..SCHEMA_VERSION).contains(&version) => {
+        57 => {
+            crate::library::initialize(&transaction)?;
+            transaction.execute(
+                "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
+                [SCHEMA_VERSION],
+            )?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        version if (1..57).contains(&version) => {
             transaction.execute_batch("DROP VIEW IF EXISTS host_agent_enabled_mcp_connections;")?;
             if version <= 2 {
                 require_complete_selected_catalogs(&transaction)?;
