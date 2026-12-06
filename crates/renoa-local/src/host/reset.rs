@@ -35,6 +35,8 @@ const AGENT_OWNED_TABLES: &[&str] = &[
     "host_shares",
     "host_sites",
     "host_apps",
+    "host_library_operations",
+    "host_library_items",
     "host_agent_picture_operations",
     "host_agent_pictures",
     "host_agent_looks",

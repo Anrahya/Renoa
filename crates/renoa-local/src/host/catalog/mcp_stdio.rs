@@ -93,6 +93,7 @@ pub(super) fn upgrade(transaction: &Transaction<'_>) -> Result<(), HostCatalogEr
 /// Turns a schema 57 catalog back into schema 56's tables.
 #[cfg(test)]
 pub(crate) fn restore_schema_56(connection: &rusqlite::Connection) {
+    crate::library::restore_schema_57(connection);
     connection
         .execute_batch(
             "PRAGMA foreign_keys = OFF;

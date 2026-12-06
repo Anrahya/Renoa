@@ -18,6 +18,7 @@ mod git_repository;
 mod host;
 mod host_storage;
 mod images;
+mod library;
 mod mcp;
 mod model_bridge;
 mod model_catalog;
@@ -90,6 +91,12 @@ pub use host::{
     LocalModelConfiguration, PeerAgent, PeerError, PeerMessage,
     profiles::{MEMORY_PAGE, MemoryNotes, ProfileEditError},
     reset_host_data_root,
+};
+pub use library::{
+    AddChecklistItem, Block, BlockItemRef, BoardKind, CandlePoint, ChartSeries, ChartType,
+    ChecklistItem, FieldPair, LabeledValue, LedgerEntry, Library, LibraryDelete, LibraryError,
+    LibraryItem, LibraryPage, LibraryPatch, LibrarySummary, LibraryUpsert, MAX_BLOCKS_BYTES,
+    MetricCard, ToggleChecklistItem, Tone, UpdatedBy, UpsertLedgerEntry,
 };
 pub use mcp::{
     McpAdapterError, McpCatalogSnapshot, McpCatalogTool, McpConnectionStatus, McpCredentialError,

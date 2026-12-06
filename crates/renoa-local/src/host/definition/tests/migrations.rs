@@ -284,6 +284,7 @@ async fn migrated_selections_remain_usable_through_host_consumers_and_replays() 
                 "set_today",
                 "share_file",
                 "stop_sharing",
+                "library",
                 "plugin_manage",
                 "plugin_search",
                 "tool_execute",

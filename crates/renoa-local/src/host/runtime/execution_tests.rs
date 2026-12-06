@@ -133,7 +133,8 @@ async fn discovered_host_plugins_create_children_without_changing_the_callers_ma
             "notify_owner",
             "set_today",
             "share_file",
-            "stop_sharing"
+            "stop_sharing",
+            "library"
         ]
     );
     let browse = value(
@@ -234,8 +235,8 @@ async fn discovered_host_plugins_create_children_without_changing_the_callers_ma
         )
         .unwrap()
         .len(),
-        10,
-        "agent_documents, the three plugin tools, the five resident owner tools and follow_up"
+        11,
+        "agent_documents, the three plugin tools, the six resident owner tools and follow_up"
     );
     assert!(
         invoke(

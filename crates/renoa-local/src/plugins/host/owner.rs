@@ -29,6 +29,7 @@ use crate::host::{
 pub(crate) mod app;
 pub(crate) mod heartbeat;
 mod input;
+pub(crate) mod library;
 pub(crate) mod share;
 pub(crate) mod site;
 #[cfg(test)]
@@ -38,7 +39,7 @@ mod today;
 use input::{Input, Kind};
 
 pub(crate) const PLUGIN_ID: &str = "renoa.owner";
-pub(crate) const DESCRIPTION: &str = "Ask the owner a question, tell them something on their phone, share a file from your workspace with them as a link, publish a static site folder with site_manage, or run a live web app with app_manage. Your heartbeat checks in quietly in the background (default every 3 hours plus a 30-minute idle check for the main agent, off for others); adjust with configure_plugin settings {\"heartbeat_hours\": n, \"idle_check_minutes\": m}, or 0 to turn off.";
+pub(crate) const DESCRIPTION: &str = "Ask the owner a question, tell them something on their phone, share a file from your workspace with them as a link, save durable living boards in their Library with library, publish a static site folder with site_manage, or run a live web app with app_manage. Your heartbeat checks in quietly in the background (default every 3 hours plus a 30-minute idle check for the main agent, off for others); adjust with configure_plugin settings {\"heartbeat_hours\": n, \"idle_check_minutes\": m}, or 0 to turn off.";
 pub(crate) const ASK: &str = "ask_owner";
 pub(crate) const NOTIFY: &str = "notify_owner";
 pub(crate) const TODAY: &str = "set_today";
@@ -75,16 +76,22 @@ pub(crate) fn turned_off(tool: &str) -> String {
             "{tool} is turned off for this agent, so nothing changed. Tell the person in your reply that you cannot share files right now."
         );
     }
+    if tool == library::TOOL {
+        return format!(
+            "{tool} is turned off for this agent, so nothing changed in the Library. Write the summary directly in your reply instead."
+        );
+    }
     format!(
         "{tool} is turned off for this agent, so nothing was sent. Say it in your reply instead."
     )
 }
 
-pub(crate) const TOOL_COUNT: usize = 7;
+pub(crate) const TOOL_COUNT: usize = 8;
 
 /// `ask_owner`, `notify_owner`, `set_today`, `share_file`, `stop_sharing`,
-/// `site_manage`, and `app_manage` for one turn. A replay rewrites the same
-/// item, line, share, site, or app, so each is safe to replay.
+/// `site_manage`, `app_manage`, and `library` for one turn. `library` uses
+/// `NeverReplay` because `append` without an explicit id or a conditional
+/// `expected_revision` write is not idempotent across crash replay.
 pub(crate) fn bindings(turn: OwnerTurn) -> [AgentToolBinding; TOOL_COUNT] {
     let turn = Arc::new(turn);
     let [ask, notify] = [Kind::Ask, Kind::Notify].map(|kind| {
@@ -133,7 +140,15 @@ pub(crate) fn bindings(turn: OwnerTurn) -> [AgentToolBinding; TOOL_COUNT] {
         }),
         EffectRecovery::SafeToReplay,
     );
-    [ask, notify, today, share, stop, site, app]
+    let library = AgentToolBinding::new(
+        BINDING_REVISION,
+        Arc::new(library::LibraryTool {
+            turn: Arc::clone(&turn),
+            spec: library::spec(),
+        }),
+        EffectRecovery::NeverReplay,
+    );
+    [ask, notify, today, share, stop, site, app, library]
 }
 
 fn spec(kind: Kind) -> ToolSpec {

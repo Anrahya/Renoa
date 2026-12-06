@@ -84,6 +84,7 @@ async fn every_non_workspace_catalog_component_has_one_runtime_binding() {
         "set_today",
         "share_file",
         "stop_sharing",
+        "library",
     ];
     assert_eq!(
         offer(&resolved)
@@ -99,11 +100,7 @@ async fn every_non_workspace_catalog_component_has_one_runtime_binding() {
     );
     let offered = offer(&resolved.with_principal(Some(Uuid::new_v4())));
     let actual: BTreeSet<&str> = offered.iter().map(AgentToolBinding::tool_name).collect();
-    assert_eq!(
-        actual.len(),
-        offered.len(),
-        "runtime tool names must be unique"
-    );
+    assert_eq!(actual.len(), offered.len(), "unique names");
     assert_eq!(actual, platform.into_iter().chain(resident).collect());
     // Code Mode hides only the executor: resident tools stay direct.
     let (visible, hidden) =

@@ -2382,6 +2382,255 @@ async fn the_owner_retries_reads_sees_and_dismisses_the_feed_through_the_relay()
     .await;
 }
 
+#[tokio::test]
+async fn the_owner_reads_upserts_patches_and_deletes_library_boards_through_the_relay() {
+    within(Box::pin(async {
+        let f = Fixture::serving().await;
+        let (agent_id, _) = make_agent(&f, &creation()).await;
+
+        let empty = f.browser.json_of("/v1/host/library").await;
+        assert_eq!(empty["items"], json!([]));
+
+        // Full vertical path: a real agent turn calls the resident `library` tool,
+        // returns a `renoa-library:` link, and the owner edits that exact board
+        // directly over `/v1/host/library` without waking the model again.
+        let (agent_reply, _) =
+            owner_turn(&f, agent_id, Uuid::new_v4(), "Save my chili oil list.").await;
+        let LocalTurnOutcome::Completed { output, .. } = agent_reply else {
+            panic!("{agent_reply:?}");
+        };
+        let tool_json: Value = serde_json::from_str(&output).expect("structured library output");
+        assert_eq!(tool_json["action"], "upsert");
+        assert_eq!(tool_json["slug"], "chili-oil");
+        assert_eq!(tool_json["title"], "Chili Oil");
+        assert_eq!(tool_json["kind"], "living");
+        assert_eq!(tool_json["updated_by"], "agent");
+
+        let agent_board = f.browser.json_of("/v1/host/library/chili-oil").await;
+        assert_eq!(agent_board["title"], "Chili Oil");
+        assert_eq!(agent_board["updated_by"], "agent");
+        let agent_rev1 = agent_board["revision"].as_str().expect("rev1").to_owned();
+        assert!(agent_rev1.ends_with(":1"), "{agent_rev1}");
+        assert_eq!(agent_board["agent_id"], agent_id.to_string());
+
+        let checked = f
+            .browser
+            .post(
+                "/v1/host/library/chili-oil/patch",
+                &json!({
+                    "operation_id": Uuid::new_v4(),
+                    "expected_revision": agent_rev1,
+                    "toggle_item": { "block_id": "ingredients", "item_id": "chili", "checked": true }
+                }),
+            )
+            .await;
+        assert_eq!(checked.status(), StatusCode::OK);
+        let checked_board: Value = checked.json().await.expect("checked board");
+        assert_eq!(checked_board["updated_by"], "owner");
+        assert!(
+            checked_board["revision"]
+                .as_str()
+                .expect("rev2")
+                .ends_with(":2")
+        );
+        assert_eq!(checked_board["blocks"][0]["items"][0]["checked"], true);
+
+        verify_owner_library_crud(&f).await;
+        verify_library_retry_and_recreate_guards(&f).await;
+        f.close().await;
+    }))
+    .await;
+}
+
+async fn verify_owner_library_crud(f: &Fixture) {
+    let created = f
+        .browser
+        .write(
+            Method::PUT,
+            "/v1/host/library/shopping-cart",
+            ORIGIN,
+            &json!({
+                "operation_id": Uuid::new_v4(),
+                "title": "Shopping Cart",
+                "subtitle": "Groceries",
+                "kind": "living",
+                "pinned": true,
+                "blocks": [{
+                    "type": "checklist",
+                    "id": "items",
+                    "title": "To buy",
+                    "currency": "₹",
+                    "items": [{
+                        "id": "chili",
+                        "label": "Kashmiri chilies",
+                        "amount": 240.0,
+                        "checked": false
+                    }]
+                }]
+            }),
+        )
+        .send()
+        .await
+        .expect("put library board");
+    assert_eq!(created.status(), StatusCode::OK);
+    let board: Value = created.json().await.expect("board");
+    let rev1 = board["revision"].as_str().expect("rev1").to_owned();
+    assert!(rev1.ends_with(":1"), "{rev1}");
+    assert_eq!(board["slug"], "shopping-cart");
+
+    // Owner toggles checkbox and adds item directly without waking a model.
+    let patched = f
+        .browser
+        .post(
+            "/v1/host/library/shopping-cart/patch",
+            &json!({
+                "operation_id": Uuid::new_v4(),
+                "expected_revision": rev1,
+                "toggle_item": { "block_id": "items", "item_id": "chili", "checked": true },
+                "add_item": {
+                    "block_id": "items",
+                    "item": { "id": "sesame", "label": "White sesame", "amount": 140.0 }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+    let board: Value = patched.json().await.expect("patched");
+    let rev2 = board["revision"].as_str().expect("rev2").to_owned();
+    assert!(rev2.ends_with(":2"), "{rev2}");
+    assert_eq!(board["blocks"][0]["items"].as_array().unwrap().len(), 2);
+
+    // Stale revision fails with 409 Conflict.
+    let stale = f
+        .browser
+        .post(
+            "/v1/host/library/shopping-cart/patch",
+            &json!({ "operation_id": Uuid::new_v4(), "expected_revision": rev1, "pinned": false }),
+        )
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["code"],
+        "revision_conflict"
+    );
+
+    let listed = f.browser.json_of("/v1/host/library").await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+
+    let fetched = f.browser.json_of("/v1/host/library/shopping-cart").await;
+    assert_eq!(fetched["revision"], rev2);
+}
+
+async fn verify_library_retry_and_recreate_guards(f: &Fixture) {
+    // Lost-reply retry: repeating an add_item without item.id or expected_revision
+    // under the same operation_id returns the original result with zero duplicate items.
+    let add_op = Uuid::new_v4();
+    let body = json!({
+        "operation_id": add_op,
+        "add_item": {
+            "block_id": "items",
+            "item": { "label": "Milk" }
+        }
+    });
+    let first = f
+        .browser
+        .post("/v1/host/library/shopping-cart/patch", &body)
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_board: Value = first.json().await.expect("first add");
+    let second = f
+        .browser
+        .post("/v1/host/library/shopping-cart/patch", &body)
+        .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_board: Value = second.json().await.expect("replayed add");
+    assert_eq!(first_board["revision"], second_board["revision"]);
+    assert_eq!(
+        second_board["blocks"][0]["items"].as_array().unwrap().len(),
+        3
+    );
+
+    // Reusing the same operation_id with different input is rejected with 409.
+    let reused = f
+        .browser
+        .post(
+            "/v1/host/library/shopping-cart/patch",
+            &json!({
+                "operation_id": add_op,
+                "add_item": { "block_id": "items", "item": { "label": "Eggs" } }
+            }),
+        )
+        .await;
+    assert_eq!(reused.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        reused.json::<Value>().await.unwrap()["code"],
+        "operation_conflict"
+    );
+    let old_rev = first_board["revision"].as_str().expect("old rev");
+    verify_library_recreate_rejects_stale(f, old_rev).await;
+}
+
+async fn verify_library_recreate_rejects_stale(f: &Fixture, old_rev: &str) {
+    // Deleting and recreating the same slug produces a new incarnation so stale
+    // conditional writes from the deleted board cannot overwrite the new one.
+    let deleted = f
+        .browser
+        .post(
+            "/v1/host/library/shopping-cart/delete",
+            &json!({ "operation_id": Uuid::new_v4() }),
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(deleted.json::<Value>().await.unwrap()["deleted"], true);
+    assert_eq!(
+        f.browser
+            .get("/v1/host/library/shopping-cart")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let recreated = f
+        .browser
+        .write(
+            Method::PUT,
+            "/v1/host/library/shopping-cart",
+            ORIGIN,
+            &json!({
+                "operation_id": Uuid::new_v4(),
+                "title": "Fresh Cart",
+                "blocks": []
+            }),
+        )
+        .send()
+        .await
+        .expect("recreate");
+    assert_eq!(recreated.status(), StatusCode::OK);
+    let stale_put = f
+        .browser
+        .write(
+            Method::PUT,
+            "/v1/host/library/shopping-cart",
+            ORIGIN,
+            &json!({
+                "operation_id": Uuid::new_v4(),
+                "expected_revision": old_rev,
+                "title": "Stale Overwrite",
+                "blocks": []
+            }),
+        )
+        .send()
+        .await
+        .expect("stale put");
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale_put.json::<Value>().await.unwrap()["code"],
+        "revision_conflict"
+    );
+}
+
 const MODEL: &str = r"
 import {createHash} from 'node:crypto'; import fs from 'node:fs';
 let input=''; for await (const part of process.stdin) input+=part;
@@ -2397,6 +2646,7 @@ else if(action==='stream') {
  const call=(id,name,args)=>reply([{type:'tool_call',id,name,arguments:args}],'tool_use');
  const said=request.messages[lastUser].content[0].text;
  if(said==='Share the page.') { if(results.length===0) call('share','share_file',{path:'page.html'}); else reply([{type:'text',text:results.at(-1).content[0].text}],'stop'); }
+ else if(said==='Save my chili oil list.') { if(results.length===0) call('lib','library',{action:'upsert',slug:'chili-oil',title:'Chili Oil',kind:'living',blocks:[{type:'checklist',id:'ingredients',title:'Ingredients',items:[{id:'chili',label:'Kashmiri chilies',checked:false}]}]}); else reply([{type:'text',text:results.at(-1).content[0].text}],'stop'); }
  else if(said!=='Remember that I am vegetarian.') reply([{type:'text',text:'Owner-created agent ran.'}],'stop');
  else if(results.length===0) call('find','plugin_search',{query:'agent_documents'});
  else {

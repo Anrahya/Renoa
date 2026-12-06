@@ -14,6 +14,7 @@ mod dictation;
 mod discord;
 mod feed;
 mod heartbeat;
+mod library;
 mod live_apps;
 mod main_agent;
 mod memory;
@@ -26,7 +27,7 @@ mod uploads;
 use std::sync::Arc;
 
 use renoa_discord::DiscordControl;
-use renoa_local::{HostObserver, LocalHost, Shares, Sites, Uploads};
+use renoa_local::{HostObserver, Library, LocalHost, Shares, Sites, Uploads};
 use renoa_protocol::PrincipalId;
 use renoa_rcp_wire::HostMethod;
 
@@ -51,6 +52,7 @@ pub(crate) struct HostControl {
     shares: Shares,
     sites: Sites,
     apps: renoa_local::Apps,
+    library: Library,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,6 +91,11 @@ enum Operation {
     SiteUnpublish(String),
     LiveAppsList,
     LiveAppStop(String),
+    LibraryList(Option<String>),
+    LibraryGet(String),
+    LibraryUpsert(String),
+    LibraryPatch(String),
+    LibraryDelete(String),
 }
 
 /// Every operation at a path, by method. The one table of the Host's control
@@ -141,6 +148,16 @@ fn operations_at(segments: &[&str]) -> Vec<(HostMethod, Operation)> {
         ["sites", name, "unpublish"] => vec![(Post, Op::SiteUnpublish((*name).to_owned()))],
         ["apps"] => vec![(Get, Op::LiveAppsList)],
         ["apps", name, "stop"] => vec![(Post, Op::LiveAppStop((*name).to_owned()))],
+        ["library"] => vec![(Get, Op::LibraryList(None))],
+        ["library", "after", cursor] if !matches!(*cursor, "patch" | "delete") => {
+            vec![(Get, Op::LibraryList(Some((*cursor).to_owned())))]
+        }
+        ["library", slug] => vec![
+            (Get, Op::LibraryGet((*slug).to_owned())),
+            (Put, Op::LibraryUpsert((*slug).to_owned())),
+        ],
+        ["library", slug, "patch"] => vec![(Post, Op::LibraryPatch((*slug).to_owned()))],
+        ["library", slug, "delete"] => vec![(Post, Op::LibraryDelete((*slug).to_owned()))],
         _ => Vec::new(),
     }
 }
@@ -196,6 +213,7 @@ impl HostControl {
         let shares = Shares::open(host.home());
         let sites = Sites::open(host.home());
         let apps = renoa_local::Apps::open(host.home());
+        let library = Library::open(host.home());
         Ok(Self {
             host,
             observer,
@@ -206,6 +224,7 @@ impl HostControl {
             shares,
             sites,
             apps,
+            library,
         })
     }
 
@@ -348,6 +367,22 @@ impl HostControl {
             Operation::SiteUnpublish(name) => sites::unpublish(&self.sites, principal, &name).await,
             Operation::LiveAppsList => live_apps::list(&self.apps, principal).await,
             Operation::LiveAppStop(name) => live_apps::stop(&self.apps, principal, &name).await,
+            Operation::LibraryList(cursor) => {
+                library::list(&self.library, principal, cursor.as_deref()).await
+            }
+            Operation::LibraryGet(slug) => library::get(&self.library, principal, &slug).await,
+            Operation::LibraryUpsert(slug) => {
+                let request = decode(body, library::UPSERT_BODY_LIMIT, library::UPSERT_HINT)?;
+                library::upsert(&self.library, principal, &slug, request).await
+            }
+            Operation::LibraryPatch(slug) => {
+                let request = decode(body, LARGE_BODY_LIMIT, library::PATCH_HINT)?;
+                library::patch(&self.library, principal, &slug, request).await
+            }
+            Operation::LibraryDelete(slug) => {
+                let request = decode(body, BODY_LIMIT, library::DELETE_HINT)?;
+                library::delete(&self.library, principal, &slug, request).await
+            }
             Operation::MainAgentSet => {
                 let change = decode(
                     body,
