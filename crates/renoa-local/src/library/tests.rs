@@ -5,7 +5,7 @@ use uuid::Uuid;
 use super::{
     AddChecklistItem, Block, BlockItemRef, BoardKind, CandlePoint, ChartSeries, ChartType,
     ChecklistItem, FieldPair, LabeledValue, LedgerEntry, Library, LibraryError, LibraryPatch,
-    LibraryUpsert, MetricCard, ToggleChecklistItem, Tone, UpsertLedgerEntry, list,
+    LibraryUpsert, MetricCard, ToggleChecklistItem, Tone, UpdatedBy, UpsertLedgerEntry, list,
 };
 use crate::host::catalog;
 
@@ -150,7 +150,32 @@ async fn round_trips_all_six_generic_blocks_and_idempotent_append() {
         .expect("create board");
 
     assert!(created.revision.ends_with(":1"));
+    assert_eq!(created.updated_by, UpdatedBy::Agent);
     assert_eq!(created.blocks.len(), 8);
+
+    // Blind upsert on an existing board without expected_revision is refused so
+    // an agent cannot wipe out edits.
+    let blind_overwrite = lib
+        .upsert(
+            Some(agent),
+            Some(owner),
+            "ather-energy-ipo",
+            LibraryUpsert {
+                operation_id: None,
+                title: "Clobbered".into(),
+                subtitle: None,
+                kind: None,
+                pinned: None,
+                archived: None,
+                expected_revision: None,
+                blocks: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(
+        blind_overwrite,
+        Err(LibraryError::RevisionConflict { current: Some(ref cur) }) if cur == &created.revision
+    ));
 
     // Retry upsert_entry with same id updates in place rather than duplicating.
     let updated = lib
@@ -217,6 +242,7 @@ async fn assert_checklist_and_remove_flow(lib: &Library, owner: Uuid) {
         .await
         .expect("toggle and add");
     assert!(toggled.revision.ends_with(":3"));
+    assert_eq!(toggled.updated_by, UpdatedBy::Owner);
 
     let cleared = lib
         .patch(
@@ -361,7 +387,7 @@ async fn enforces_concurrency_principal_isolation_and_agent_delete() {
                 operation_id: None,
                 title: "Food Safety".into(),
                 subtitle: None,
-                kind: Some(BoardKind::Reused),
+                kind: Some(BoardKind::Living),
                 pinned: Some(true),
                 archived: None,
                 expected_revision: None,
@@ -497,7 +523,7 @@ async fn rejects_stale_writes_after_delete_and_recreate_and_replays_operation_id
                 operation_id: Some(Uuid::new_v4()),
                 title: "Cart V1".into(),
                 subtitle: None,
-                kind: Some(BoardKind::Reused),
+                kind: Some(BoardKind::Living),
                 pinned: None,
                 archived: None,
                 expected_revision: Some(String::new()),
@@ -575,7 +601,7 @@ async fn assert_stale_writes_after_delete_and_recreate(
                 operation_id: Some(Uuid::new_v4()),
                 title: "Cart V2".into(),
                 subtitle: None,
-                kind: Some(BoardKind::Reused),
+                kind: Some(BoardKind::Living),
                 pinned: None,
                 archived: None,
                 expected_revision: Some(String::new()),
@@ -647,7 +673,7 @@ async fn paginates_across_active_and_archived_boards_deterministically() {
                 operation_id: None,
                 title: slug.to_owned(),
                 subtitle: None,
-                kind: Some(BoardKind::Reused),
+                kind: Some(BoardKind::Living),
                 pinned: Some(pinned),
                 archived: Some(archived),
                 expected_revision: None,

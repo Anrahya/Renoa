@@ -14,7 +14,7 @@ use crate::host::catalog::{self, HostCatalogError};
 
 use super::{
     patch, receipts,
-    schema::{Block, BoardKind, LibraryError, LibraryItem, LibraryPatch, LibraryUpsert},
+    schema::{Block, BoardKind, LibraryError, LibraryItem, LibraryPatch, LibraryUpsert, UpdatedBy},
     validate::{self, validate_slug, validate_subtitle, validate_title},
 };
 
@@ -34,6 +34,7 @@ struct StoredRow {
     archived: bool,
     revision: u64,
     blocks_json: String,
+    updated_by: String,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -47,6 +48,7 @@ impl StoredRow {
         let blocks: Vec<Block> = serde_json::from_str(&self.blocks_json)
             .map_err(|e| HostCatalogError::Invalid(format!("corrupt library blocks: {e}")))?;
         let kind = parse_stored_kind(&self.kind)?;
+        let updated_by = parse_stored_updated_by(&self.updated_by)?;
         let revision = self.revision_token();
         Ok(LibraryItem {
             slug: self.slug,
@@ -57,6 +59,7 @@ impl StoredRow {
             archived: self.archived,
             revision,
             agent_id: self.agent_id,
+            updated_by,
             blocks,
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
@@ -80,7 +83,7 @@ fn read_row(
     let row = conn
         .query_row(
             "SELECT slug, board_id, principal_id, agent_id, title, subtitle, kind,
-                    pinned, archived, revision, blocks_json, created_at_ms, updated_at_ms
+                    pinned, archived, revision, blocks_json, updated_by, created_at_ms, updated_at_ms
              FROM host_library_items WHERE slug = ?1",
             [slug],
             |row| {
@@ -96,8 +99,9 @@ fn read_row(
                     archived: row.get::<_, i64>(8)? != 0,
                     revision: u64::try_from(row.get::<_, i64>(9)?).unwrap_or(1),
                     blocks_json: row.get(10)?,
-                    created_at_ms: row.get(11)?,
-                    updated_at_ms: row.get(12)?,
+                    updated_by: row.get(11)?,
+                    created_at_ms: row.get(12)?,
+                    updated_at_ms: row.get(13)?,
                 })
             },
         )
@@ -145,6 +149,7 @@ pub(super) fn upsert_sync(
         return Ok(replayed);
     }
     let now = now_ms();
+    let updated_by = editor_of(agent);
     let existing = read_row(&tx, &slug)?;
     let write = WriteFields {
         slug: &slug,
@@ -153,6 +158,7 @@ pub(super) fn upsert_sync(
         title: &title,
         subtitle: &subtitle,
         blocks_json: &blocks_json,
+        updated_by,
         now,
     };
     let meta = if let Some(row) = existing {
@@ -169,6 +175,7 @@ pub(super) fn upsert_sync(
         archived: meta.archived,
         revision: meta.revision,
         agent_id: meta.stored_agent,
+        updated_by,
         blocks: upsert.blocks,
         created_at_ms: meta.created_at_ms,
         updated_at_ms: now,
@@ -187,6 +194,7 @@ struct WriteFields<'a> {
     title: &'a str,
     subtitle: &'a str,
     blocks_json: &'a str,
+    updated_by: UpdatedBy,
     now: i64,
 }
 
@@ -208,9 +216,7 @@ fn update_existing_row(
 ) -> Result<SavedMeta, LibraryError> {
     row.check_owner(principal)?;
     let current = row.revision_token();
-    if let Some(ref expected) = upsert.expected_revision
-        && expected != &current
-    {
+    if upsert.expected_revision.as_deref() != Some(current.as_str()) {
         return Err(LibraryError::RevisionConflict {
             current: Some(current),
         });
@@ -224,8 +230,8 @@ fn update_existing_row(
         "UPDATE host_library_items
          SET agent_id = ?1, title = ?2, subtitle = ?3, kind = ?4,
              pinned = ?5, archived = ?6, revision = ?7,
-             blocks_json = ?8, updated_at_ms = ?9
-         WHERE slug = ?10",
+             blocks_json = ?8, updated_by = ?9, updated_at_ms = ?10
+         WHERE slug = ?11",
         params![
             stored_agent,
             write.title,
@@ -235,6 +241,7 @@ fn update_existing_row(
             i64::from(archived),
             next_rev_sql,
             write.blocks_json,
+            write.updated_by.as_str(),
             write.now,
             write.slug,
         ],
@@ -267,8 +274,8 @@ fn insert_new_row(
     tx.execute(
         "INSERT INTO host_library_items(
              slug, board_id, principal_id, agent_id, title, subtitle, kind,
-             pinned, archived, revision, blocks_json, created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12)",
+             pinned, archived, revision, blocks_json, updated_by, created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, ?13)",
         params![
             write.slug,
             board_id,
@@ -280,6 +287,7 @@ fn insert_new_row(
             i64::from(pinned),
             i64::from(archived),
             write.blocks_json,
+            write.updated_by.as_str(),
             write.now,
             write.now,
         ],
@@ -345,13 +353,14 @@ pub(super) fn patch_sync(
     patch::apply_patch(&mut item, patch)?;
     let blocks_json = validate::validate_and_normalize_blocks(&mut item.blocks)?;
     let now = now_ms();
+    let updated_by = editor_of(agent);
     let stored_agent = agent.map(|id| id.to_string()).or(item.agent_id.clone());
     tx.execute(
         "UPDATE host_library_items
          SET agent_id = ?1, title = ?2, subtitle = ?3, kind = ?4,
              pinned = ?5, archived = ?6, revision = ?7,
-             blocks_json = ?8, updated_at_ms = ?9
-         WHERE slug = ?10",
+             blocks_json = ?8, updated_by = ?9, updated_at_ms = ?10
+         WHERE slug = ?11",
         params![
             stored_agent,
             item.title,
@@ -361,6 +370,7 @@ pub(super) fn patch_sync(
             i64::from(item.archived),
             next_rev_sql,
             blocks_json,
+            updated_by.as_str(),
             now,
             slug,
         ],
@@ -368,6 +378,7 @@ pub(super) fn patch_sync(
     .map_err(HostCatalogError::from)?;
     item.revision = revision_token(&board_id, next_rev);
     item.agent_id = stored_agent;
+    item.updated_by = updated_by;
     item.updated_at_ms = now;
     if let (Some(id), Some(hash)) = (op_id, req_hash.as_deref()) {
         receipts::record(&tx, id, principal_text.as_deref(), hash, &item, now)?;
@@ -415,6 +426,22 @@ pub(super) fn delete_sync(
 pub(super) fn parse_stored_kind(raw: &str) -> Result<BoardKind, LibraryError> {
     BoardKind::parse(raw)
         .map_err(|e| LibraryError::Catalog(HostCatalogError::Invalid(format!("corrupt kind: {e}"))))
+}
+
+pub(super) fn parse_stored_updated_by(raw: &str) -> Result<UpdatedBy, LibraryError> {
+    UpdatedBy::parse(raw).map_err(|e| {
+        LibraryError::Catalog(HostCatalogError::Invalid(format!(
+            "corrupt updated_by: {e}"
+        )))
+    })
+}
+
+const fn editor_of(agent: Option<AgentId>) -> UpdatedBy {
+    if agent.is_some() {
+        UpdatedBy::Agent
+    } else {
+        UpdatedBy::Owner
+    }
 }
 
 fn next_revision(current: u64) -> Result<(u64, i64), LibraryError> {

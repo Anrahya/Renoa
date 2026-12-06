@@ -1096,8 +1096,8 @@ fn schema_57_upgrades_to_58_with_library_table() {
     assert!(
         upgraded
             .execute(
-                "INSERT INTO host_library_items(slug, board_id, title, kind, pinned, archived, blocks_json, created_at_ms, updated_at_ms)
-                 VALUES ('bad', '00000000-0000-0000-0000-000000000001', 'Bad', 'reused', 1, 1, '[]', 1, 1)",
+                "INSERT INTO host_library_items(slug, board_id, title, kind, pinned, archived, blocks_json, updated_by, created_at_ms, updated_at_ms)
+                 VALUES ('bad', '00000000-0000-0000-0000-000000000001', 'Bad', 'living', 1, 1, '[]', 'owner', 1, 1)",
                 [],
             )
             .is_err(),

@@ -100,7 +100,7 @@ pub(super) struct LibraryTool {
 pub(super) fn spec() -> ToolSpec {
     ToolSpec {
         name: TOOL.to_owned(),
-        description: "Save and update durable living boards in the owner's Library (recipes, shopping lists, weekly trackers, research briefs) so information stays structured outside chat scrollback and the owner can edit it directly. Actions: list, get, upsert, append, patch, delete. Use kind \"reused\" for ongoing collections (food-safety, recipes, shopping-cart) and \"brief\" for one-off research. Blocks: checklist, entries, metrics, table, chart (area/line/bar/candlestick/pie), markdown. Use append with a stable item.id or entry.id to add to an existing board without rewriting it."
+        description: "Save and update durable living boards in the owner's Library (recipes, shopping lists, weekly trackers, research briefs) so information stays structured outside chat scrollback and the owner can edit it directly. Actions: list, get, upsert, append, patch, delete. Use kind \"living\" for ongoing boards (food-safety, recipes, shopping-cart) and \"brief\" for one-off research. Blocks: checklist, entries, metrics, table, chart (area/line/bar/candlestick/pie), markdown. Replacing an existing board with upsert requires expected_revision from get so owner edits are never overwritten; prefer append (with a stable item.id or entry.id) or patch for incremental updates."
             .to_owned(),
         input_schema: json!({
             "type": "object",
@@ -119,10 +119,10 @@ pub(super) fn spec() -> ToolSpec {
                 "cursor": { "type": "string", "description": "Pagination cursor returned by a previous list call." },
                 "title": { "type": "string", "minLength": 1, "maxLength": 120 },
                 "subtitle": { "type": "string", "maxLength": 200 },
-                "kind": { "type": "string", "enum": ["reused", "brief"] },
+                "kind": { "type": "string", "enum": ["living", "brief"] },
                 "pinned": { "type": "boolean" },
                 "archived": { "type": "boolean" },
-                "expected_revision": { "type": "string", "description": "Opaque revision token from a prior get/list (or empty string on upsert to require creation)." },
+                "expected_revision": { "type": "string", "description": "Opaque revision token from a prior get/list. Required on upsert when updating an existing board." },
                 "blocks": {
                     "type": "array",
                     "description": "Typed blocks for upsert: {type: \"checklist\"|\"entries\"|\"metrics\"|\"table\"|\"chart\"|\"markdown\", id?, title?, ...}."
@@ -283,13 +283,15 @@ async fn run_upsert(
         .upsert(Some(turn.agent), turn.principal, slug, upsert)
         .await
         .map_err(|e| map_error(&e, true))?;
-    Ok(ToolOutput::text(format!(
-        "Saved [{}](renoa-library:{}) (rev {}, {} blocks).",
-        saved.title,
-        saved.slug,
-        saved.revision,
-        saved.blocks.len()
-    )))
+    encode_json(&json!({
+        "action": "upsert",
+        "slug": saved.slug,
+        "title": saved.title,
+        "kind": saved.kind,
+        "revision": saved.revision,
+        "block_count": saved.blocks.len(),
+        "updated_by": saved.updated_by,
+    }))
 }
 
 async fn run_patch(
@@ -302,10 +304,15 @@ async fn run_patch(
         .patch(Some(turn.agent), turn.principal, slug, patch)
         .await
         .map_err(|e| map_error(&e, false))?;
-    Ok(ToolOutput::text(format!(
-        "Updated [{}](renoa-library:{}) (rev {}).",
-        saved.title, saved.slug, saved.revision
-    )))
+    encode_json(&json!({
+        "action": "patch",
+        "slug": saved.slug,
+        "title": saved.title,
+        "kind": saved.kind,
+        "revision": saved.revision,
+        "block_count": saved.blocks.len(),
+        "updated_by": saved.updated_by,
+    }))
 }
 
 async fn run_delete(
@@ -317,13 +324,11 @@ async fn run_delete(
         .delete(turn.principal, slug, None)
         .await
         .map_err(|e| map_error(&e, false))?;
-    if removed {
-        Ok(ToolOutput::text(format!("Deleted library board `{slug}`.")))
-    } else {
-        Ok(ToolOutput::text(format!(
-            "No library board named `{slug}` existed."
-        )))
-    }
+    encode_json(&json!({
+        "action": "delete",
+        "slug": slug,
+        "deleted": removed,
+    }))
 }
 
 async fn run_list(
@@ -336,34 +341,7 @@ async fn run_list(
         .list(turn.principal, include_archived.unwrap_or(false), cursor)
         .await
         .map_err(|e| map_error(&e, false))?;
-    if page.items.is_empty() {
-        return Ok(ToolOutput::text("Library is empty."));
-    }
-    let mut lines: Vec<String> = page
-        .items
-        .into_iter()
-        .map(|b| {
-            let pin = if b.pinned { " [pinned]" } else { "" };
-            let arch = if b.archived { " [archived]" } else { "" };
-            let sub = if b.subtitle.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", b.subtitle)
-            };
-            format!(
-                "- [{}](renoa-library:{}) ({}, rev {}, {} blocks){pin}{arch}{sub}",
-                b.title,
-                b.slug,
-                b.kind.as_str(),
-                b.revision,
-                b.block_count
-            )
-        })
-        .collect();
-    if let Some(next) = page.next_cursor {
-        lines.push(format!("Next page cursor: {next}"));
-    }
-    Ok(ToolOutput::text(lines.join("\n")))
+    encode_json(&page)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,25 +361,31 @@ async fn run_append(
             r#"library action "append" requires a non-empty "block_id"."#,
         ));
     }
-    let patch = match (item, entry) {
-        (Some(item), None) => LibraryPatch {
-            expected_revision,
-            add_item: Some(AddChecklistItem {
-                block_id,
-                block_title,
-                item,
-            }),
-            ..LibraryPatch::default()
-        },
-        (None, Some(entry)) => LibraryPatch {
-            expected_revision,
-            upsert_entry: Some(UpsertLedgerEntry {
-                block_id,
-                block_title,
-                entry,
-            }),
-            ..LibraryPatch::default()
-        },
+    let (item_label, patch) = match (item, entry) {
+        (Some(item), None) => (
+            item.label.trim().to_owned(),
+            LibraryPatch {
+                expected_revision,
+                add_item: Some(AddChecklistItem {
+                    block_id: block_id.clone(),
+                    block_title,
+                    item,
+                }),
+                ..LibraryPatch::default()
+            },
+        ),
+        (None, Some(entry)) => (
+            entry.title.trim().to_owned(),
+            LibraryPatch {
+                expected_revision,
+                upsert_entry: Some(UpsertLedgerEntry {
+                    block_id: block_id.clone(),
+                    block_title,
+                    entry,
+                }),
+                ..LibraryPatch::default()
+            },
+        ),
         _ => {
             return Err(ToolError::invalid_input(
                 r#"library action "append" requires exactly one of "item" (checklist) or "entry" (entries)."#,
@@ -412,10 +396,22 @@ async fn run_append(
         .patch(Some(turn.agent), turn.principal, slug, patch)
         .await
         .map_err(|e| map_error(&e, false))?;
-    Ok(ToolOutput::text(format!(
-        "Updated [{}](renoa-library:{}) (rev {}).",
-        saved.title, saved.slug, saved.revision
-    )))
+    encode_json(&json!({
+        "action": "append",
+        "slug": saved.slug,
+        "title": saved.title,
+        "kind": saved.kind,
+        "revision": saved.revision,
+        "block_count": saved.blocks.len(),
+        "updated_by": saved.updated_by,
+        "block_id": block_id,
+        "item_label": item_label,
+    }))
+}
+
+fn encode_json<T: serde::Serialize>(value: &T) -> Result<ToolOutput, ToolError> {
+    let encoded = serde_json::to_string(value).map_err(|e| ToolError::internal(e.to_string()))?;
+    Ok(ToolOutput::text(encoded))
 }
 
 fn map_error(error: &LibraryError, is_upsert: bool) -> ToolError {

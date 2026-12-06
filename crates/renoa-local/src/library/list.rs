@@ -9,13 +9,13 @@ use crate::host::catalog::{self, HostCatalogError};
 
 use super::{
     schema::{LibraryError, LibraryPage, LibrarySummary, MAX_LIST_ITEMS},
-    store::{parse_stored_kind, revision_token},
+    store::{parse_stored_kind, parse_stored_updated_by, revision_token},
     validate::validate_slug,
 };
 
 const LIST_ALL_FIRST_SQL: &str =
     "SELECT slug, board_id, title, subtitle, kind, pinned, archived, revision, agent_id,
-            json_array_length(blocks_json), created_at_ms, updated_at_ms
+            updated_by, json_array_length(blocks_json), created_at_ms, updated_at_ms
      FROM host_library_items
      WHERE (principal_id IS NULL OR principal_id = ?1)
      ORDER BY archived ASC, pinned DESC, updated_at_ms DESC, slug ASC
@@ -23,7 +23,7 @@ const LIST_ALL_FIRST_SQL: &str =
 
 const LIST_ACTIVE_FIRST_SQL: &str =
     "SELECT slug, board_id, title, subtitle, kind, pinned, archived, revision, agent_id,
-            json_array_length(blocks_json), created_at_ms, updated_at_ms
+            updated_by, json_array_length(blocks_json), created_at_ms, updated_at_ms
      FROM host_library_items
      WHERE (principal_id IS NULL OR principal_id = ?1) AND archived = 0
      ORDER BY archived ASC, pinned DESC, updated_at_ms DESC, slug ASC
@@ -31,7 +31,7 @@ const LIST_ACTIVE_FIRST_SQL: &str =
 
 const LIST_ALL_AFTER_SQL: &str =
     "SELECT slug, board_id, title, subtitle, kind, pinned, archived, revision, agent_id,
-            json_array_length(blocks_json), created_at_ms, updated_at_ms
+            updated_by, json_array_length(blocks_json), created_at_ms, updated_at_ms
      FROM host_library_items
      WHERE (principal_id IS NULL OR principal_id = ?1)
        AND (
@@ -45,7 +45,7 @@ const LIST_ALL_AFTER_SQL: &str =
 
 const LIST_ACTIVE_AFTER_SQL: &str =
     "SELECT slug, board_id, title, subtitle, kind, pinned, archived, revision, agent_id,
-            json_array_length(blocks_json), created_at_ms, updated_at_ms
+            updated_by, json_array_length(blocks_json), created_at_ms, updated_at_ms
      FROM host_library_items
      WHERE (principal_id IS NULL OR principal_id = ?1) AND archived = 0
        AND (
@@ -120,6 +120,7 @@ type SummaryRow = (
     bool,
     u64,
     Option<String>,
+    String,
     usize,
     i64,
     i64,
@@ -136,9 +137,10 @@ fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SummaryRow> {
         row.get::<_, i64>(6)? != 0,
         u64::try_from(row.get::<_, i64>(7)?).unwrap_or(1),
         row.get(8)?,
-        usize::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
-        row.get(10)?,
+        row.get(9)?,
+        usize::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
         row.get(11)?,
+        row.get(12)?,
     ))
 }
 
@@ -203,6 +205,7 @@ pub(super) fn list_sync(
         archived,
         rev_seq,
         agent_id,
+        updated_by,
         block_count,
         created_at_ms,
         updated_at_ms,
@@ -217,6 +220,7 @@ pub(super) fn list_sync(
             archived,
             revision: revision_token(&board_id, rev_seq),
             agent_id,
+            updated_by: parse_stored_updated_by(&updated_by)?,
             block_count,
             created_at_ms,
             updated_at_ms,

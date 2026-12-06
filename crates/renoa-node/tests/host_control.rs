@@ -2399,13 +2399,16 @@ async fn the_owner_reads_upserts_patches_and_deletes_library_boards_through_the_
         let LocalTurnOutcome::Completed { output, .. } = agent_reply else {
             panic!("{agent_reply:?}");
         };
-        assert!(
-            output.contains("[Chili Oil](renoa-library:chili-oil)"),
-            "{output}"
-        );
+        let tool_json: Value = serde_json::from_str(&output).expect("structured library output");
+        assert_eq!(tool_json["action"], "upsert");
+        assert_eq!(tool_json["slug"], "chili-oil");
+        assert_eq!(tool_json["title"], "Chili Oil");
+        assert_eq!(tool_json["kind"], "living");
+        assert_eq!(tool_json["updated_by"], "agent");
 
         let agent_board = f.browser.json_of("/v1/host/library/chili-oil").await;
         assert_eq!(agent_board["title"], "Chili Oil");
+        assert_eq!(agent_board["updated_by"], "agent");
         let agent_rev1 = agent_board["revision"].as_str().expect("rev1").to_owned();
         assert!(agent_rev1.ends_with(":1"), "{agent_rev1}");
         assert_eq!(agent_board["agent_id"], agent_id.to_string());
@@ -2423,6 +2426,7 @@ async fn the_owner_reads_upserts_patches_and_deletes_library_boards_through_the_
             .await;
         assert_eq!(checked.status(), StatusCode::OK);
         let checked_board: Value = checked.json().await.expect("checked board");
+        assert_eq!(checked_board["updated_by"], "owner");
         assert!(
             checked_board["revision"]
                 .as_str()
@@ -2449,7 +2453,7 @@ async fn verify_owner_library_crud(f: &Fixture) {
                 "operation_id": Uuid::new_v4(),
                 "title": "Shopping Cart",
                 "subtitle": "Groceries",
-                "kind": "reused",
+                "kind": "living",
                 "pinned": true,
                 "blocks": [{
                     "type": "checklist",
@@ -2642,7 +2646,7 @@ else if(action==='stream') {
  const call=(id,name,args)=>reply([{type:'tool_call',id,name,arguments:args}],'tool_use');
  const said=request.messages[lastUser].content[0].text;
  if(said==='Share the page.') { if(results.length===0) call('share','share_file',{path:'page.html'}); else reply([{type:'text',text:results.at(-1).content[0].text}],'stop'); }
- else if(said==='Save my chili oil list.') { if(results.length===0) call('lib','library',{action:'upsert',slug:'chili-oil',title:'Chili Oil',kind:'reused',blocks:[{type:'checklist',id:'ingredients',title:'Ingredients',items:[{id:'chili',label:'Kashmiri chilies',checked:false}]}]}); else reply([{type:'text',text:results.at(-1).content[0].text}],'stop'); }
+ else if(said==='Save my chili oil list.') { if(results.length===0) call('lib','library',{action:'upsert',slug:'chili-oil',title:'Chili Oil',kind:'living',blocks:[{type:'checklist',id:'ingredients',title:'Ingredients',items:[{id:'chili',label:'Kashmiri chilies',checked:false}]}]}); else reply([{type:'text',text:results.at(-1).content[0].text}],'stop'); }
  else if(said!=='Remember that I am vegetarian.') reply([{type:'text',text:'Owner-created agent ran.'}],'stop');
  else if(results.length===0) call('find','plugin_search',{query:'agent_documents'});
  else {

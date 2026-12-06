@@ -27,7 +27,7 @@ pub use schema::{
     AddChecklistItem, Block, BlockItemRef, BoardKind, CandlePoint, ChartSeries, ChartType,
     ChecklistItem, FieldPair, LabeledValue, LedgerEntry, LibraryDelete, LibraryError, LibraryItem,
     LibraryPage, LibraryPatch, LibrarySummary, LibraryUpsert, MAX_BLOCKS_BYTES, MetricCard,
-    ToggleChecklistItem, Tone, UpsertLedgerEntry,
+    ToggleChecklistItem, Tone, UpdatedBy, UpsertLedgerEntry,
 };
 
 /// Schema 58: durable living boards and mutation receipts owned by this Host.
@@ -40,13 +40,14 @@ pub(crate) fn initialize(tx: &Transaction<'_>) -> Result<(), HostCatalogError> {
             agent_id TEXT REFERENCES host_agents(agent_id) ON DELETE SET NULL,
             title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
             subtitle TEXT NOT NULL DEFAULT '' CHECK (length(subtitle) <= 200),
-            kind TEXT NOT NULL CHECK (kind IN ('reused', 'brief')),
+            kind TEXT NOT NULL CHECK (kind IN ('living', 'brief')),
             pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
             archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
             revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
             blocks_json TEXT NOT NULL CHECK (
                 json_valid(blocks_json) AND json_type(blocks_json) = 'array'
             ),
+            updated_by TEXT NOT NULL CHECK (updated_by IN ('owner', 'agent')),
             created_at_ms INTEGER NOT NULL,
             updated_at_ms INTEGER NOT NULL,
             CHECK (NOT (archived = 1 AND pinned = 1))

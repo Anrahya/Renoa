@@ -25,7 +25,7 @@ pub enum LibraryError {
     #[error("This library board belongs to another person.")]
     PermissionDenied,
     #[error(
-        "Library board was updated elsewhere (current revision is {}).",
+        "Library board already exists or was updated elsewhere (current revision is {}). Pass expected_revision from the latest board, or use append/patch.",
         current.as_deref().unwrap_or("none")
     )]
     RevisionConflict { current: Option<String> },
@@ -42,9 +42,10 @@ pub enum LibraryError {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BoardKind {
-    /// Living collection updated over time across chats and routines (e.g. Recipes, Food Safety, Cart).
+    /// Living board updated over time across chats, routines, and direct owner edits
+    /// (e.g. Recipes, Food Safety, Shopping Cart).
     #[default]
-    Reused,
+    Living,
     /// Standalone research memo or snapshot (e.g. IPO brief, comparison, audit).
     Brief,
 }
@@ -53,7 +54,7 @@ impl BoardKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Reused => "reused",
+            Self::Living => "living",
             Self::Brief => "brief",
         }
     }
@@ -61,13 +62,44 @@ impl BoardKind {
     /// Parses a persisted board kind string.
     ///
     /// # Errors
-    /// Returns [`LibraryError::Invalid`] if `raw` is not `"reused"` or `"brief"`.
+    /// Returns [`LibraryError::Invalid`] if `raw` is not `"living"` or `"brief"`.
     pub fn parse(raw: &str) -> Result<Self, LibraryError> {
         match raw {
-            "reused" => Ok(Self::Reused),
+            "living" => Ok(Self::Living),
             "brief" => Ok(Self::Brief),
             other => Err(LibraryError::Invalid(format!(
                 "unknown board kind `{other}`"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatedBy {
+    Owner,
+    Agent,
+}
+
+impl UpdatedBy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Agent => "agent",
+        }
+    }
+
+    /// Parses a persisted editor kind string.
+    ///
+    /// # Errors
+    /// Returns [`LibraryError::Invalid`] if `raw` is not `"owner"` or `"agent"`.
+    pub fn parse(raw: &str) -> Result<Self, LibraryError> {
+        match raw {
+            "owner" => Ok(Self::Owner),
+            "agent" => Ok(Self::Agent),
+            other => Err(LibraryError::Invalid(format!(
+                "unknown board editor `{other}`"
             ))),
         }
     }
@@ -287,6 +319,7 @@ pub struct LibrarySummary {
     pub archived: bool,
     pub revision: String,
     pub agent_id: Option<String>,
+    pub updated_by: UpdatedBy,
     pub block_count: usize,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -308,6 +341,7 @@ pub struct LibraryItem {
     pub archived: bool,
     pub revision: String,
     pub agent_id: Option<String>,
+    pub updated_by: UpdatedBy,
     pub blocks: Vec<Block>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
