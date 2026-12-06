@@ -28,13 +28,15 @@ use crate::{
     theme::Palette,
 };
 
-/// How often Library silently refreshes its board index while linked.
-const READ_EVERY: Duration = Duration::from_secs(60);
+/// How often Library refreshes while the owner is actively viewing it vs in the background.
+const ACTIVE_READ_EVERY: Duration = Duration::from_secs(10);
+const BACKGROUND_READ_EVERY: Duration = Duration::from_secs(60);
 
 pub struct Library {
     host: Host,
     members: Vec<Member>,
     linked: bool,
+    viewing: bool,
     reading_list: bool,
     loading_more: bool,
     reading_board: Option<String>,
@@ -69,7 +71,16 @@ impl Library {
     ) -> Self {
         let _reads = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(READ_EVERY).await;
+                let wait = this
+                    .read_with(cx, |lib, _| {
+                        if lib.viewing {
+                            ACTIVE_READ_EVERY
+                        } else {
+                            BACKGROUND_READ_EVERY
+                        }
+                    })
+                    .unwrap_or(BACKGROUND_READ_EVERY);
+                cx.background_executor().timer(wait).await;
                 let keep_going = this
                     .update(cx, |lib, cx| {
                         if lib.linked {
@@ -86,6 +97,7 @@ impl Library {
             host: Host(commands),
             members,
             linked: false,
+            viewing: false,
             reading_list: false,
             loading_more: false,
             reading_board: None,
@@ -111,6 +123,13 @@ impl Library {
         if self.members != members {
             self.members = members;
             cx.notify();
+        }
+    }
+
+    pub fn set_viewing(&mut self, viewing: bool, cx: &mut Context<Self>) {
+        self.viewing = viewing;
+        if viewing && self.linked {
+            self.read_list(cx);
         }
     }
 
@@ -159,6 +178,7 @@ impl Library {
                     Answer::Said(page) => {
                         lib.next_cursor = page.next_cursor;
                         lib.list = Loaded::Ready(page.items);
+                        lib.sync_open_board_from_list(cx);
                         lib.ensure_selection(cx);
                     }
                     _ => {
@@ -254,6 +274,41 @@ impl Library {
     pub fn toggle_archived_section(&mut self, cx: &mut Context<Self>) {
         self.show_archived = !self.show_archived;
         cx.notify();
+    }
+
+    fn has_pending_patch(&self, slug: &str) -> bool {
+        self.patch_in_flight.as_deref() == Some(slug)
+            || self.patch_queue.iter().any(|p| p.slug == slug)
+    }
+
+    /// Reconciles the open board against a fresh index page so edits or deletes
+    /// made on another device (such as a phone) appear automatically.
+    fn sync_open_board_from_list(&mut self, cx: &mut Context<Self>) {
+        let Some(slug) = self.selected_slug.clone() else {
+            return;
+        };
+        if self.has_pending_patch(&slug) {
+            return;
+        }
+        let Loaded::Ready(items) = &self.list else {
+            return;
+        };
+        if let Some(summary) = items.iter().find(|i| i.slug == slug) {
+            let stale = matches!(&self.board, Loaded::Ready(b) if b.revision != summary.revision);
+            if stale {
+                self.fetch_board(slug, cx);
+            }
+        } else if self.next_cursor.is_none() {
+            self.selected_slug = None;
+            self.board = Loaded::Waiting;
+            self.confirm_delete = None;
+            self.add_inputs.clear();
+            self.restore_drafts.clear();
+            self.add_inputs_slug = None;
+            self.notice = Some("This board was removed elsewhere.".into());
+        } else {
+            self.fetch_board(slug, cx);
+        }
     }
 
     fn ensure_selection(&mut self, cx: &mut Context<Self>) {

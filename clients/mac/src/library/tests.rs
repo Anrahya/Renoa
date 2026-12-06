@@ -568,3 +568,51 @@ fn failed_patch_on_one_board_still_dispatches_queued_edit_for_another_board(
         assert_eq!(lib.selected_board().unwrap().revision, "b2:2");
     });
 }
+
+#[gpui_kit::test]
+fn poll_reloads_open_board_when_edited_or_deleted_on_another_device(cx: &mut TestAppContext) {
+    let mut scripted = Scripted::open(cx);
+    scripted.serve(cx, |_, path, _| match path {
+        "/v1/host/library" => Answer::Said(page_one_json(None)),
+        "/v1/host/library/shopping-cart" => Answer::Said(board_json("b1:1", false, "agent")),
+        _ => Answer::Missing,
+    });
+    scripted.lib.read_with(cx, |lib, _| {
+        assert_eq!(lib.selected_board().unwrap().revision, "b1:1");
+    });
+
+    // Simulate an edit from another device (e.g. phone): list returns revision b1:2.
+    let updated_page = page_one_json(None).replace("\"b1:1\"", "\"b1:2\"");
+    scripted.lib.update(cx, |lib, cx| lib.read_list(cx));
+    scripted.serve(cx, |method, path, _| {
+        assert_eq!(method, HostMethod::Get);
+        match path {
+            "/v1/host/library" => Answer::Said(updated_page.clone()),
+            "/v1/host/library/shopping-cart" => Answer::Said(board_json("b1:2", true, "owner")),
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+    scripted.lib.read_with(cx, |lib, _| {
+        let board = lib.selected_board().expect("auto-reloaded board");
+        assert_eq!(board.revision, "b1:2");
+        let Block::Checklist { items, .. } = &board.blocks[0] else {
+            panic!("checklist");
+        };
+        assert!(items[0].checked, "phone edit appears automatically");
+    });
+
+    // Simulate deleting the board from another device: list returns empty with no cursor.
+    scripted.lib.update(cx, |lib, cx| lib.read_list(cx));
+    scripted.serve(cx, |_, path, _| match path {
+        "/v1/host/library" => Answer::Said(r#"{"items":[],"next_cursor":null}"#.to_owned()),
+        other => panic!("unexpected path: {other}"),
+    });
+    scripted.lib.read_with(cx, |lib, _| {
+        assert!(lib.selected_board().is_none());
+        assert!(
+            lib.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("removed elsewhere"))
+        );
+    });
+}

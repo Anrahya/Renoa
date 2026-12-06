@@ -181,6 +181,7 @@ impl Chats {
         let _ = self.commands.send(Command::Send {
             task_id,
             text,
+            context: None,
             steer: true,
             sent: None,
         });
@@ -197,6 +198,8 @@ impl Chats {
         self.jumping = None;
         self.on_home = true;
         self.on_library = false;
+        self.library
+            .update(cx, |lib, cx| lib.set_viewing(false, cx));
         window.focus(&self.home_focus, cx);
         self.home.update(cx, |home, cx| home.read(cx));
         cx.notify();
@@ -240,6 +243,8 @@ impl Chats {
         self.user_picked = true;
         self.on_home = false;
         self.on_library = false;
+        self.library
+            .update(cx, |lib, cx| lib.set_viewing(false, cx));
         self.select(index, window, cx);
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));

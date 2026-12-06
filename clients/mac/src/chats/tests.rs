@@ -173,6 +173,7 @@ fn the_chats_follow_the_first_agent_show_its_turn_and_send_what_the_owner_types(
         text,
         steer: true,
         sent: None,
+        ..
     }) = chat_command(&mut asked)
     else {
         panic!("Enter sends the message to join any running turn");
@@ -2044,6 +2045,7 @@ fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
         text,
         steer: true,
         sent: None,
+        ..
     }) = chat_command(&mut asked)
     else {
         panic!("clicking an inline visual action must send its reply");
@@ -2683,7 +2685,12 @@ fn library_sidebar_board_blocks_inline_chat_card_live_sync_and_ask_bar(cx: &mut 
                     };
                     let _ = call.answered.send(crate::link::host::Answer::Said(body));
                 }
-                Command::Send { task_id, text, .. } => sent.push((task_id, text)),
+                Command::Send {
+                    task_id,
+                    text,
+                    context,
+                    ..
+                } => sent.push((task_id, text, context)),
                 _ => {}
             }
         }
@@ -2736,7 +2743,8 @@ fn library_sidebar_board_blocks_inline_chat_card_live_sync_and_ask_bar(cx: &mut 
         sent,
         vec![(
             main_task,
-            "[Library board: Shopping Cart (slug: shopping-cart)]\nAdd eggs".to_owned()
+            "Add eggs".to_owned(),
+            Some("Sent from Library board \"Shopping Cart\" (slug: shopping-cart).".to_owned()),
         )]
     );
 

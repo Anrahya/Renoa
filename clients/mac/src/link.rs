@@ -90,6 +90,9 @@ pub enum Command {
     Send {
         task_id: TaskId,
         text: String,
+        /// Optional surface context forwarded to the agent (never shown inside
+        /// the owner's chat bubble text).
+        context: Option<String>,
         /// Joins the turn the agent is running, before its next model call,
         /// instead of waiting for a turn of its own (`false`). With no turn
         /// running, it runs as any message does.
@@ -174,6 +177,7 @@ impl Kept {
             Command::Send {
                 task_id,
                 text,
+                context,
                 steer,
                 sent,
             } => {
@@ -181,6 +185,7 @@ impl Kept {
                     task_id,
                     command_id: CommandId::new(),
                     text,
+                    context,
                     steer,
                     sent,
                 });

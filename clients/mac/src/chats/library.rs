@@ -216,19 +216,14 @@ impl Chats {
         };
         let agent = &self.agents[agent_idx];
         let task_id = app_chat_task_id(agent.node_id, agent.target.as_str());
-        let text = match selected {
-            Some(board) => format!(
-                "[Library board: {} (slug: {})]\n{prompt}",
-                board.title, board.slug
-            ),
-            None => prompt,
-        };
+        let context = selected.map(|board| board_surface_context(&board.title, &board.slug));
         self.library_composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         self.open_agent(agent_idx, window, cx);
         let _ = self.commands.send(Command::Send {
             task_id,
-            text,
+            text: prompt,
+            context,
             steer: true,
             sent: None,
         });
@@ -246,7 +241,10 @@ impl Chats {
         self.on_home = false;
         self.on_library = true;
         window.focus(&self.library_focus, cx);
-        self.library.update(cx, |lib, cx| lib.read_list(cx));
+        self.library.update(cx, |lib, cx| {
+            lib.set_viewing(true, cx);
+            lib.read_list(cx);
+        });
         cx.notify();
     }
 
@@ -267,6 +265,7 @@ impl Chats {
         window.focus(&self.library_focus, cx);
         let slug = slug.to_owned();
         self.library.update(cx, |lib, cx| {
+            lib.set_viewing(true, cx);
             lib.read_list(cx);
             lib.open_board(slug, cx);
         });
@@ -339,5 +338,29 @@ impl Chats {
                 )
             })
             .test_support()
+    }
+}
+
+/// Formats board context for `CommandInput::Text.context` (bounded <= 256 bytes,
+/// control-char free) so the agent knows which board the owner asked from
+/// without polluting the owner's chat bubble text.
+fn board_surface_context(title: &str, slug: &str) -> String {
+    const MAX_TITLE_BYTES: usize = 120;
+    let clean: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let clean = clean.trim();
+    let mut shown = String::new();
+    for ch in clean.chars() {
+        if shown.len() + ch.len_utf8() > MAX_TITLE_BYTES {
+            break;
+        }
+        shown.push(ch);
+    }
+    if shown.is_empty() {
+        format!("Sent from Library board (slug: {slug}).")
+    } else {
+        format!("Sent from Library board \"{shown}\" (slug: {slug}).")
     }
 }

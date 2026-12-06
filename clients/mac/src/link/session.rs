@@ -113,6 +113,7 @@ pub(super) struct Outgoing {
     pub(super) task_id: TaskId,
     pub(super) command_id: CommandId,
     pub(super) text: String,
+    pub(super) context: Option<String>,
     pub(super) steer: bool,
     pub(super) sent: Option<oneshot::Sender<bool>>,
 }
@@ -221,7 +222,7 @@ pub(super) async fn flush(
     while let Some(next) = outbox.front() {
         let input = CommandInput::Text {
             text: next.text.clone(),
-            context: None,
+            context: next.context.clone(),
             author: Author::Principal,
             quiet: false,
             steer: next.steer,

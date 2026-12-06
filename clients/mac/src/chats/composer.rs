@@ -173,6 +173,7 @@ impl Chats {
         let _ = self.commands.send(Command::Send {
             task_id,
             text,
+            context: None,
             steer,
             sent: None,
         });
@@ -198,6 +199,7 @@ impl Chats {
         let _ = self.commands.send(Command::Send {
             task_id,
             text,
+            context: None,
             steer: true,
             sent: None,
         });

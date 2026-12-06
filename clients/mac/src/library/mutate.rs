@@ -16,7 +16,7 @@ use super::{
 use crate::{link::host::Answer, sheets::Loaded};
 
 pub(super) struct QueuedPatch {
-    slug: String,
+    pub(super) slug: String,
     op_key: String,
     patch: LibraryPatch,
     /// Board snapshot before the optimistic change, used to roll back on transient failure.
