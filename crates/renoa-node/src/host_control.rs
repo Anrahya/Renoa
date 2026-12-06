@@ -149,7 +149,9 @@ fn operations_at(segments: &[&str]) -> Vec<(HostMethod, Operation)> {
         ["apps"] => vec![(Get, Op::LiveAppsList)],
         ["apps", name, "stop"] => vec![(Post, Op::LiveAppStop((*name).to_owned()))],
         ["library"] => vec![(Get, Op::LibraryList(None))],
-        ["library", "after", cursor] => vec![(Get, Op::LibraryList(Some((*cursor).to_owned())))],
+        ["library", "after", cursor] if !matches!(*cursor, "patch" | "delete") => {
+            vec![(Get, Op::LibraryList(Some((*cursor).to_owned())))]
+        }
         ["library", slug] => vec![
             (Get, Op::LibraryGet((*slug).to_owned())),
             (Put, Op::LibraryUpsert((*slug).to_owned())),

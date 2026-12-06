@@ -256,6 +256,17 @@ fn a_known_path_with_another_method_is_refused_and_an_unknown_path_is_not_found(
     assert_eq!(status(Post, "/v1/host/library/recipes"), 405);
     assert_eq!(status(Get, "/v1/host/library/recipes/patch"), 405);
     assert_eq!(status(Get, "/v1/host/library/recipes/delete"), 405);
+    assert_eq!(status(Get, "/v1/host/library/after/patch"), 405);
+    assert_eq!(status(Get, "/v1/host/library/after/delete"), 405);
+    assert_eq!(status(Post, "/v1/host/library/after/0:0:100:recipes"), 405);
+    assert_eq!(
+        name(&resolve(Post, "/v1/host/library/after/patch").expect("patch after")),
+        "library_patch"
+    );
+    assert_eq!(
+        name(&resolve(Post, "/v1/host/library/after/delete").expect("delete after")),
+        "library_delete"
+    );
     for path in [
         "/v1/hostile",
         "/v1/host/",
