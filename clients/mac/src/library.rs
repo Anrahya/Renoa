@@ -15,8 +15,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, Render, SharedString, Task, Window,
-    component::input::{InputEvent, InputState},
+    Context, Entity, IntoElement, Render, SharedString, Task, Window, component::input::InputState,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -42,6 +41,8 @@ pub struct Library {
     reading_board: Option<String>,
     list: Loaded<Vec<LibrarySummary>>,
     next_cursor: Option<String>,
+    /// How many list pages the owner has loaded so background refreshes keep them all.
+    pages_loaded: usize,
     selected_slug: Option<String>,
     board: Loaded<LibraryItem>,
     show_archived: bool,
@@ -103,6 +104,7 @@ impl Library {
             reading_board: None,
             list: Loaded::Waiting,
             next_cursor: None,
+            pages_loaded: 1,
             selected_slug: None,
             board: Loaded::Waiting,
             show_archived: false,
@@ -163,25 +165,63 @@ impl Library {
         }
     }
 
-    /// Fetches the first page of Library boards (`GET /v1/host/library`).
+    /// Fetches the loaded pages of Library boards (`GET /v1/host/library` plus
+    /// any additional pages already opened via `load_more`).
     pub fn read_list(&mut self, cx: &mut Context<Self>) {
         if self.reading_list {
             return;
         }
         self.reading_list = true;
         let host = self.host.clone();
+        let target_pages = self.pages_loaded.max(1);
         cx.spawn(async move |this, cx| {
-            let fetched = host.get::<LibraryPage>("/v1/host/library".to_owned()).await;
+            let first = host.get::<LibraryPage>("/v1/host/library".to_owned()).await;
+            let fetched = match first {
+                Answer::Said(page) => {
+                    let mut items = page.items;
+                    let mut cursor = page.next_cursor;
+                    let mut whole = true;
+                    for _ in 1..target_pages {
+                        let Some(c) = cursor.clone() else {
+                            break;
+                        };
+                        match host
+                            .get::<LibraryPage>(format!("/v1/host/library/after/{c}"))
+                            .await
+                        {
+                            Answer::Said(more) => {
+                                cursor = more.next_cursor;
+                                for item in more.items {
+                                    if !items.iter().any(|e| e.slug == item.slug) {
+                                        items.push(item);
+                                    }
+                                }
+                            }
+                            _ => {
+                                whole = false;
+                                break;
+                            }
+                        }
+                    }
+                    whole.then_some(LibraryPage {
+                        items,
+                        next_cursor: cursor,
+                    })
+                }
+                _ => None,
+            };
             let _ = this.update(cx, |lib, cx| {
                 lib.reading_list = false;
                 match fetched {
-                    Answer::Said(page) => {
+                    Some(page) => {
                         lib.next_cursor = page.next_cursor;
                         lib.list = Loaded::Ready(page.items);
-                        lib.sync_open_board_from_list(cx);
-                        lib.ensure_selection(cx);
+                        let removed_open = lib.sync_open_board_from_list(cx);
+                        if !removed_open {
+                            lib.ensure_selection(cx);
+                        }
                     }
-                    _ => {
+                    None => {
                         if !matches!(lib.list, Loaded::Ready(_)) {
                             lib.list = Loaded::Unread;
                         }
@@ -210,6 +250,7 @@ impl Library {
                 lib.loading_more = false;
                 if let Answer::Said(page) = fetched {
                     lib.next_cursor = page.next_cursor;
+                    lib.pages_loaded = lib.pages_loaded.saturating_add(1);
                     if let Loaded::Ready(existing) = &mut lib.list {
                         for item in page.items {
                             if !existing.iter().any(|e| e.slug == item.slug) {
@@ -283,21 +324,24 @@ impl Library {
 
     /// Reconciles the open board against a fresh index page so edits or deletes
     /// made on another device (such as a phone) appear automatically.
-    fn sync_open_board_from_list(&mut self, cx: &mut Context<Self>) {
+    /// Returns `true` when the open board was deleted elsewhere so callers do
+    /// not silently auto-select a different board or clear the removal notice.
+    fn sync_open_board_from_list(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(slug) = self.selected_slug.clone() else {
-            return;
+            return false;
         };
         if self.has_pending_patch(&slug) {
-            return;
+            return false;
         }
         let Loaded::Ready(items) = &self.list else {
-            return;
+            return false;
         };
         if let Some(summary) = items.iter().find(|i| i.slug == slug) {
             let stale = matches!(&self.board, Loaded::Ready(b) if b.revision != summary.revision);
             if stale {
                 self.fetch_board(slug, cx);
             }
+            false
         } else if self.next_cursor.is_none() {
             self.selected_slug = None;
             self.board = Loaded::Waiting;
@@ -306,8 +350,10 @@ impl Library {
             self.restore_drafts.clear();
             self.add_inputs_slug = None;
             self.notice = Some("This board was removed elsewhere.".into());
+            true
         } else {
             self.fetch_board(slug, cx);
+            false
         }
     }
 
@@ -384,66 +430,6 @@ impl Library {
                     .then_with(|| a.slug.cmp(&b.slug))
             });
         }
-    }
-
-    /// Lazily ensures the sidebar search filter input exists once a Window is available.
-    fn ensure_filter_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if let Some(input) = &self.filter_input {
-            return input.clone();
-        }
-        let state = cx.new(|cx| InputState::new(window, cx).placeholder("Filter boards…"));
-        cx.subscribe_in(&state, window, |_, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
-        self.filter_input = Some(state.clone());
-        state
-    }
-
-    /// Lazily ensures a quick-add `InputState` exists for checklist `block_id`.
-    fn ensure_add_input(
-        &mut self,
-        block_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        if self.add_inputs_slug != self.selected_slug {
-            self.add_inputs.clear();
-            self.restore_drafts.clear();
-            self.add_inputs_slug = self.selected_slug.clone();
-        }
-        let state = if let Some(existing) = self.add_inputs.get(block_id) {
-            existing.clone()
-        } else {
-            let state = cx.new(|cx| InputState::new(window, cx).placeholder("Add item…"));
-            let bid = block_id.to_owned();
-            cx.subscribe_in(
-                &state,
-                window,
-                move |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => {
-                        this.submit_add_input(bid.clone(), window, cx);
-                    }
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                },
-            )
-            .detach();
-            self.add_inputs.insert(block_id.to_owned(), state.clone());
-            state
-        };
-        if let Some(draft) = self.restore_drafts.remove(block_id)
-            && state.read(cx).value().trim().is_empty()
-        {
-            state.update(cx, |s, cx| s.set_value(draft, window, cx));
-        }
-        state
     }
 
     fn author_name(&self, agent_id: Option<&str>) -> Option<SharedString> {

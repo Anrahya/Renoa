@@ -5,9 +5,13 @@ mod detail;
 
 use chrono::Local;
 use gpui_kit::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    assets::IconName, component::input::Input, div, prelude::FluentBuilder as _,
+    AnyElement, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
+    assets::IconName,
+    component::input::{Input, InputEvent, InputState},
+    div,
+    prelude::FluentBuilder as _,
 };
 
 use super::{
@@ -403,4 +407,66 @@ fn rail_row(
         )
         .test_support()
         .into_any_element()
+}
+
+impl Library {
+    /// Lazily ensures the sidebar search filter input exists once a Window is available.
+    pub(super) fn ensure_filter_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(input) = &self.filter_input {
+            return input.clone();
+        }
+        let state = cx.new(|cx| InputState::new(window, cx).placeholder("Filter boards…"));
+        cx.subscribe_in(&state, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        self.filter_input = Some(state.clone());
+        state
+    }
+
+    /// Lazily ensures a quick-add `InputState` exists for checklist `block_id`.
+    pub(super) fn ensure_add_input(
+        &mut self,
+        block_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if self.add_inputs_slug != self.selected_slug {
+            self.add_inputs.clear();
+            self.restore_drafts.clear();
+            self.add_inputs_slug = self.selected_slug.clone();
+        }
+        let state = if let Some(existing) = self.add_inputs.get(block_id) {
+            existing.clone()
+        } else {
+            let state = cx.new(|cx| InputState::new(window, cx).placeholder("Add item…"));
+            let bid = block_id.to_owned();
+            cx.subscribe_in(
+                &state,
+                window,
+                move |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.submit_add_input(bid.clone(), window, cx);
+                    }
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            )
+            .detach();
+            self.add_inputs.insert(block_id.to_owned(), state.clone());
+            state
+        };
+        if let Some(draft) = self.restore_drafts.remove(block_id)
+            && state.read(cx).value().trim().is_empty()
+        {
+            state.update(cx, |s, cx| s.set_value(draft, window, cx));
+        }
+        state
+    }
 }

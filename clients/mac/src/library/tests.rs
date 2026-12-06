@@ -205,6 +205,25 @@ fn paginated_list_auto_opens_first_board_and_loads_more_pages(cx: &mut TestAppCo
         assert_eq!(items[1].slug, "ipo-brief");
         assert_eq!(items[1].kind, BoardKind::Brief);
     });
+
+    // Polling after Load more preserves both loaded pages instead of collapsing back to page 1.
+    scripted.lib.update(cx, |lib, cx| lib.read_list(cx));
+    scripted.serve(cx, |method, path, _| {
+        assert_eq!(method, HostMethod::Get);
+        match path {
+            "/v1/host/library" => {
+                Answer::Said(page_one_json(Some("0:1:1700000100000:shopping-cart")))
+            }
+            "/v1/host/library/after/0:1:1700000100000:shopping-cart" => {
+                Answer::Said(page_two_json())
+            }
+            other => panic!("unexpected path: {other}"),
+        }
+    });
+    scripted.lib.read_with(cx, |lib, _| {
+        assert_eq!(lib.active_count(), 2, "second page survives poll");
+        assert!(lib.next_cursor.is_none());
+    });
 }
 
 #[gpui_kit::test]
@@ -601,14 +620,18 @@ fn poll_reloads_open_board_when_edited_or_deleted_on_another_device(cx: &mut Tes
         assert!(items[0].checked, "phone edit appears automatically");
     });
 
-    // Simulate deleting the board from another device: list returns empty with no cursor.
+    // Simulate deleting the open board while another board remains: desktop must keep
+    // the removal notice visible and NOT silently auto-select the other board.
     scripted.lib.update(cx, |lib, cx| lib.read_list(cx));
     scripted.serve(cx, |_, path, _| match path {
-        "/v1/host/library" => Answer::Said(r#"{"items":[],"next_cursor":null}"#.to_owned()),
+        "/v1/host/library" => Answer::Said(page_two_json()),
         other => panic!("unexpected path: {other}"),
     });
     scripted.lib.read_with(cx, |lib, _| {
-        assert!(lib.selected_board().is_none());
+        assert!(
+            lib.selected_board().is_none(),
+            "must not silently switch to another board when the open board is deleted elsewhere"
+        );
         assert!(
             lib.notice
                 .as_deref()
