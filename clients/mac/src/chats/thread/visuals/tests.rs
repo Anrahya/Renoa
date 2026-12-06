@@ -1,8 +1,10 @@
 use gpui_kit::rgb;
 
 use super::{
+    charts::{format_chart_number, tight_y_domain},
     diagram::compile_diagram,
     parse::{Segment, VisualSpec, split_reply},
+    spec::SeriesSpec,
 };
 use crate::theme::Palette;
 
@@ -195,5 +197,77 @@ fn unclosed_list_fence_stops_on_dedent_so_later_visual_renders() {
     assert!(matches!(
         &segments[1],
         Segment::Visual(block) if matches!(&block.spec, VisualSpec::Metrics(_))
+    ));
+}
+
+#[test]
+fn tight_y_domain_pins_narrow_positive_bands_and_preserves_zero_baseline() {
+    let narrow = vec![SeriesSpec {
+        name: "Price".into(),
+        color: None,
+        values: vec![304.0, 312.0, 321.0, 318.0],
+    }];
+    let (lo, hi) = tight_y_domain(&narrow).expect("narrow high-altitude band gets a tight domain");
+    assert!(lo > 290.0 && lo < 304.0, "expected padded floor, got {lo}");
+    assert!(
+        hi > 321.0 && hi < 330.0,
+        "expected padded ceiling, got {hi}"
+    );
+
+    let low_origin = vec![SeriesSpec {
+        name: "Requests".into(),
+        color: None,
+        values: vec![10.0, 50.0, 100.0],
+    }];
+    assert_eq!(tight_y_domain(&low_origin), None);
+
+    let signed = vec![SeriesSpec {
+        name: "Delta".into(),
+        color: None,
+        values: vec![-5.0, 2.0, 9.0],
+    }];
+    assert_eq!(tight_y_domain(&signed), None);
+
+    let flat = vec![SeriesSpec {
+        name: "Flat".into(),
+        color: None,
+        values: vec![42.0, 42.0, 42.0],
+    }];
+    assert_eq!(tight_y_domain(&flat), None);
+}
+
+#[test]
+fn format_chart_number_formats_integers_decimals_and_magnitudes() {
+    assert_eq!(format_chart_number(1250.0).as_ref(), "1,250");
+    assert_eq!(format_chart_number(-4200.0).as_ref(), "-4,200");
+    assert_eq!(format_chart_number(321.50).as_ref(), "321.5");
+    assert_eq!(format_chart_number(12.34).as_ref(), "12.34");
+    assert_eq!(format_chart_number(2_500_000.0).as_ref(), "2.50M");
+    assert_eq!(format_chart_number(1_250_000_000.0).as_ref(), "1.25B");
+    assert_eq!(format_chart_number(f64::NAN).as_ref(), "—");
+}
+
+#[test]
+fn candlestick_validates_ohlc_bounds_and_unique_labels() {
+    let valid = "```renoa-visual\n{\"kind\":\"candlestick\",\"title\":\"Ather\",\"candles\":[{\"label\":\"D1\",\"open\":304,\"high\":318,\"low\":301,\"close\":315},{\"label\":\"D2\",\"open\":315,\"high\":325,\"low\":310,\"close\":312}]}\n```";
+    let parsed = split_reply(valid, false);
+    assert_eq!(parsed.len(), 1);
+    assert!(matches!(
+        &parsed[0],
+        Segment::Visual(block) if matches!(&block.spec, VisualSpec::Candlestick(_))
+    ));
+
+    // Low above open violates OHLC bounds and must fall back to Markdown.
+    let bad_low = "```renoa-visual\n{\"kind\":\"candlestick\",\"candles\":[{\"label\":\"D1\",\"open\":304,\"high\":318,\"low\":310,\"close\":315}]}\n```";
+    assert!(matches!(
+        split_reply(bad_low, false).as_slice(),
+        [Segment::Markdown(_)]
+    ));
+
+    // Duplicate candle labels would collide on ScaleBand and must fall back.
+    let dup_label = "```renoa-visual\n{\"kind\":\"candlestick\",\"candles\":[{\"label\":\"D1\",\"open\":10,\"high\":12,\"low\":9,\"close\":11},{\"label\":\"D1\",\"open\":11,\"high\":13,\"low\":10,\"close\":12}]}\n```";
+    assert!(matches!(
+        split_reply(dup_label, false).as_slice(),
+        [Segment::Markdown(_)]
     ));
 }

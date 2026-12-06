@@ -194,54 +194,50 @@ fn sparkline_canvas(
                 })
                 .collect();
 
-            // Subtle satin under-stroke (sharp, unblurred)
-            let halo_style = StrokeOptions::default()
-                .with_line_width(4.5)
-                .with_line_cap(LineCap::Round)
-                .with_line_join(LineJoin::Round);
+            // Subtle satin under-stroke (smooth Catmull-Rom cubic curve)
+            let halo_style = StrokeOptions {
+                line_width: 4.5,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            };
             let mut halo = PathBuilder::fill().with_style(PathStyle::Stroke(halo_style));
-            for (i, &pt) in coords.iter().enumerate() {
-                if i == 0 {
-                    halo.move_to(pt);
-                } else {
-                    halo.line_to(pt);
-                }
-            }
+            trace_smooth_curve(&mut halo, &coords);
             if let Ok(built) = halo.build() {
                 window.paint_path(built, accent.opacity(0.14));
             }
 
             // Crisp core vector line
-            let line_style = StrokeOptions::default()
-                .with_line_width(1.8)
-                .with_line_cap(LineCap::Round)
-                .with_line_join(LineJoin::Round);
+            let line_style = StrokeOptions {
+                line_width: 1.8,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            };
             let mut line = PathBuilder::fill().with_style(PathStyle::Stroke(line_style));
-            for (i, &pt) in coords.iter().enumerate() {
-                if i == 0 {
-                    line.move_to(pt);
-                } else {
-                    line.line_to(pt);
-                }
-            }
+            trace_smooth_curve(&mut line, &coords);
             if let Ok(built) = line.build() {
                 window.paint_path(built, accent);
             }
 
             // Crisp jewel-like endpoint dot
             if let Some(&tip) = coords.last() {
-                let outer = StrokeOptions::default()
-                    .with_line_width(5.6)
-                    .with_line_cap(LineCap::Round);
+                let outer = StrokeOptions {
+                    line_width: 5.6,
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                };
                 let mut ring = PathBuilder::fill().with_style(PathStyle::Stroke(outer));
                 ring.move_to(tip);
                 ring.line_to(point(tip.x + px(0.1), tip.y));
                 if let Ok(built) = ring.build() {
                     window.paint_path(built, accent);
                 }
-                let inner = StrokeOptions::default()
-                    .with_line_width(2.4)
-                    .with_line_cap(LineCap::Round);
+                let inner = StrokeOptions {
+                    line_width: 2.4,
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                };
                 let mut core = PathBuilder::fill().with_style(PathStyle::Stroke(inner));
                 core.move_to(tip);
                 core.line_to(point(tip.x + px(0.1), tip.y));
@@ -254,4 +250,36 @@ fn sparkline_canvas(
     .w(u(76.))
     .h(u(28.))
     .flex_none()
+}
+
+/// Traces a smooth Catmull-Rom cubic spline through `coords` using GPUI's
+/// native `cubic_bezier_to`, matching the natural curves of `gpui-component` charts.
+fn trace_smooth_curve(builder: &mut PathBuilder, coords: &[gpui_kit::Point<gpui_kit::Pixels>]) {
+    let Some(&first) = coords.first() else {
+        return;
+    };
+    builder.move_to(first);
+    if coords.len() == 2 {
+        builder.line_to(coords[1]);
+        return;
+    }
+    for i in 0..coords.len() - 1 {
+        let p0 = if i == 0 { coords[0] } else { coords[i - 1] };
+        let p1 = coords[i];
+        let p2 = coords[i + 1];
+        let p3 = if i + 2 < coords.len() {
+            coords[i + 2]
+        } else {
+            coords[coords.len() - 1]
+        };
+        let c1 = point(
+            px(f32::from(p1.x) + (f32::from(p2.x) - f32::from(p0.x)) / 6.0),
+            px(f32::from(p1.y) + (f32::from(p2.y) - f32::from(p0.y)) / 6.0),
+        );
+        let c2 = point(
+            px(f32::from(p2.x) - (f32::from(p3.x) - f32::from(p1.x)) / 6.0),
+            px(f32::from(p2.y) - (f32::from(p3.y) - f32::from(p1.y)) / 6.0),
+        );
+        builder.cubic_bezier_to(c1, c2, p2);
+    }
 }

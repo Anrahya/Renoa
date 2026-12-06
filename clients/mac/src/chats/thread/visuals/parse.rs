@@ -5,8 +5,8 @@
 //! inside one chat row, falling back cleanly to ordinary Markdown on invalid input.
 
 pub(crate) use super::spec::{
-    BarChartSpec, ControlsSpec, DiagramSpec, MetricItem, MetricsSpec, PieChartSpec, RadarChartSpec,
-    SankeyChartSpec, SeriesChartSpec, Tone, VisualSpec,
+    BarChartSpec, CandlestickChartSpec, ControlsSpec, DiagramSpec, MetricItem, MetricsSpec,
+    PieChartSpec, RadarChartSpec, SankeyChartSpec, SeriesChartSpec, Tone, VisualSpec,
 };
 
 /// A piece of an agent reply: normal Markdown prose, a parsed native visual,

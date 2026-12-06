@@ -1,30 +1,27 @@
-//! Native GPU-rendered charts powered by `gpui-component::chart`, styled
-//! exclusively in Renoa's Graphite & Paper pigments.
-
-use std::collections::HashMap;
+//! Native GPU-rendered Cartesian charts (`AreaChart`, `LineChart`, `BarChart`,
+//! `CandlestickChart`) powered by `gpui-component::chart`, styled in Renoa's
+//! Graphite & Paper pigments.
 
 use gpui_kit::{
     AnyElement, Corners, Hsla, IntoElement as _, ParentElement as _, SharedString, Styled as _,
-    component::{
-        chart::{AreaChart, BarChart, LineChart, PieChart, RadarChart, SankeyChart},
-        plot::shape::SankeyLink,
-    },
-    div, linear_color_stop, linear_gradient, px,
+    component::chart::{AreaChart, BarChart, CandlestickChart, LineChart},
+    div, linear_color_stop, linear_gradient, px, transparent_black,
 };
 
 use super::{
-    metrics::tone_color,
-    parse::{BarChartSpec, PieChartSpec, RadarChartSpec, SankeyChartSpec, SeriesChartSpec},
+    metrics::{sage, tone_color},
+    parse::{BarChartSpec, CandlestickChartSpec, SeriesChartSpec},
+    spec::SeriesSpec,
 };
 use crate::theme::{Palette, u};
 
 #[derive(Clone)]
-struct SeriesPoint {
-    label: SharedString,
-    values: Vec<f64>,
+pub(super) struct SeriesPoint {
+    pub(super) label: SharedString,
+    pub(super) values: Vec<f64>,
 }
 
-fn build_series_rows(
+pub(super) fn build_series_rows(
     labels: &[String],
     series_count: usize,
     values_fn: impl Fn(usize, usize) -> f64,
@@ -39,7 +36,78 @@ fn build_series_rows(
         .collect()
 }
 
-fn legend_row(entries: &[(String, Hsla)], palette: Palette) -> impl gpui_kit::IntoElement + use<> {
+/// Computes a tight `(min, max)` Y-axis domain when all positive series sit in
+/// a narrow band well above zero (e.g. stock prices), preventing flat lines
+/// crushed against the top edge while keeping a zero baseline for low-origin
+/// or signed datasets.
+pub(super) fn tight_y_domain(series: &[SeriesSpec]) -> Option<(f64, f64)> {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for s in series {
+        for &v in &s.values {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    if !min_v.is_finite() || !max_v.is_finite() || max_v <= min_v {
+        return None;
+    }
+    if min_v > 0.0 && min_v > max_v * 0.55 {
+        let pad = (max_v - min_v) * 0.12;
+        Some(((min_v - pad).max(0.0), max_v + pad))
+    } else {
+        None
+    }
+}
+
+/// Formats numeric chart values cleanly for axis ticks and hover tooltips,
+/// avoiding trailing `.00` noise while preserving fractional precision.
+pub(super) fn format_chart_number(v: f64) -> SharedString {
+    if !v.is_finite() {
+        return SharedString::from("—");
+    }
+    let abs = v.abs();
+    let raw = if abs >= 1_000_000_000.0 {
+        format!("{:.2}B", v / 1_000_000_000.0)
+    } else if abs >= 1_000_000.0 {
+        format!("{:.2}M", v / 1_000_000.0)
+    } else if (v - v.round()).abs() < 1e-6 {
+        format_grouped_int(v.round())
+    } else if abs >= 100.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    };
+    let trimmed = if raw.contains('.') && !raw.ends_with('M') && !raw.ends_with('B') {
+        raw.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        raw
+    };
+    SharedString::from(trimmed)
+}
+
+fn format_grouped_int(rounded: f64) -> String {
+    let sign = if rounded < 0.0 { "-" } else { "" };
+    let digits = format!("{:.0}", rounded.abs());
+    if digits.len() <= 3 {
+        return format!("{sign}{digits}");
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    out.push_str(sign);
+    let rem = digits.len() % 3;
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (i == rem || (i > rem && (i - rem) % 3 == 0)) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn legend_row(
+    entries: &[(String, Hsla)],
+    palette: Palette,
+) -> impl gpui_kit::IntoElement + use<> {
     div()
         .w_full()
         .flex()
@@ -63,7 +131,8 @@ fn legend_row(entries: &[(String, Hsla)], palette: Palette) -> impl gpui_kit::In
         }))
 }
 
-/// Renders a multi-series smooth AreaChart with vertical gradient fills and hover tooltips.
+/// Renders a multi-series smooth AreaChart with vertical top-down gradient fills,
+/// smart Y-axis domain framing, and formatted hover tooltips.
 pub(super) fn render_area(
     chart_id: usize,
     spec: &SeriesChartSpec,
@@ -82,8 +151,16 @@ pub(super) fn render_area(
         .id(("visual-area", chart_id))
         .x(|row: &SeriesPoint| row.label.clone())
         .y_axis(true)
+        .y_tick_format(format_chart_number)
+        .tooltip_value(|_, _, v| format_chart_number(v))
         .grid(true)
         .appear(live);
+    if let Some((lo, hi)) = tight_y_domain(&spec.series) {
+        chart = chart.y_domain(lo, hi);
+    }
+    if spec.x.len() > 8 {
+        chart = chart.x_tick_count(6);
+    }
 
     for (idx, s) in spec.series.iter().enumerate() {
         let color = tone_color(s.color, idx, palette);
@@ -91,9 +168,9 @@ pub(super) fn render_area(
             .y(move |row: &SeriesPoint| row.values[idx])
             .stroke(color)
             .fill(linear_gradient(
-                0.,
-                linear_color_stop(color.opacity(0.32), 1.),
-                linear_color_stop(color.opacity(0.01), 0.),
+                180.,
+                linear_color_stop(color.opacity(0.30), 0.0),
+                linear_color_stop(color.opacity(0.01), 1.0),
             ))
             .natural()
             .name(s.name.clone());
@@ -108,7 +185,12 @@ pub(super) fn render_area(
         .into_any_element()
 }
 
-/// Renders a crisp multi-series LineChart with natural curves, dots, and hover tooltips.
+/// Renders a crisp single- or multi-series line chart with natural cubic curves,
+/// smart Y-axis framing, and unified hover tooltips.
+///
+/// `gpui_component::chart::LineChart` holds one series, so multi-series specs
+/// render via `AreaChart` with transparent fills to preserve every series and
+/// its multi-row crosshair tooltip.
 pub(super) fn render_line(
     chart_id: usize,
     spec: &SeriesChartSpec,
@@ -123,29 +205,62 @@ pub(super) fn render_line(
         .map(|(i, s)| (s.name.clone(), tone_color(s.color, i, palette)))
         .collect();
 
-    let mut chart = LineChart::new(rows)
-        .id(("visual-line", chart_id))
-        .x(|row: &SeriesPoint| row.label.clone())
-        .y_axis(true)
-        .grid(true)
-        .appear(live);
-
-    for (idx, s) in spec.series.iter().enumerate() {
-        let color = tone_color(s.color, idx, palette);
-        chart = chart
-            .y(move |row: &SeriesPoint| row.values[idx])
+    let body = if spec.series.len() == 1 {
+        let s = &spec.series[0];
+        let color = tone_color(s.color, 0, palette);
+        let mut chart = LineChart::new(rows)
+            .id(("visual-line", chart_id))
+            .x(|row: &SeriesPoint| row.label.clone())
+            .y(|row: &SeriesPoint| row.values[0])
             .stroke(color)
             .natural()
             .dot()
-            .name(s.name.clone());
-    }
+            .name(s.name.clone())
+            .y_axis(true)
+            .y_tick_format(format_chart_number)
+            .tooltip_value(|_, v| format_chart_number(v))
+            .grid(true)
+            .appear(live);
+        if let Some((lo, hi)) = tight_y_domain(&spec.series) {
+            chart = chart.y_domain(lo, hi);
+        }
+        if spec.x.len() > 8 {
+            chart = chart.x_tick_count(6);
+        }
+        div().w_full().h(u(210.)).child(chart).into_any_element()
+    } else {
+        let mut chart = AreaChart::new(rows)
+            .id(("visual-line-multi", chart_id))
+            .x(|row: &SeriesPoint| row.label.clone())
+            .y_axis(true)
+            .y_tick_format(format_chart_number)
+            .tooltip_value(|_, _, v| format_chart_number(v))
+            .grid(true)
+            .appear(live);
+        if let Some((lo, hi)) = tight_y_domain(&spec.series) {
+            chart = chart.y_domain(lo, hi);
+        }
+        if spec.x.len() > 8 {
+            chart = chart.x_tick_count(6);
+        }
+        for (idx, s) in spec.series.iter().enumerate() {
+            let color = tone_color(s.color, idx, palette);
+            chart = chart
+                .y(move |row: &SeriesPoint| row.values[idx])
+                .stroke(color)
+                .fill(transparent_black())
+                .natural()
+                .name(s.name.clone());
+        }
+        div().w_full().h(u(210.)).child(chart).into_any_element()
+    };
 
     div()
         .w_full()
         .flex()
         .flex_col()
         .child(legend_row(&legend, palette))
-        .child(div().w_full().h(u(210.)).child(chart))
+        .child(body)
         .into_any_element()
 }
 
@@ -188,7 +303,8 @@ pub(super) fn render_bar(
         Vec::new()
     };
 
-    let chart = BarChart::new(bars)
+    let dense = bars.len() > 8;
+    let mut chart = BarChart::new(bars)
         .id(("visual-bar", chart_id))
         .band(|d: &BarPoint| d.label.clone())
         .value(|d: &BarPoint| d.value)
@@ -205,175 +321,59 @@ pub(super) fn render_bar(
             bottom_right: px(2.),
         })
         .value_axis(true)
+        .value_tick_format(format_chart_number)
+        .tooltip_value(|_, v| format_chart_number(v))
         .grid(true)
         .appear(live);
+    if dense {
+        chart = chart.band_tick_count(6);
+    }
 
     div().w_full().h(u(210.)).child(chart).into_any_element()
 }
 
 #[derive(Clone)]
-struct SlicePoint {
+struct CandlePoint {
     label: SharedString,
-    value: f32,
-    color: Hsla,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
 }
 
-/// Renders a crisp donut PieChart with legend and hover tooltips.
-pub(super) fn render_pie(
+/// Renders an interactive OHLC CandlestickChart with hover highlight band and OHLC tooltips.
+pub(super) fn render_candlestick(
     chart_id: usize,
-    spec: &PieChartSpec,
+    spec: &CandlestickChartSpec,
     live: bool,
     palette: Palette,
 ) -> AnyElement {
-    let slices: Vec<SlicePoint> = spec
-        .items
+    let candles: Vec<CandlePoint> = spec
+        .candles
         .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "PieChart slice weights are finite display proportions"
-            )]
-            let value = item.value as f32;
-            SlicePoint {
-                label: SharedString::from(item.label.clone()),
-                value,
-                color: tone_color(item.color, idx, palette),
-            }
+        .map(|c| CandlePoint {
+            label: SharedString::from(c.label.clone()),
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
         })
         .collect();
-    let legend: Vec<(String, Hsla)> = slices
-        .iter()
-        .map(|s| (s.label.to_string(), s.color))
-        .collect();
+    let tick_margin = (candles.len() / 6).max(1);
 
-    let total: f64 = spec.items.iter().map(|i| i.value).sum();
-    let min_share = if total > 0.0 {
-        spec.items
-            .iter()
-            .map(|i| i.value / total)
-            .fold(1.0_f64, f64::min)
-    } else {
-        1.0
-    };
-    let pad_angle = if min_share < 0.015 { 0.0 } else { 0.03 };
-
-    let chart = PieChart::new(slices)
-        .id(("visual-pie", chart_id))
-        .value(|s: &SlicePoint| s.value)
-        .color(|s: &SlicePoint| s.color)
-        .tooltip_name(|s: &SlicePoint| s.label.clone())
-        .inner_radius(48.)
-        .outer_radius(82.)
-        .pad_angle(pad_angle)
-        .appear(live);
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(legend_row(&legend, palette))
-        .child(div().w_full().h(u(200.)).child(chart))
-        .into_any_element()
-}
-
-/// Renders a multi-series RadarChart with crisp polygons and hover dots.
-pub(super) fn render_radar(
-    chart_id: usize,
-    spec: &RadarChartSpec,
-    live: bool,
-    palette: Palette,
-) -> AnyElement {
-    let rows = build_series_rows(&spec.axes, spec.series.len(), |s, i| {
-        spec.series[s].values[i]
-    });
-    let legend: Vec<(String, Hsla)> = spec
-        .series
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.name.clone(), tone_color(s.color, i, palette)))
-        .collect();
-
-    let mut chart = RadarChart::new(rows)
-        .id(("visual-radar", chart_id))
-        .label(|row: &SeriesPoint| row.label.clone())
-        .label_color(palette.secondary)
-        .outer_radius(80.)
+    let chart = CandlestickChart::new(candles)
+        .id(("visual-candle", chart_id))
+        .x(|c: &CandlePoint| c.label.clone())
+        .open(|c: &CandlePoint| c.open)
+        .high(|c: &CandlePoint| c.high)
+        .low(|c: &CandlePoint| c.low)
+        .close(|c: &CandlePoint| c.close)
+        .tick_margin(tick_margin)
+        .tooltip_value(|_, _, v| format_chart_number(v))
+        .bullish(sage(palette))
+        .bearish(palette.clay)
         .grid(true)
-        .grid_levels(4)
-        .dot()
         .appear(live);
 
-    for (idx, s) in spec.series.iter().enumerate() {
-        let color = tone_color(s.color, idx, palette);
-        chart = chart
-            .value(move |row: &SeriesPoint| row.values[idx])
-            .stroke(color)
-            .fill(color.opacity(0.18))
-            .name(s.name.clone());
-    }
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(legend_row(&legend, palette))
-        .child(div().w_full().h(u(225.)).child(chart))
-        .into_any_element()
-}
-
-#[derive(Clone)]
-struct FlowNode {
-    name: SharedString,
-    color: Hsla,
-}
-
-/// Renders a SankeyChart with rounded nodes, tinted flows, and hover focus.
-pub(super) fn render_sankey(
-    chart_id: usize,
-    spec: &SankeyChartSpec,
-    live: bool,
-    palette: Palette,
-) -> AnyElement {
-    let mut node_index: HashMap<String, usize> = HashMap::new();
-    let mut nodes: Vec<FlowNode> = Vec::new();
-    let mut links: Vec<SankeyLink> = Vec::with_capacity(spec.flows.len());
-
-    for flow in &spec.flows {
-        let from = flow.from.trim();
-        let to = flow.to.trim();
-        let src = *node_index.entry(from.to_owned()).or_insert_with(|| {
-            let i = nodes.len();
-            nodes.push(FlowNode {
-                name: SharedString::from(from.to_owned()),
-                color: tone_color(flow.color, i, palette),
-            });
-            i
-        });
-        let dst = *node_index.entry(to.to_owned()).or_insert_with(|| {
-            let i = nodes.len();
-            nodes.push(FlowNode {
-                name: SharedString::from(to.to_owned()),
-                color: tone_color(None, i, palette),
-            });
-            i
-        });
-        links.push(SankeyLink::new(src, dst, flow.value));
-    }
-
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "bounded node count (<= 2 * MAX_FLOWS) fits losslessly in f32"
-    )]
-    let height = (nodes.len() as f32 * 26.0).clamp(200.0, 420.0);
-    let chart = SankeyChart::new(nodes, links)
-        .id(("visual-sankey", chart_id))
-        .node_width(10.)
-        .node_padding(14.)
-        .node_corner_radius(px(4.))
-        .node_color(|node: &FlowNode| node.color)
-        .node_label(|node: &FlowNode| node.name.clone())
-        .appear(live);
-
-    div().w_full().h(u(height)).child(chart).into_any_element()
+    div().w_full().h(u(220.)).child(chart).into_any_element()
 }

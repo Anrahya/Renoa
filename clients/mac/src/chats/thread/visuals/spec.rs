@@ -30,6 +30,7 @@ pub(crate) enum VisualSpec {
     Area(SeriesChartSpec),
     Line(SeriesChartSpec),
     Bar(BarChartSpec),
+    Candlestick(CandlestickChartSpec),
     Pie(PieChartSpec),
     Radar(RadarChartSpec),
     Sankey(SankeyChartSpec),
@@ -90,6 +91,24 @@ pub(crate) struct BarChartSpec {
     pub(crate) x: Vec<String>,
     #[serde(default)]
     pub(crate) series: Vec<SeriesSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct CandlestickChartSpec {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) subtitle: Option<String>,
+    pub(crate) candles: Vec<CandleDatum>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct CandleDatum {
+    pub(crate) label: String,
+    pub(crate) open: f64,
+    pub(crate) high: f64,
+    pub(crate) low: f64,
+    pub(crate) close: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -188,6 +207,20 @@ impl VisualSpec {
                         && valid_series(&spec.x, &spec.series, 1)
                         && unique_labels(spec.x.iter().map(|x| x.trim()))
                 }
+            }
+            Self::Candlestick(spec) => {
+                !spec.candles.is_empty()
+                    && spec.candles.len() <= MAX_POINTS
+                    && spec.candles.iter().all(|c| {
+                        !c.label.trim().is_empty()
+                            && c.open.is_finite()
+                            && c.high.is_finite()
+                            && c.low.is_finite()
+                            && c.close.is_finite()
+                            && c.low <= c.open.min(c.close)
+                            && c.high >= c.open.max(c.close)
+                    })
+                    && unique_labels(spec.candles.iter().map(|c| c.label.trim()))
             }
             Self::Pie(spec) => {
                 !spec.items.is_empty()

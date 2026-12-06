@@ -259,10 +259,12 @@ impl Pen<'_> {
         shape: impl FnOnce(&mut PathBuilder) -> R,
     ) {
         let width = (width * self.unit).max(self.finest);
-        let line = StrokeOptions::default()
-            .with_line_width(width)
-            .with_line_cap(LineCap::Round)
-            .with_line_join(LineJoin::Round);
+        let line = StrokeOptions {
+            line_width: width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
         self.paint(
             PathBuilder::fill().with_style(PathStyle::Stroke(line)),
             at,
