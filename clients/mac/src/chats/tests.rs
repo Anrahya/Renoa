@@ -1979,6 +1979,12 @@ fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
         r#"{"kind":"area","title":"Throughput","x":["Mon","Tue","Wed"],"series":[{"name":"Vertex","color":"clay","values":[320,490,610]}]}"#,
         "\n```\n\n",
         "```renoa-visual\n",
+        r#"{"kind":"line","title":"Compare","x":["Mon","Tue","Wed"],"series":[{"name":"Ather","color":"cobalt","values":[304,315,321]},{"name":"Ola","color":"clay","values":[295,302,300]}]}"#,
+        "\n```\n\n",
+        "```renoa-visual\n",
+        r#"{"kind":"candlestick","title":"Price","candles":[{"label":"D1","open":304,"high":318,"low":301,"close":315},{"label":"D2","open":315,"high":324,"low":311,"close":312}]}"#,
+        "\n```\n\n",
+        "```renoa-visual\n",
         r#"{"kind":"bar","title":"Spend","items":[{"label":"Renoa","value":24.1,"color":"clay"},{"label":"Elita","value":13.7,"color":"cobalt"}]}"#,
         "\n```\n\n",
         "```renoa-visual\n",
@@ -2019,16 +2025,16 @@ fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
         .expect("send visual reply");
     cx.run_until_parked();
 
-    // Render all 8 inline visuals in one frame, assert every card mounted, and click the action chip.
+    // Render all 10 inline visuals in one frame, assert every card mounted, and click the action chip.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find(("agent-stamp", 0usize)).is_none());
         assert!(window.try_find(("agent-stamp", 1usize)).is_some());
         assert!(window.try_find(("copy-reply", 1usize)).is_some());
-        for seg in 1..=8 {
+        for seg in 1..=10 {
             window.find(super::thread::card_element_id(1, seg));
         }
-        window.click(super::thread::action_element_id(1, 8, 0), cx);
+        window.click(super::thread::action_element_id(1, 10, 0), cx);
     })
     .expect("render visuals and click inline action");
     cx.run_until_parked();

@@ -2,6 +2,7 @@
 //! interactive charts (`gpui-component::chart`), Pele diagrams (`bezel-mermaid`),
 //! and A2UI-style clickable action controls.
 
+mod breakdown;
 mod charts;
 mod diagram;
 mod metrics;
@@ -21,7 +22,8 @@ use crate::{
     chats::Chats,
     theme::{Palette, u},
 };
-use charts::{render_area, render_bar, render_line, render_pie, render_radar, render_sankey};
+use breakdown::{render_pie, render_radar, render_sankey};
+use charts::{render_area, render_bar, render_candlestick, render_line};
 use diagram::{compile_diagram, render_diagram};
 use metrics::{is_dark, render_metrics, sage};
 use parse::{ControlsSpec, VisualBlock, VisualSpec};
@@ -83,6 +85,12 @@ pub(super) fn render_visual(
             spec.title.as_deref().unwrap_or("Comparison"),
             spec.subtitle.as_deref(),
             render_bar(chart_id, spec, live, palette),
+        ),
+        VisualSpec::Candlestick(spec) => (
+            sage(palette),
+            spec.title.as_deref().unwrap_or("Price Action"),
+            spec.subtitle.as_deref(),
+            render_candlestick(chart_id, spec, live, palette),
         ),
         VisualSpec::Pie(spec) => (
             palette.ochre,

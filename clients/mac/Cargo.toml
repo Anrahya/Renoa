@@ -15,7 +15,7 @@ base64 = "0.22.1"
 bezel-mermaid = "0.2.35"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 futures-util = "0.3.33"
-gpui-kit = "0.9.0"
+gpui-kit = "0.11.0"
 # GPUI strokes with lyon's options but does not re-export their caps and joins.
 lyon_tessellation = "1.0.23"
 # The Mac's timezone by name, to say when a routine runs on another clock.
@@ -47,12 +47,12 @@ keyring-core = "1.0.1"
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
-gpui-kit = { version = "0.9.0", features = ["test-support"] }
+gpui-kit = { version = "0.11.0", features = ["test-support"] }
 tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # The text system the offscreen screens render with, off the main thread.
-gpui-pre-apple = { version = "0.3.11", features = ["font-kit"] }
+gpui-pre-apple = { version = "0.3.14", features = ["font-kit"] }
 
 # As the root workspace: line tables for our code, none for dependencies.
 [profile.dev]

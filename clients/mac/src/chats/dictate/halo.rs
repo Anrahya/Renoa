@@ -95,10 +95,12 @@ pub(in crate::chats) fn paint_dictation_sheen(
         } else {
             palette.clay.opacity(alpha)
         };
-        let style = StrokeOptions::default()
-            .with_line_width(base_width * (0.75 + 0.35 * envelope))
-            .with_line_cap(LineCap::Round)
-            .with_line_join(LineJoin::Round);
+        let style = StrokeOptions {
+            line_width: base_width * (0.75 + 0.35 * envelope),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
         let mut path = PathBuilder::fill().with_style(PathStyle::Stroke(style));
         path.move_to(p0);
         path.line_to(p1);
@@ -205,10 +207,12 @@ impl RoundedRect {
     }
 
     fn stroke_loop(&self, width: f32, color: Hsla, window: &mut Window) {
-        let style = StrokeOptions::default()
-            .with_line_width(width)
-            .with_line_cap(LineCap::Round)
-            .with_line_join(LineJoin::Round);
+        let style = StrokeOptions {
+            line_width: width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
         let mut path = PathBuilder::fill().with_style(PathStyle::Stroke(style));
         let segments = 72usize;
         for i in 0..=segments {

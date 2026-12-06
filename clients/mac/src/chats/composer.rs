@@ -367,10 +367,12 @@ fn mic_button(
                             bounds.origin.y + u(y).to_pixels(rem),
                         )
                     };
-                    let style = StrokeOptions::default()
-                        .with_line_width(f32::from(u(1.65).to_pixels(rem)))
-                        .with_line_cap(LineCap::Round)
-                        .with_line_join(LineJoin::Round);
+                    let style = StrokeOptions {
+                        line_width: f32::from(u(1.65).to_pixels(rem)),
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    };
                     // Microphone capsule (top rounded body)
                     let mut mic = PathBuilder::fill().with_style(PathStyle::Stroke(style));
                     mic.move_to(at(5.0, 3.8));
@@ -435,10 +437,12 @@ pub(super) fn send_arrow(arrow: Hsla) -> impl IntoElement {
                     bounds.origin.y + u(y).to_pixels(rem),
                 )
             };
-            let style = StrokeOptions::default()
-                .with_line_width(f32::from(u(1.85).to_pixels(rem)))
-                .with_line_cap(LineCap::Round)
-                .with_line_join(LineJoin::Round);
+            let style = StrokeOptions {
+                line_width: f32::from(u(1.85).to_pixels(rem)),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            };
             let mut up = PathBuilder::fill().with_style(PathStyle::Stroke(style));
             up.move_to(at(7., 11.25));
             up.line_to(at(7., 2.75));
