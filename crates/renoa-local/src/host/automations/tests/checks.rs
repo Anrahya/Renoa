@@ -146,6 +146,7 @@ async fn sleep_persists_state_with_zero_runs_and_skips_unconditional_queue() {
         &host.config.database,
         &CheckEvaluation {
             due,
+            evaluated_at_ms: due_ms,
             outcome: CheckOutcome::Sleep {
                 state: Some(json!({"cursor": "m1"})),
             },
@@ -198,6 +199,7 @@ async fn wake_commits_state_disarms_once_watch_frames_untrusted_context_and_repl
         &host.config.database,
         &CheckEvaluation {
             due,
+            evaluated_at_ms: due_ms,
             outcome: CheckOutcome::Wake {
                 context: Some(hostile),
                 state: Some(json!({"seen": ["msg-42"]})),
@@ -256,6 +258,7 @@ fn commit_due_outcome(db: &std::path::Path, now: i64, outcome: CheckOutcome) -> 
         db,
         &CheckEvaluation {
             due,
+            evaluated_at_ms: now,
             outcome,
             duration_ms: 10,
             plugin_calls: 1,
@@ -263,6 +266,19 @@ fn commit_due_outcome(db: &std::path::Path, now: i64, outcome: CheckOutcome) -> 
         now,
     )
     .expect("commit check")
+}
+
+fn open_problem_action(db: &std::path::Path, id: Uuid) -> Option<String> {
+    use rusqlite::OptionalExtension as _;
+    Connection::open(db)
+        .expect("open db")
+        .query_row(
+            "SELECT action FROM host_feed_items WHERE kind = 'problem' AND subject_id = ?1 AND done_at_ms IS NULL",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .expect("query open problem")
 }
 
 #[tokio::test]
@@ -274,12 +290,13 @@ async fn three_consecutive_failures_pause_watch_and_re_enable_resets_counter() {
         checked_spec(agent, "1 / 0", false),
         0,
     );
-    let mut now = record.next_due_ms;
+    let seed_now = record.next_due_ms;
+    let mut now = seed_now;
 
     // Seed state first via a clean sleep tick.
     commit_due_outcome(
         &host.config.database,
-        now,
+        seed_now,
         CheckOutcome::Sleep {
             state: Some(json!({"keep": true})),
         },
@@ -305,7 +322,6 @@ async fn three_consecutive_failures_pause_watch_and_re_enable_resets_counter() {
 
     let paused = host.automation(agent, record.id).await.expect("get paused");
     assert!(!paused.spec.enabled, "watch must pause after 3 failures");
-
     let runs = host
         .completed_automation_runs(0)
         .await
@@ -314,19 +330,13 @@ async fn three_consecutive_failures_pause_watch_and_re_enable_resets_counter() {
     let res = runs[0].result.as_ref().expect("run result");
     assert_eq!(res.status, RunStatus::Failed);
     assert!(res.output.contains("OAuth expired #3"));
+    assert_eq!(
+        open_problem_action(&host.config.database, record.id).as_deref(),
+        Some("open")
+    );
 
-    // A problem feed item is recorded for the owner when auto-paused.
-    let problem_count: i64 = Connection::open(&host.config.database)
-        .expect("open db")
-        .query_row(
-            "SELECT COUNT(*) FROM host_feed_items WHERE kind = 'problem' AND subject_id = ?1",
-            [record.id.to_string()],
-            |r| r.get(0),
-        )
-        .expect("count problems");
-    assert_eq!(problem_count, 1);
-
-    // Owner observation exposes check metadata without leaking script body.
+    // Owner observation exposes check metadata without leaking script body;
+    // `last_checked_ms` stays at the last successful evaluation cutoff.
     let snapshot = HostObserver::open(&dir.path().join("data"))
         .expect("observer")
         .snapshot()
@@ -339,7 +349,7 @@ async fn three_consecutive_failures_pause_watch_and_re_enable_resets_counter() {
         .expect("observed automation");
     assert!(observed.has_check);
     assert_eq!(observed.disarm_on_trigger, Some(false));
-    assert_eq!(observed.last_checked_ms, Some(now));
+    assert_eq!(observed.last_checked_ms, Some(seed_now));
     assert_eq!(
         observed.last_check_error.as_deref(),
         Some("OAuth expired #3")
@@ -350,7 +360,7 @@ async fn three_consecutive_failures_pause_watch_and_re_enable_resets_counter() {
             .contains("1 / 0")
     );
 
-    // Re-enabling preserves state_json and clears consecutive_failures + last_error.
+    // Re-enabling preserves state_json, clears failure counters, and marks the problem done.
     let re_enabled = store::mutate(
         &host.config.database,
         receipts::AutomationActor::Agent {
@@ -368,6 +378,7 @@ async fn three_consecutive_failures_pause_watch_and_re_enable_resets_counter() {
     )
     .expect("re-enable");
     assert!(re_enabled.spec.enabled);
+    assert_eq!(open_problem_action(&host.config.database, record.id), None);
     let next_due = check::store::next_due_check(&host.config.database, re_enabled.next_due_ms, &[])
         .expect("re-enabled due")
         .expect("due after re-enable");
@@ -417,6 +428,7 @@ async fn stale_check_commit_discarded_when_edited_in_flight_and_delete_purges_ch
         &host.config.database,
         &CheckEvaluation {
             due,
+            evaluated_at_ms: record.next_due_ms,
             outcome: CheckOutcome::Wake {
                 context: Some(json!("stale")),
                 state: Some(json!({"stale": 1})),
@@ -482,6 +494,7 @@ enum StubMode {
     Conflict(&'static str),
     OAuthFailure(&'static str),
     PostDispatchHttpError(u16, Option<&'static str>, &'static str),
+    GoogleStructuredError(u16, &'static str),
     WaitForCancel(Arc<std::sync::atomic::AtomicBool>),
 }
 
@@ -557,6 +570,29 @@ impl Tool for StubTool {
                                         "http_status": status,
                                         "code": code,
                                     }
+                                }
+                            }
+                        })),
+                        is_error: true,
+                        closing: None,
+                    })
+                })
+            }
+            StubMode::GoogleStructuredError(status, msg) => {
+                let (status, msg) = (*status, *msg);
+                Box::pin(async move {
+                    Ok(ToolOutput {
+                        content: vec![ContentBlock::text(msg)],
+                        details: Some(json!({
+                            "mcp": {
+                                "reference": "mcp:gmail:abc:search_threads",
+                                "integration_id": "google-gmail",
+                                "connection_id": "gmail",
+                                "tool_name": "search_threads",
+                                "structured_content": {
+                                    "error": msg,
+                                    "status": status,
+                                    "reason": "insufficientPermissions"
                                 }
                             }
                         })),
@@ -957,6 +993,7 @@ async fn duplicate_commit_cas_clock_skew_and_corrupt_schedule_isolation() {
     // Backward NTP clock skew (commit_now < due_ms) must still advance strictly past due_ms.
     let eval = CheckEvaluation {
         due: due.clone(),
+        evaluated_at_ms: due.due_ms,
         outcome: CheckOutcome::Sleep {
             state: Some(json!({"v": 1})),
         },
@@ -1255,4 +1292,248 @@ async fn automation_manage_tool_list_and_get_expose_check_metadata_safely() {
         get_json["check_status"]["last_checked_ms"],
         json!(record.next_due_ms)
     );
+}
+
+#[tokio::test]
+async fn google_structured_401_403_errors_are_fatal_while_404_reaches_script() {
+    for status in [401_u16, 403] {
+        let eval = check::eval::evaluate_with_stepper(
+            dummy_due_check(),
+            2_000,
+            CancellationToken::new(),
+            |_req, _globals, _cancel| async {
+                Ok(CodeStepOutput::Suspended {
+                    snapshot: "snap".to_owned(),
+                    calls: vec![CodePluginCall {
+                        call_id: 1,
+                        reference: "mcp:gmail:abc:search_threads".to_owned(),
+                        arguments: json!({}),
+                    }],
+                })
+            },
+            stub_executor(StubMode::GoogleStructuredError(status, "Google auth error")),
+        )
+        .await;
+        assert!(
+            matches!(eval.outcome, CheckOutcome::Failed { ref error } if error.contains("Google auth error")),
+            "expected structured {status} to fail immediately, got {:?}",
+            eval.outcome
+        );
+    }
+
+    // Ordinary application error (404) reaches the script so it can decide to sleep.
+    let steps = Arc::new(Mutex::new(VecDeque::from([
+        Ok(CodeStepOutput::Suspended {
+            snapshot: "snap".to_owned(),
+            calls: vec![CodePluginCall {
+                call_id: 1,
+                reference: "mcp:gmail:abc:get_message".to_owned(),
+                arguments: json!({}),
+            }],
+        }),
+        Ok(CodeStepOutput::Completed {
+            result: json!(false),
+            is_error: false,
+        }),
+    ])));
+    let steps_c = Arc::clone(&steps);
+    let non_fatal = check::eval::evaluate_with_stepper(
+        dummy_due_check(),
+        2_000,
+        CancellationToken::new(),
+        move |_req, _globals, _cancel| {
+            let next = steps_c.lock().expect("lock").pop_front().expect("step");
+            async move { next }
+        },
+        stub_executor(StubMode::GoogleStructuredError(404, "Message not found")),
+    )
+    .await;
+    assert_eq!(non_fatal.outcome, CheckOutcome::Sleep { state: None });
+}
+
+#[tokio::test]
+async fn alternating_checked_wakes_do_not_starve_ordinary_schedules() {
+    let (_dir, host, _, agent) = fixture().await;
+    let watch_a = create_checked_in_store(
+        &host.config.database,
+        agent,
+        checked_spec(agent, "True", false),
+        0,
+    );
+    let watch_b = create_checked_in_store(
+        &host.config.database,
+        agent,
+        checked_spec(agent, "True", false),
+        0,
+    );
+    let ordinary = store::mutate(
+        &host.config.database,
+        receipts::AutomationActor::Agent {
+            id: agent,
+            session: None,
+        },
+        Uuid::new_v4(),
+        AutomationMutation::Create {
+            spec: AutomationSpec {
+                agent_id: agent,
+                name: "Five minute digest".to_owned(),
+                prompt: "Write digest.".to_owned(),
+                schedule: cron("*/5 * * * *", "UTC"),
+                enabled: true,
+                check: None,
+            },
+        },
+        0,
+        &CancellationToken::new(),
+    )
+    .expect("create ordinary");
+    assert_eq!(ordinary.next_due_ms, 300_000);
+
+    // Watch B sleeps at 00:05 and wakes at 00:06 (360_000), creating a pending
+    // checked wake newer than the ordinary schedule due at 00:05 (300_000).
+    let due_a = check::store::next_due_check(&host.config.database, 300_000, &[])
+        .expect("due a")
+        .expect("watch a");
+    let due_b =
+        check::store::next_due_check(&host.config.database, 360_000, &[due_a.automation_id])
+            .expect("due b")
+            .expect("watch b");
+    check::store::commit_check(
+        &host.config.database,
+        &CheckEvaluation {
+            due: due_b,
+            evaluated_at_ms: 300_000,
+            outcome: CheckOutcome::Sleep { state: None },
+            duration_ms: 5,
+            plugin_calls: 0,
+        },
+        300_000,
+    )
+    .expect("sleep b");
+    let due_b_next =
+        check::store::next_due_check(&host.config.database, 360_000, &[due_a.automation_id])
+            .expect("due b 00:06")
+            .expect("watch b 00:06");
+    assert_eq!(due_b_next.due_ms, 360_000);
+    check::store::commit_check(
+        &host.config.database,
+        &CheckEvaluation {
+            due: due_b_next,
+            evaluated_at_ms: 360_000,
+            outcome: CheckOutcome::Wake {
+                context: None,
+                state: None,
+            },
+            duration_ms: 5,
+            plugin_calls: 0,
+        },
+        360_000,
+    )
+    .expect("wake b at 00:06");
+
+    let first = next_run(&host.config.database, 360_000, false)
+        .expect("next_run")
+        .expect("ordinary admitted first");
+    assert_eq!(
+        first.automation_id, ordinary.id,
+        "ordinary schedule due at 300_000 must not be starved by checked wake due at 360_000"
+    );
+    runs::finish(
+        &host.config.database,
+        first.id,
+        &super::RunOutcome::Succeeded {
+            answer: "digest done".to_owned(),
+            failed_tool_calls: 0,
+            landing: super::RunLanding::OwnTask,
+        },
+        365_000,
+    )
+    .expect("finish ordinary");
+
+    let second = next_run(&host.config.database, 365_000, false)
+        .expect("second next_run")
+        .expect("watch b pending");
+    assert_eq!(second.automation_id, watch_b.id);
+    let _ = watch_a;
+}
+
+#[tokio::test]
+async fn polling_window_records_evaluation_cutoff_and_never_advances_on_failure() {
+    let (_dir, host, _, agent) = fixture().await;
+    let record = create_checked_in_store(
+        &host.config.database,
+        agent,
+        checked_spec(agent, "False", false),
+        0,
+    );
+
+    // 1. Sleep evaluated at 10:00:00 (60_000) and committed at 10:00:03 (63_000)
+    // must record last_checked_ms = 60_000 (not 63_000).
+    let due1 = check::store::next_due_check(&host.config.database, 60_000, &[])
+        .expect("due1")
+        .expect("due1");
+    check::store::commit_check(
+        &host.config.database,
+        &CheckEvaluation {
+            due: due1,
+            evaluated_at_ms: 60_000,
+            outcome: CheckOutcome::Sleep { state: None },
+            duration_ms: 3_000,
+            plugin_calls: 1,
+        },
+        63_000,
+    )
+    .expect("commit sleep");
+    let due2 = check::store::next_due_check(&host.config.database, 120_000, &[])
+        .expect("due2")
+        .expect("due2");
+    assert_eq!(due2.last_checked_ms, Some(60_000));
+
+    // 2. Failure evaluated at 120_000 and committed at 125_000 must NOT advance last_checked_ms.
+    check::store::commit_check(
+        &host.config.database,
+        &CheckEvaluation {
+            due: due2,
+            evaluated_at_ms: 120_000,
+            outcome: CheckOutcome::Failed {
+                error: "transient timeout".to_owned(),
+            },
+            duration_ms: 5_000,
+            plugin_calls: 1,
+        },
+        125_000,
+    )
+    .expect("commit failure");
+    let due3 = check::store::next_due_check(&host.config.database, 180_000, &[])
+        .expect("due3")
+        .expect("due3");
+    assert_eq!(
+        due3.last_checked_ms,
+        Some(60_000),
+        "failed check must not advance last_checked_ms past the failed window"
+    );
+
+    // 3. Wake evaluated at 180_000 and committed at 184_000 records both
+    // last_checked_ms and last_triggered_ms as 180_000.
+    check::store::commit_check(
+        &host.config.database,
+        &CheckEvaluation {
+            due: due3,
+            evaluated_at_ms: 180_000,
+            outcome: CheckOutcome::Wake {
+                context: None,
+                state: None,
+            },
+            duration_ms: 4_000,
+            plugin_calls: 1,
+        },
+        184_000,
+    )
+    .expect("commit wake");
+    let db = crate::host::catalog::open_verified(&host.config.database).expect("open db");
+    let status = check::store::status(&db, record.id)
+        .expect("status")
+        .expect("check status");
+    assert_eq!(status.last_checked_ms, Some(180_000));
+    assert_eq!(status.last_triggered_ms, Some(180_000));
 }

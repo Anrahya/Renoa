@@ -72,6 +72,8 @@ pub struct DueCheck {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckEvaluation {
     pub due: DueCheck,
+    /// The `now_ms` timestamp supplied to the check script as its upper cutoff.
+    pub evaluated_at_ms: i64,
     pub outcome: CheckOutcome,
     pub duration_ms: u64,
     pub plugin_calls: u32,

@@ -39,23 +39,16 @@ pub(in crate::host) const SCHEDULER_TABLE: &str =
 /// A run that starts later than this after its due time tells the agent so.
 const LATE_NOTE_AFTER_MS: i64 = 5 * 60_000;
 
-pub(super) fn insert_checked_wake(
+/// Admits a run of `r` with an explicit pre-built `submission` body.
+pub(super) fn insert_with_submission(
     tx: &Connection,
     r: &AutomationRecord,
     id: Uuid,
-    due_ms: i64,
+    due: Option<i64>,
     admitted_at: i64,
-    context: Option<&serde_json::Value>,
+    submission: &str,
 ) -> Result<(), AutomationError> {
-    let header = submission_header(r, Some(due_ms), admitted_at)?;
-    let full = match context {
-        Some(ctx) => {
-            let framed = super::check::eval::format_untrusted_context(ctx);
-            format!("{header}\n\n{framed}\n\n{}", r.spec.prompt)
-        }
-        None => format!("{header}\n\n{}", r.spec.prompt),
-    };
-    insert(tx, r, id, Some(due_ms), admitted_at, &full)
+    insert(tx, r, id, due, admitted_at, submission)
 }
 
 /// Admits a run of `r`. A scheduled run has the time it was `due`; a run
@@ -101,7 +94,7 @@ fn submission(
     Ok(format!("{header}\n\n{}", r.spec.prompt))
 }
 
-fn submission_header(
+pub(super) fn submission_header(
     r: &AutomationRecord,
     due: Option<i64>,
     admitted_at: i64,
@@ -179,13 +172,22 @@ pub(super) fn next(
     let prepared = triggers::prepare(path, context, now_ms);
     let mut db = catalog::open_verified(path)?;
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(pending) = pending(&tx, plugin_running)? {
-        return Ok(Some(pending));
-    }
+    let pending_run = pending(&tx, plugin_running)?;
+    let cutoff_ms = match &pending_run {
+        // Non-checked pending runs (in-flight ordinary/plugin runs or RunNow)
+        // always replay first. When the oldest pending run is a checked wake,
+        // still admit any ordinary schedule due at or before its `due_ms` so
+        // alternating checked watches cannot starve ordinary schedules.
+        Some(run) if !super::check::store::is_checked(&tx, run.automation_id)? => {
+            return Ok(Some(run.clone()));
+        }
+        Some(run) => now_ms.min(run.due_ms),
+        None => now_ms,
+    };
     let retired = super::owned::converge(&tx, &prepared, now_ms)?;
     let due = tx
         .prepare(&format!("SELECT id FROM host_automations WHERE enabled=1 AND next_due_ms<=?1 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) AND NOT EXISTS(SELECT 1 FROM host_automation_checks WHERE automation_id=host_automations.id) AND NOT (?2 AND id IN ({HOST_RUN})) ORDER BY next_due_ms,id"))?
-        .query_map(params![now_ms, plugin_running], |row| row.get::<_, String>(0))?
+        .query_map(params![cutoff_ms, plugin_running], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     // One automation whose row cannot be read or scheduled is left as it is
     // and logged, so it does not hold up the others.
@@ -206,10 +208,10 @@ pub(super) fn next(
             Err(error) => return Err(error),
         }
     }
-    // The converged triggers stand whether or not a run is due.
+    // The converged triggers stand whether or not an ordinary run is due.
     tx.commit()?;
     retention::report(retired);
-    Ok(None)
+    Ok(pending_run)
 }
 
 /// The oldest run without a result whose row decodes, as [`next`] describes.

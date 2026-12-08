@@ -1312,3 +1312,87 @@ async fn an_automation_whose_row_cannot_be_read_does_not_stop_the_others() {
     .await
     .expect("broken automation test timed out");
 }
+
+#[tokio::test]
+async fn a_held_agent_run_does_not_block_an_unrelated_due_watch_check() {
+    timeout(Duration::from_secs(20), async {
+        let mut system = TestSystem::start().await;
+        let fixture = HostFixture::install(&mut system).await;
+        let host = fixture.host();
+        let (shutdown, node_task) = start_node(Arc::clone(&host), &system).await;
+
+        // Start a long-running ordinary automation run that stays held open
+        // inside `deliver(...)` until `fixture.release()` is called.
+        let held = host
+            .manage_automation(
+                fixture.agent_id,
+                Uuid::new_v4(),
+                AutomationMutation::Create {
+                    spec: AutomationSpec {
+                        agent_id: fixture.agent_id,
+                        name: "Slow digest".to_owned(),
+                        prompt: "Hold through reconnect.".to_owned(),
+                        schedule: AutomationSchedule::Cron {
+                            expression: "0 */12 * * *".to_owned(),
+                            timezone: "UTC".to_owned(),
+                        },
+                        enabled: true,
+                        check: None,
+                    },
+                },
+                now_ms(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("create held automation");
+        let run_id = run_now(&host, fixture.agent_id, &held).await;
+        wait_for_path(&fixture.started()).await;
+
+        // While that agent run is blocked in flight, insert an unrelated due
+        // checked watch directly into the Host catalog and confirm the
+        // independent check loop evaluates and commits it without waiting.
+        let watch_id = Uuid::new_v4();
+        let db = rusqlite::Connection::open(fixture.data.join("state/host.sqlite3"))
+            .expect("open Host catalog");
+        db.execute(
+            "INSERT INTO host_automations(id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms)
+             VALUES (?1, ?2, 'Watch', 'Notify.', '{\"kind\":\"cron\",\"expression\":\"* * * * *\",\"timezone\":\"UTC\"}', 1, 1, 1)",
+            rusqlite::params![watch_id.to_string(), fixture.agent_id.to_string()],
+        )
+        .expect("insert watch");
+        db.execute(
+            "INSERT INTO host_automation_checks(automation_id, script, disarm_on_trigger, state_json)
+             VALUES (?1, 'False', 0, '{}')",
+            [watch_id.to_string()],
+        )
+        .expect("insert watch check");
+
+        loop {
+            let failures: i64 = db
+                .query_row(
+                    "SELECT consecutive_failures FROM host_automation_checks WHERE automation_id = ?1",
+                    [watch_id.to_string()],
+                    |row| row.get(0),
+                )
+                .expect("read check state");
+            if failures >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Release the held agent run and confirm it finishes cleanly afterward.
+        fixture.release();
+        let finished = finished_run(&host, fixture.agent_id, run_id).await;
+        assert_eq!(finished.status, RunStatus::Succeeded);
+
+        shutdown.cancel();
+        node_task
+            .await
+            .expect("node task")
+            .expect("node shuts down cleanly");
+        system.stop().await;
+    })
+    .await
+    .expect("concurrent watch check test timed out");
+}

@@ -90,7 +90,11 @@ internal fun AgentRow(talk: Talk, roster: List<AgentSummary>, now: ZonedDateTime
         talk.problem?.takeIf { talk.ask == null }?.let { problem ->
             Column(Modifier.padding(start = 58.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (talk.line != problem.title) Text(problem.title, style = Type.footnote, color = Palette.danger)
-                SecondaryButton("Run again") { act.runAgain(problem.id) }
+                if (problem.canRetry) {
+                    SecondaryButton("Run again") { act.runAgain(problem.id) }
+                } else {
+                    Text(problem.body, style = Type.footnote, color = Palette.secondary)
+                }
             }
         }
     }

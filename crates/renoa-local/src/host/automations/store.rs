@@ -73,7 +73,7 @@ pub(super) fn mutate(
             let old = get(&tx, id)?;
             actor.authorize(&tx, old.spec.agent_id)?;
             let record = updated_record(&old, expected_revision, spec, now_ms)?;
-            save_with_check(&tx, Some(&old), &record, false)?;
+            save_with_check(&tx, Some(&old), &record, false, now_ms)?;
             record
         }
         AutomationMutation::SetEnabled {
@@ -86,7 +86,7 @@ pub(super) fn mutate(
             let mut spec = old.spec.clone();
             spec.enabled = enabled;
             let record = updated_record(&old, expected_revision, spec, now_ms)?;
-            save_with_check(&tx, Some(&old), &record, false)?;
+            save_with_check(&tx, Some(&old), &record, false, now_ms)?;
             record
         }
         AutomationMutation::Delete {
@@ -160,7 +160,7 @@ pub(super) fn create(
         )?,
         spec,
     };
-    save_with_check(tx, None, &record, true)?;
+    save_with_check(tx, None, &record, true, now_ms)?;
     if let Some(session) = origin {
         tx.execute(
             "UPDATE host_automations SET origin_session_id=?2 WHERE id=?1",
@@ -283,7 +283,7 @@ pub(in crate::host) fn insert_first_automation(
         )?,
         spec,
     };
-    save_with_check(transaction, None, &record, true)?;
+    save_with_check(transaction, None, &record, true, now_ms)?;
     Ok(record)
 }
 
@@ -294,6 +294,7 @@ fn save_with_check(
     old: Option<&AutomationRecord>,
     r: &AutomationRecord,
     create: bool,
+    now_ms: i64,
 ) -> Result<(), AutomationError> {
     save(tx, r, create)?;
     super::check::store::sync_on_save(
@@ -301,6 +302,7 @@ fn save_with_check(
         old.and_then(|o| o.spec.check.as_ref()),
         old.map(|o| o.spec.enabled),
         r,
+        now_ms,
     )
 }
 

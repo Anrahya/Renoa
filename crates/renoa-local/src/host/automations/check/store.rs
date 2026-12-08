@@ -18,6 +18,18 @@ use crate::host::{
     feed::{self, RunEnded},
 };
 
+/// Whether `automation_id` has a check gate row in `host_automation_checks`.
+pub(in crate::host::automations) fn is_checked(
+    db: &Connection,
+    automation_id: Uuid,
+) -> Result<bool, AutomationError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_automation_checks WHERE automation_id=?1)",
+        [automation_id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 /// Reads the live check status of `automation_id`, or `None` if it has no check.
 pub(crate) fn status(
     db: &Connection,
@@ -52,6 +64,7 @@ pub(in crate::host::automations) fn sync_on_save(
     old_check: Option<&AutomationCheck>,
     old_enabled: Option<bool>,
     record: &AutomationRecord,
+    now_ms: i64,
 ) -> Result<(), AutomationError> {
     let id = record.id.to_string();
     let Some(check) = &record.spec.check else {
@@ -76,6 +89,9 @@ pub(in crate::host::automations) fn sync_on_save(
                 last_error = NULL",
             params![id, check.script, check.disarm_on_trigger],
         )?;
+        if old_enabled == Some(false) && record.spec.enabled {
+            feed::resolve_automation_problem(tx, record.id, now_ms)?;
+        }
     } else if old_enabled == Some(false) && record.spec.enabled {
         tx.execute(
             "UPDATE host_automation_checks
@@ -83,6 +99,7 @@ pub(in crate::host::automations) fn sync_on_save(
              WHERE automation_id=?1",
             params![id, check.disarm_on_trigger],
         )?;
+        feed::resolve_automation_problem(tx, record.id, now_ms)?;
     } else {
         tx.execute(
             "UPDATE host_automation_checks SET disarm_on_trigger=?2 WHERE automation_id=?1",
@@ -203,7 +220,10 @@ pub(in crate::host::automations) fn commit_check(
 
     let (commit, pruned) = match &eval.outcome {
         CheckOutcome::Sleep { state } => {
-            update_check_success(&tx, &id_str, state.as_ref(), now_ms, false)?;
+            // Publish the evaluation's own `now_ms` cutoff (not the later commit
+            // timestamp) so time-window polling scripts never leave a gap.
+            update_check_success(&tx, &id_str, state.as_ref(), eval.evaluated_at_ms, false)?;
+            feed::resolve_automation_problem(&tx, record.id, now_ms)?;
             if is_once {
                 disarm_record(&mut record)?;
             } else {
@@ -217,16 +237,25 @@ pub(in crate::host::automations) fn commit_check(
                 "renoa.automation.occurrence.v1:{}:{}:{}",
                 record.id, record.revision, eval.due.due_ms
             ));
-            runs::insert_checked_wake(
+            let header = runs::submission_header(&record, Some(eval.due.due_ms), now_ms)?;
+            let full = match context.as_ref() {
+                Some(ctx) => {
+                    let framed = super::eval::format_untrusted_context(ctx);
+                    format!("{header}\n\n{framed}\n\n{}", record.spec.prompt)
+                }
+                None => format!("{header}\n\n{}", record.spec.prompt),
+            };
+            runs::insert_with_submission(
                 &tx,
                 &record,
                 run_id,
-                eval.due.due_ms,
+                Some(eval.due.due_ms),
                 now_ms,
-                context.as_ref(),
+                &full,
             )?;
             let pruned = retention::keep_newest(&tx, record.id)?;
-            update_check_success(&tx, &id_str, state.as_ref(), now_ms, true)?;
+            update_check_success(&tx, &id_str, state.as_ref(), eval.evaluated_at_ms, true)?;
+            feed::resolve_automation_problem(&tx, record.id, now_ms)?;
             let disarmed = is_once || eval.due.disarm_on_trigger;
             if disarmed {
                 disarm_record(&mut record)?;
@@ -274,11 +303,13 @@ fn commit_failure(
         .saturating_add(1);
     let bounded = bound_utf8(error, MAX_CHECK_ERROR_BYTES);
     let paused = is_once || next_failures >= MAX_CONSECUTIVE_FAILURES;
+    // Do not advance `last_checked_ms` on failure so the failed polling window
+    // is re-examined once the watch recovers.
     tx.execute(
         "UPDATE host_automation_checks
-         SET last_checked_ms=?2, consecutive_failures=?3, last_error=?4
+         SET consecutive_failures=?2, last_error=?3
          WHERE automation_id=?1",
-        params![id_str, now_ms, i64::from(next_failures), bounded],
+        params![id_str, i64::from(next_failures), bounded],
     )?;
     let pruned = if paused {
         let run_id = crate::stable_id::stable_id(&format!(
@@ -292,7 +323,7 @@ fn commit_failure(
         };
         runs::insert_run(tx, record, run_id, Some(due_ms), now_ms)?;
         runs::record(tx, run_id, RunStatus::Failed, &message, Some(0), now_ms)?;
-        feed::run_ended(tx, run_id, record.id, RunEnded::Failed, now_ms)?;
+        feed::run_ended(tx, run_id, record.id, RunEnded::CheckPaused, now_ms)?;
         let pruned = retention::keep_newest(tx, record.id)?;
         disarm_record(record)?;
         pruned

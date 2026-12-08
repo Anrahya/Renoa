@@ -2046,9 +2046,15 @@ schedule without creating a run or calling a model; returning `True`/`{"wake": t
 atomically commits `state`, disarms the automation when `disarm_on_trigger` is
 set or the schedule is `once`, and admits one durable run with any bounded
 `context` (16 KiB max) wrapped in `<untrusted_check_output>` ahead of the
-standing task. Stale check evaluations whose automation changed in flight are
-discarded; three consecutive check failures (or one failure on a `once` watch)
-pause the automation and record one `Failed` run and owner problem item. Deleting
+standing task. On success, `last_checked_ms` records the evaluation's `now_ms`
+cutoff (never advancing on failure) so time-window scripts do not miss events
+between evaluation and commit. Pending checked wakes still allow due ordinary
+schedules with an earlier or equal `next_due_ms` to admit first so alternating
+watches cannot starve ordinary schedules. Stale check evaluations whose
+automation changed in flight are discarded; three consecutive check failures (or
+one failure on a `once` watch) pause the automation and record one `Failed` run
+and an owner problem item with `action: open` (instructing the owner to fix and
+re-enable rather than offering `run_now`, which bypasses the check gate). Deleting
 a checked automation removes its `host_automation_checks` row and scrubs `check`
 from its retained mutation receipts.
 

@@ -369,6 +369,7 @@ impl Home {
         let Some(routine) = self
             .held()
             .and_then(|held| held.item(id))
+            .filter(|problem| problem.can_retry())
             .map(|problem| problem.subject_id.clone())
         else {
             return;

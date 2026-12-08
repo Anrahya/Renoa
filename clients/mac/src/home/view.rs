@@ -301,7 +301,7 @@ fn away(
                             .child(note.words().to_owned()),
                     ),
             )
-            .when(problem, |row| {
+            .when(note.can_retry(), |row| {
                 row.child(
                     pill(
                         SharedString::from(format!("again-{id}")),

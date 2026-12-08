@@ -23,6 +23,25 @@ pub(in crate::host) enum RunEnded {
     Succeeded(RunLanding),
     Failed,
     Skipped,
+    /// A checked watch was auto-paused after its check script failed.
+    /// Uses [`FeedAction::Open`] so owners inspect/re-enable it rather than
+    /// triggering `run_now` (which bypasses the check gate).
+    CheckPaused,
+}
+
+/// Marks any open problem item about `automation` done (for example when its
+/// check succeeds again or it is re-enabled).
+pub(in crate::host) fn resolve_automation_problem(
+    tx: &Connection,
+    automation: Uuid,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE host_feed_items SET done_at_ms = ?3
+         WHERE subject_id = ?1 AND kind = ?2 AND done_at_ms IS NULL",
+        params![automation.to_string(), FeedKind::Problem.as_str(), now_ms],
+    )?;
+    Ok(())
 }
 
 /// Reports the end of `run` of `automation`, already recorded in `tx`. A
@@ -54,11 +73,7 @@ pub(in crate::host) fn run_ended(
     let name = fit(&name, TITLE_CHARS - 20);
     let (kind, action, subject, title, body) = match ended {
         RunEnded::Succeeded(landing) => {
-            tx.execute(
-                "UPDATE host_feed_items SET done_at_ms = ?3
-                 WHERE subject_id = ?1 AND kind = ?2 AND done_at_ms IS NULL",
-                params![automation_id, FeedKind::Problem.as_str(), now_ms],
-            )?;
+            resolve_automation_problem(tx, automation, now_ms)?;
             if landing == RunLanding::Conversation {
                 return Ok(());
             }
@@ -75,7 +90,9 @@ pub(in crate::host) fn run_ended(
                 "Open it to read what it found.",
             )
         }
-        RunEnded::Failed | RunEnded::Skipped if !opens_problem(tx, automation)? => {
+        RunEnded::Failed | RunEnded::Skipped | RunEnded::CheckPaused
+            if !opens_problem(tx, automation)? =>
+        {
             return Ok(());
         }
         RunEnded::Failed => (
@@ -91,6 +108,13 @@ pub(in crate::host) fn run_ended(
             &automation_id,
             format!("\u{201c}{name}\u{201d} was skipped"),
             "It started too late to be worth running. You can run it now.",
+        ),
+        RunEnded::CheckPaused => (
+            FeedKind::Problem,
+            FeedAction::Open,
+            &automation_id,
+            format!("\u{201c}{name}\u{201d} paused"),
+            "Its check failed and the watch was paused. Fix access or settings, then re-enable it.",
         ),
     };
     let urgency = match kind {

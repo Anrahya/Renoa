@@ -93,10 +93,16 @@ pub(crate) async fn run(
     let failing = Arc::new(AtomicBool::new(false));
     let mut state = State {
         plugin: None,
-        checks: check_run::CheckPool::default(),
         retry: Retry::default(),
         failures: Failures::new(Arc::clone(&failing)),
     };
+    // Run check polling independently so long agent turns never block watches.
+    let checks_task = tokio::spawn(check_run::run_loop(
+        Arc::clone(&runtime),
+        Arc::clone(&link.scheduler),
+        shutdown.clone(),
+        drain.clone(),
+    ));
     loop {
         let scheduled = tokio::select! {
             result = schedule(&runtime, &link, &shutdown, &mut state) => result,
@@ -106,7 +112,7 @@ pub(crate) async fn run(
         let Err(error) = scheduled else { break };
         let delay = state.failures.stopped(&error);
         tokio::select! {
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => break,
             () = drain.cancelled() => break,
             () = tokio::time::sleep(delay) => {}
         }
@@ -126,9 +132,11 @@ pub(crate) async fn run(
             }
         }
         tokio::select! {
-            () = state.checks.drain(&shutdown) => {}
+            _ = checks_task => {}
             () = heartbeat(&link.scheduler, &shutdown, &failing) => {}
         }
+    } else {
+        let _ = checks_task.await;
     }
 }
 
@@ -137,7 +145,6 @@ pub(crate) async fn run(
 /// Host failures it met in a row.
 struct State {
     plugin: Option<PluginTask>,
-    checks: check_run::CheckPool,
     retry: Retry,
     failures: Failures,
 }
@@ -209,8 +216,6 @@ async fn serve(
         if let Some(ended) = plugin_run::reap(&mut state.plugin).await {
             state.retry.ended(ended);
         }
-        state.checks.reap().await;
-        state.checks.pump(runtime, scheduler, shutdown).await;
         let plugins_held = state.plugin.is_some() || state.retry.holds();
         let due = match scheduler.next_run(now_ms()?, plugins_held).await {
             Ok(Some(due)) => due,

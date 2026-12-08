@@ -16,8 +16,32 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::now_ms;
+use super::{PAUSE, now_ms};
 use crate::{bridge::NodeRuntime, node_log};
+
+/// Independently polls, evaluates, and reaps due automation checks on the
+/// scheduler's lease so long-running agent deliveries never block watches.
+pub(super) async fn run_loop(
+    runtime: Arc<NodeRuntime>,
+    scheduler: Arc<AutomationScheduler>,
+    shutdown: CancellationToken,
+    drain: CancellationToken,
+) {
+    let mut pool = CheckPool::default();
+    loop {
+        if shutdown.is_cancelled() || drain.is_cancelled() {
+            break;
+        }
+        pool.reap().await;
+        pool.pump(&runtime, &scheduler, &shutdown).await;
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            () = drain.cancelled() => break,
+            () = tokio::time::sleep(PAUSE) => {}
+        }
+    }
+    pool.drain(&shutdown).await;
+}
 
 const MAX_IN_FLIGHT: usize = 2;
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);

@@ -39,6 +39,7 @@ pub(in crate::host::automations) async fn evaluate(
     let Some(evaluator) = host.config.code_mode.as_ref().map(Arc::clone) else {
         return CheckEvaluation {
             due,
+            evaluated_at_ms: now_ms,
             outcome: CheckOutcome::Failed {
                 error: "Code Mode worker is unavailable on this Host".to_owned(),
             },
@@ -162,6 +163,7 @@ where
     }
     CheckEvaluation {
         due,
+        evaluated_at_ms: now_ms,
         outcome,
         duration_ms: elapsed_ms(started),
         plugin_calls,
@@ -432,6 +434,17 @@ fn is_fatal_plugin_error(details: Option<&Value>) -> bool {
         return false;
     };
     if mcp.get("tool_dispatched").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    // First-party adapters (e.g. Google Gmail/Calendar/Drive) return upstream
+    // HTTP 401/403 API errors inside a completed `isError` tool result's
+    // `structured_content.status` rather than a transport-level failure.
+    if matches!(
+        mcp.get("structured_content")
+            .and_then(|s| s.get("status"))
+            .and_then(Value::as_u64),
+        Some(401 | 403)
+    ) {
         return true;
     }
     let Some(failure) = mcp.get("failure") else {
