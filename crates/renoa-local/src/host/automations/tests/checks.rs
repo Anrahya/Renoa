@@ -1391,13 +1391,10 @@ async fn alternating_checked_wakes_do_not_starve_ordinary_schedules() {
 
     // Watch B sleeps at 00:05 and wakes at 00:06 (360_000), creating a pending
     // checked wake newer than the ordinary schedule due at 00:05 (300_000).
-    let due_a = check::store::next_due_check(&host.config.database, 300_000, &[])
-        .expect("due a")
-        .expect("watch a");
-    let due_b =
-        check::store::next_due_check(&host.config.database, 360_000, &[due_a.automation_id])
-            .expect("due b")
-            .expect("watch b");
+    let due_b = check::store::next_due_check(&host.config.database, 360_000, &[watch_a.id])
+        .expect("due b")
+        .expect("watch b");
+    assert_eq!(due_b.automation_id, watch_b.id);
     check::store::commit_check(
         &host.config.database,
         &CheckEvaluation {
@@ -1410,10 +1407,10 @@ async fn alternating_checked_wakes_do_not_starve_ordinary_schedules() {
         300_000,
     )
     .expect("sleep b");
-    let due_b_next =
-        check::store::next_due_check(&host.config.database, 360_000, &[due_a.automation_id])
-            .expect("due b 00:06")
-            .expect("watch b 00:06");
+    let due_b_next = check::store::next_due_check(&host.config.database, 360_000, &[watch_a.id])
+        .expect("due b 00:06")
+        .expect("watch b 00:06");
+    assert_eq!(due_b_next.automation_id, watch_b.id);
     assert_eq!(due_b_next.due_ms, 360_000);
     check::store::commit_check(
         &host.config.database,
