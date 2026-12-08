@@ -19,10 +19,7 @@ import { ANTHROPIC_BASE_URL } from "./providers/anthropic.js";
 import { DEEPSEEK_BASE_URL } from "./providers/deepseek.js";
 import { OPENROUTER_BASE_URL } from "./providers/openrouter.js";
 import { VERTEX_TEMPLATE_BASE_URL } from "./providers/google-vertex.js";
-import {
-  QWEN4_MAX,
-  QWEN_TOKEN_PLAN_INDIVIDUAL_BASE_URL,
-} from "./providers/qwen-token-plan-individual.js";
+import { QWEN_TOKEN_PLAN_INDIVIDUAL_BASE_URL } from "./providers/qwen-token-plan-individual.js";
 import { XAI_BASE_URL } from "./providers/xai.js";
 
 export interface CatalogEntry {
@@ -60,18 +57,8 @@ const PINNED_CATALOGS: Readonly<Record<ProviderId, Readonly<Record<string, objec
   deepseek: DEEPSEEK_MODELS,
   openrouter: OPENROUTER_MODELS,
   "google-vertex": GOOGLE_VERTEX_MODELS,
-  "qwen-token-plan-individual": withEntry(QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS, QWEN4_MAX),
+  "qwen-token-plan-individual": QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS,
 };
-
-/** Adds a Renoa-pinned entry until Pi's own catalog lists that model. */
-function withEntry(
-  catalog: Readonly<Record<string, object>>,
-  entry: { readonly id: string },
-): Readonly<Record<string, object>> {
-  return Object.values(catalog).some((model) => (model as { id?: unknown }).id === entry.id)
-    ? catalog
-    : { ...catalog, [`chat:${entry.id}`]: entry };
-}
 
 export function loadPinnedCatalog(provider: ProviderId): readonly CatalogEntry[] {
   const discovered = Object.values(PINNED_CATALOGS[provider])

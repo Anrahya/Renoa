@@ -27,7 +27,15 @@ use gpui_kit::{
     AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
 
+fn install_tls_provider() {
+    // Install aws-lc-rs as the process-default rustls CryptoProvider so
+    // reqwest and tokio-tungstenite use X25519MLKEM768 first even when
+    // transitive dependencies unify the ring feature on rustls.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 fn main() {
+    install_tls_provider();
     gpui_kit::application().with_assets(icons::Icons).run(|cx| {
         gpui_kit::init(cx);
         menus::install(cx);
@@ -54,4 +62,21 @@ fn main() {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::install_tls_provider;
+
+    #[test]
+    fn default_tls_provider_prefers_hybrid_post_quantum_key_exchange() {
+        install_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("process-default rustls provider should be installed");
+        let first = provider
+            .kx_groups
+            .first()
+            .expect("provider should advertise at least one key exchange group");
+        assert_eq!(first.name(), rustls::NamedGroup::X25519MLKEM768);
+    }
 }

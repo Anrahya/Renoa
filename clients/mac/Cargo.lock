@@ -6316,6 +6316,7 @@ dependencies = [
  "renoa-rcp-wire",
  "reqwest",
  "ring",
+ "rustls",
  "security-framework",
  "serde",
  "serde_json",

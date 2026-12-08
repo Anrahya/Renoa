@@ -12,10 +12,9 @@ import { runStream } from "./stream-support.js";
 const QWEN_KEY = { type: "api_key", key: "qwen-token-plan-test-key" } as const;
 const BASE_URL = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
 
-test("Qwen Token Plan Individual advertises Qwen4 Max beside Pi's catalog on its official gateway", () => {
+test("Qwen Token Plan Individual advertises Qwen4 Max in Pi's catalog on its official gateway", () => {
   const catalog = loadPinnedCatalog("qwen-token-plan-individual");
   assert.ok(catalog.some((entry) => entry.id === "qwen3.8-max"));
-  assert.ok(catalog.some((entry) => entry.id === "qwen4-max-preview"));
 
   const qwen4 = findCatalogModel("qwen-token-plan-individual", "qwen4-max");
   assert.ok(qwen4);
