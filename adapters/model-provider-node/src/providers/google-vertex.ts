@@ -4,7 +4,7 @@ import type { Credential } from "../credentials.js";
 
 /**
  * The endpoint template of every Vertex entry in Pi's catalog
- * (`packages/ai/src/providers/google-vertex.ts`, v1.6.1). It is the binding's
+ * (`packages/ai/src/providers/google-vertex.ts`, v1.8.0). It is the binding's
  * base URL; the route a request takes comes from the stored credential.
  */
 export const VERTEX_TEMPLATE_BASE_URL = "https://{location}-aiplatform.googleapis.com";

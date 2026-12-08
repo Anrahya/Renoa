@@ -6,8 +6,8 @@ The provider protocols (Anthropic Messages, OpenAI Chat Completions, OpenAI
 Responses), the bundled model catalogs, and the xAI OAuth flow come from Pi's
 published model package, imported as a dependency rather than copied.
 
-- Package: [`@earendil-works/pi-ai`](https://github.com/earendil-works/pi) `1.6.1`
-  (commit `ef4a1cfcca62b77ad3558337ff3e1c7f6beeadfe`), pinned exactly in `package.json`
+- Package: [`@earendil-works/pi-ai`](https://github.com/earendil-works/pi) `1.8.0`
+  (commit `867444aa64f64a5dd69efe74a620530fa5fd37ea`), pinned exactly in `package.json`
 - License: MIT, Copyright (c) 2025 Mario Zechner; the license ships inside the
   installed package
 - A new model or provider arrives by bumping the version. `test/pi-protocol.test.ts`
@@ -92,10 +92,7 @@ classified conservatively as possibly dispatched.
 
 ## Qwen Token Plan Individual
 
-Pi's `qwen-token-plan-individual` catalog and `openai-completions` transport
-(at `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1`) are used as
-published. `qwen4-max`, which Pi 1.6.1 lists in `qwen-token-plan` but not yet
-in `qwen-token-plan-individual`, is adapted from `earendil-works/pi` commit
-`ef4a1cfcca62b77ad3558337ff3e1c7f6beeadfe` (MIT license) in
-`src/providers/qwen-token-plan-individual.ts` until the pinned Pi package lists
-it under `qwen-token-plan-individual`.
+Pi's `qwen-token-plan-individual` catalog (including `qwen4-max`) and
+`openai-completions` transport (at
+`https://token-plan.maas.qwencloudapi.com/compatible-mode/v1`) are used as
+published.
