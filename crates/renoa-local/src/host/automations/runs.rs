@@ -39,6 +39,18 @@ pub(in crate::host) const SCHEDULER_TABLE: &str =
 /// A run that starts later than this after its due time tells the agent so.
 const LATE_NOTE_AFTER_MS: i64 = 5 * 60_000;
 
+/// Admits a run of `r` with an explicit pre-built `submission` body.
+pub(super) fn insert_with_submission(
+    tx: &Connection,
+    r: &AutomationRecord,
+    id: Uuid,
+    due: Option<i64>,
+    admitted_at: i64,
+    submission: &str,
+) -> Result<(), AutomationError> {
+    insert(tx, r, id, due, admitted_at, submission)
+}
+
 /// Admits a run of `r`. A scheduled run has the time it was `due`; a run
 /// requested with `run_now` has none and is due when admitted.
 pub(super) fn insert_run(
@@ -78,6 +90,15 @@ fn submission(
     due: Option<i64>,
     admitted_at: i64,
 ) -> Result<String, AutomationError> {
+    let header = submission_header(r, due, admitted_at)?;
+    Ok(format!("{header}\n\n{}", r.spec.prompt))
+}
+
+pub(super) fn submission_header(
+    r: &AutomationRecord,
+    due: Option<i64>,
+    admitted_at: i64,
+) -> Result<String, AutomationError> {
     let name = &r.spec.name;
     let mut context = match due {
         None => format!("Requested run of \"{name}\"."),
@@ -90,7 +111,7 @@ fn submission(
     if late > LATE_NOTE_AFTER_MS {
         context = format!("{context} Started {} late.", duration(late));
     }
-    Ok(format!("({context})\n\n{}", r.spec.prompt))
+    Ok(format!("({context})"))
 }
 
 /// Maps a row selected with [`RUN_COLUMNS`]. A finished run has both a status
@@ -151,13 +172,22 @@ pub(super) fn next(
     let prepared = triggers::prepare(path, context, now_ms);
     let mut db = catalog::open_verified(path)?;
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(pending) = pending(&tx, plugin_running)? {
-        return Ok(Some(pending));
-    }
+    let pending_run = pending(&tx, plugin_running)?;
+    let cutoff_ms = match &pending_run {
+        // Non-checked pending runs (in-flight ordinary/plugin runs or RunNow)
+        // always replay first. When the oldest pending run is a checked wake,
+        // still admit any ordinary schedule due at or before its `due_ms` so
+        // alternating checked watches cannot starve ordinary schedules.
+        Some(run) if !super::check::store::is_checked(&tx, run.automation_id)? => {
+            return Ok(Some(run.clone()));
+        }
+        Some(run) => now_ms.min(run.due_ms),
+        None => now_ms,
+    };
     let retired = super::owned::converge(&tx, &prepared, now_ms)?;
     let due = tx
-        .prepare(&format!("SELECT id FROM host_automations WHERE enabled=1 AND next_due_ms<=?1 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) AND NOT (?2 AND id IN ({HOST_RUN})) ORDER BY next_due_ms,id"))?
-        .query_map(params![now_ms, plugin_running], |row| row.get::<_, String>(0))?
+        .prepare(&format!("SELECT id FROM host_automations WHERE enabled=1 AND next_due_ms<=?1 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) AND NOT EXISTS(SELECT 1 FROM host_automation_checks WHERE automation_id=host_automations.id) AND NOT (?2 AND id IN ({HOST_RUN})) ORDER BY next_due_ms,id"))?
+        .query_map(params![cutoff_ms, plugin_running], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     // One automation whose row cannot be read or scheduled is left as it is
     // and logged, so it does not hold up the others.
@@ -178,10 +208,10 @@ pub(super) fn next(
             Err(error) => return Err(error),
         }
     }
-    // The converged triggers stand whether or not a run is due.
+    // The converged triggers stand whether or not an ordinary run is due.
     tx.commit()?;
     retention::report(retired);
-    Ok(None)
+    Ok(pending_run)
 }
 
 /// The oldest run without a result whose row decodes, as [`next`] describes.
@@ -215,7 +245,7 @@ fn admit(
     now_ms: i64,
 ) -> Result<Option<(AutomationRun, Option<retention::Removed>)>, AutomationError> {
     let mut r = tx.query_row(
-        "SELECT id,agent_id,name,prompt,schedule_json,enabled,revision,next_due_ms FROM host_automations WHERE id=?1",
+        &format!("{} WHERE a.id=?1", store::RECORD_SELECT),
         [automation],
         store::record,
     )?;
@@ -371,7 +401,7 @@ fn close(
 }
 
 /// Ends an unfinished run and returns its automation.
-fn record(
+pub(super) fn record(
     db: &Connection,
     id: Uuid,
     status: RunStatus,

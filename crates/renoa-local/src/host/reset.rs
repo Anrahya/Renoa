@@ -44,6 +44,7 @@ const AGENT_OWNED_TABLES: &[&str] = &[
     "host_automation_follow_ups",
     "host_automation_deletions",
     "host_automation_runs",
+    "host_automation_checks",
     "host_automations",
     "host_automation_mutations",
     "host_automation_owner_mutations",

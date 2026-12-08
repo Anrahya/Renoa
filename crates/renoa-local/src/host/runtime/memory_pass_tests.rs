@@ -431,6 +431,7 @@ async fn once(host: &LocalHost, agent: AgentId, name: &str, at: &str) -> Uuid {
                 prompt: format!("Remind them: {name}"),
                 schedule: crate::AutomationSchedule::Once { at: at.to_owned() },
                 enabled: true,
+                check: None,
             },
         },
         ms(NOON),

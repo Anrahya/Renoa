@@ -75,7 +75,8 @@ fn load_tools(
     connection_id: &str,
 ) -> Result<Vec<McpCatalogTool>, McpHostError> {
     let mut statement = connection.prepare(
-        "SELECT name, description, input_schema_json, model_input_schema_json, output_schema_json
+        "SELECT name, description, input_schema_json, model_input_schema_json,
+                output_schema_json, read_only
          FROM mcp_tools WHERE connection_id = ?1 ORDER BY name",
     )?;
     statement
@@ -87,10 +88,11 @@ fn load_tools(
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 output,
+                row.get::<_, bool>(5)?,
             ))
         })?
         .map(|row| {
-            let (name, description, input, model_input, output) = row?;
+            let (name, description, input, model_input, output, read_only) = row?;
             Ok(McpCatalogTool {
                 name,
                 description,
@@ -100,6 +102,7 @@ fn load_tools(
                     .as_deref()
                     .map(|encoded| parse_object(encoded, "output"))
                     .transpose()?,
+                read_only,
             })
         })
         .collect()

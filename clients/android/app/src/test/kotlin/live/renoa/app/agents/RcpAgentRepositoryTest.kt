@@ -1739,7 +1739,7 @@ class RcpAgentRepositoryTest {
     }
 
     /** An item of the Host's feed from the Host agent [agent], made in [subject]. */
-    private fun item(id: String, kind: String, agent: Uuid, body: String, subject: Uuid, atMs: Long = 1_000, done: Boolean = false, choices: List<String>? = null) =
+    private fun item(id: String, kind: String, agent: Uuid, body: String, subject: Uuid, atMs: Long = 1_000, done: Boolean = false, choices: List<String>? = null, action: String? = null) =
         buildJsonObject {
             put("id", id)
             put("kind", kind)
@@ -1749,6 +1749,7 @@ class RcpAgentRepositoryTest {
             put("at_ms", atMs)
             put("done", done)
             put("subject_id", subject.toString())
+            action?.let { put("action", it) }
             put("urgency", "soon")
             choices?.let { put("choices", JsonArray(it.map(::JsonPrimitive))) }
         }
@@ -1883,6 +1884,11 @@ class RcpAgentRepositoryTest {
         assertEquals(listOf("note"), repo.feed.value.notes.map { it.id })
 
         assertEquals(Problem.NotFound, assertFailsWith<RepositoryException> { repo.runAgain("note") }.problem, "only a problem runs again")
+        surface.feed += item("paused-watch", "problem", kcal, "Fix and re-enable.", Uuid.random(), action = "open")
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(false, repo.feed.value.notes.first { it.id == "paused-watch" }.canRetry)
+        assertEquals(Problem.NotFound, assertFailsWith<RepositoryException> { repo.runAgain("paused-watch") }.problem, "paused check problems do not bypass the gate with run_now")
         surface.running = false
         surface.feedFailure = IllegalStateException("dropped")
         surface.feed += item("p3", "problem", kcal, "Again.", Uuid.random())

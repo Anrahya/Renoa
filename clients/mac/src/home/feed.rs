@@ -46,10 +46,19 @@ pub struct Item {
     /// session when no task runs it; for a problem, its routine.
     pub subject_id: String,
     #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
     pub choices: Option<Vec<String>>,
 }
 
 impl Item {
+    /// Whether this problem item offers a "Run again" action (`action != "open"`).
+    /// Auto-paused checked watches use `action = "open"` so the owner fixes and
+    /// re-enables the watch instead of bypassing its check gate with `run_now`.
+    pub fn can_retry(&self) -> bool {
+        self.kind == Kind::Problem && self.action.as_deref() != Some("open")
+    }
+
     /// What Home shows of it: an update's own words, else its title, which
     /// names the routine that ran or failed or the ability turned on; their
     /// bodies are the Host's stock words.
@@ -281,6 +290,26 @@ mod tests {
             None,
             "a cursor that does not move back"
         );
+    }
+
+    #[test]
+    fn paused_watch_problems_with_open_action_do_not_offer_retry() {
+        let retryable: super::Item = serde_json::from_str(
+            r#"{"id":"00000000-0000-0000-0000-000000000010","kind":"problem",
+                "agent":{"id":"00000000-0000-0000-0000-0000000000a2","name":"Chef"},
+                "title":"Digest didn't finish","body":"Run again.","at_ms":1,"done":false,
+                "action":"retry","subject_id":"r1"}"#,
+        )
+        .expect("retryable problem");
+        let paused: super::Item = serde_json::from_str(
+            r#"{"id":"00000000-0000-0000-0000-000000000011","kind":"problem",
+                "agent":{"id":"00000000-0000-0000-0000-0000000000a2","name":"Chef"},
+                "title":"IPO watch paused","body":"Fix and re-enable.","at_ms":2,"done":false,
+                "action":"open","subject_id":"r2"}"#,
+        )
+        .expect("paused watch problem");
+        assert!(retryable.can_retry());
+        assert!(!paused.can_retry());
     }
 
     #[test]

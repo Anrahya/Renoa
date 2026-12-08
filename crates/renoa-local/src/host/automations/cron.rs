@@ -15,8 +15,12 @@ use jiff::{
 
 use super::AutomationError;
 
-/// The least time, in minutes, a cron schedule leaves between two runs.
-const MIN_GAP_MINUTES: u32 = 5;
+/// The least time, in minutes, an unconditional cron schedule leaves between
+/// two runs.
+pub(super) const MIN_GAP_MINUTES: u32 = 5;
+/// The least time, in minutes, a Code Mode checked cron schedule leaves
+/// between two checks.
+pub(super) const MIN_CHECK_GAP_MINUTES: u32 = 1;
 /// The longest a valid expression can wait: 29 February recurs within eight
 /// years.
 const SEARCH_DAYS: u32 = 8 * 366 + 1;
@@ -86,8 +90,11 @@ fn invalid(message: String) -> AutomationError {
 
 impl Cron {
     /// Parses an expression and refuses one that runs less than
-    /// [`MIN_GAP_MINUTES`] apart. The errors say how to fix the call.
-    pub(super) fn parse(expression: &str) -> Result<Self, AutomationError> {
+    /// `min_gap_minutes` apart. The errors say how to fix the call.
+    pub(super) fn parse_with_min_gap(
+        expression: &str,
+        min_gap_minutes: u32,
+    ) -> Result<Self, AutomationError> {
         if expression.len() > 128 {
             return Err(invalid(
                 "cron expression is too long; use at most 128 characters".to_owned(),
@@ -116,12 +123,13 @@ impl Cron {
         let minutes = values(cron.minutes, 60).collect::<Vec<_>>();
         let wrap = minutes.first().map(|first| first + 60);
         let gaps = minutes.iter().copied().chain(wrap).collect::<Vec<_>>();
-        if gaps
-            .windows(2)
-            .any(|pair| pair[1] - pair[0] < MIN_GAP_MINUTES)
+        if min_gap_minutes > 1
+            && gaps
+                .windows(2)
+                .any(|pair| pair[1] - pair[0] < min_gap_minutes)
         {
             return Err(invalid(format!(
-                "cron minute field \"{minute}\" runs less than {MIN_GAP_MINUTES} minutes apart; leave at least {MIN_GAP_MINUTES} minutes between runs, e.g. \"*/5\" or \"0,30\""
+                "cron minute field \"{minute}\" runs less than {min_gap_minutes} minutes apart; leave at least {min_gap_minutes} minutes between runs, e.g. \"*/5\" or \"0,30\""
             )));
         }
         Ok(cron)

@@ -189,7 +189,7 @@ class FakeAgentRepository(
     override suspend fun dismiss(noteId: String) = takeNote(noteId) { true }
 
     /** Runs it again at once, and it goes; one that is no problem is [Problem.NotFound]. */
-    override suspend fun runAgain(noteId: String) = takeNote(noteId) { it.kind == NoteKind.Problem }
+    override suspend fun runAgain(noteId: String) = takeNote(noteId) { it.canRetry }
 
     private fun takeNote(noteId: String, fits: (Note) -> Boolean) {
         synchronized(lock) {

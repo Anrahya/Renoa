@@ -36,6 +36,7 @@ use renoa_rcp_client::{ClientError, Connection};
 use renoa_rcp_wire::{DeviceCredentials, ErrorCode, TaskId};
 use tokio_util::sync::CancellationToken;
 
+mod check_run;
 mod failures;
 mod outcome;
 mod plugin_run;
@@ -95,6 +96,13 @@ pub(crate) async fn run(
         retry: Retry::default(),
         failures: Failures::new(Arc::clone(&failing)),
     };
+    // Run check polling independently so long agent turns never block watches.
+    let checks_task = tokio::spawn(check_run::run_loop(
+        Arc::clone(&runtime),
+        Arc::clone(&link.scheduler),
+        shutdown.clone(),
+        drain.clone(),
+    ));
     loop {
         let scheduled = tokio::select! {
             result = schedule(&runtime, &link, &shutdown, &mut state) => result,
@@ -104,26 +112,31 @@ pub(crate) async fn run(
         let Err(error) = scheduled else { break };
         let delay = state.failures.stopped(&error);
         tokio::select! {
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => break,
             () = drain.cancelled() => break,
             () = tokio::time::sleep(delay) => {}
         }
     }
-    if let Some(task) = state.plugin.take()
-        && drain.is_cancelled()
-    {
-        let drained = tokio::select! {
-            result = plugin_run::drain(&runtime, task, &shutdown) => result,
-            () = heartbeat(&link.scheduler, &shutdown, &failing) => Ok(()),
-        };
-        // A plugin run that failed is logged; the node drains its turns.
-        if let Err(error) = drained {
-            node_log::event(
-                "error",
-                "automation_plugin_run_failed",
-                &serde_json::json!({ "error": error.to_string() }),
-            );
+    if drain.is_cancelled() {
+        if let Some(task) = state.plugin.take() {
+            let drained = tokio::select! {
+                result = plugin_run::drain(&runtime, task, &shutdown) => result,
+                () = heartbeat(&link.scheduler, &shutdown, &failing) => Ok(()),
+            };
+            if let Err(error) = drained {
+                node_log::event(
+                    "error",
+                    "automation_plugin_run_failed",
+                    &serde_json::json!({ "error": error.to_string() }),
+                );
+            }
         }
+        tokio::select! {
+            _ = checks_task => {}
+            () = heartbeat(&link.scheduler, &shutdown, &failing) => {}
+        }
+    } else {
+        let _ = checks_task.await;
     }
 }
 

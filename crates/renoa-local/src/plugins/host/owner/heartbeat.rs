@@ -199,6 +199,7 @@ fn steady_spec(db: &Connection, agent: AgentId) -> Result<Option<AutomationSpec>
             timezone: zone.iana_name().unwrap_or("UTC").to_owned(),
         },
         enabled: true,
+        check: None,
     }))
 }
 
@@ -265,6 +266,7 @@ fn idle_spec(
         prompt: IDLE_TASK.to_owned(),
         schedule: AutomationSchedule::Once { at: at.to_string() },
         enabled: true,
+        check: None,
     }))
 }
 

@@ -33,6 +33,14 @@ pub struct ObservedAutomation {
     pub skipped_runs: u64,
     /// The most recently finished run.
     pub last_run: Option<ObservedRun>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_check: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disarm_on_trigger: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_check_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,12 +137,16 @@ pub(super) fn automations(db: &Connection) -> Result<Vec<ObservedAutomation>, Ho
         (SELECT count(*) FROM host_automation_runs x WHERE x.automation_id=r.id AND x.output IS NOT NULL),
         (SELECT count(*) FROM host_automation_runs x WHERE x.automation_id=r.id AND x.status='failed'),
         (SELECT count(*) FROM host_automation_runs x WHERE x.automation_id=r.id AND x.status='skipped'),
-        (SELECT t.plugin_id FROM host_plugin_triggers t WHERE t.automation_id=r.id)
-        FROM host_automations r WHERE NOT EXISTS (SELECT 1 FROM host_automation_deletions d WHERE d.automation_id=r.id)
+        (SELECT t.plugin_id FROM host_plugin_triggers t WHERE t.automation_id=r.id),
+        c.disarm_on_trigger, c.last_checked_ms, c.last_error
+        FROM host_automations r
+        LEFT JOIN host_automation_checks c ON c.automation_id=r.id
+        WHERE NOT EXISTS (SELECT 1 FROM host_automation_deletions d WHERE d.automation_id=r.id)
         ORDER BY r.id")?;
     let mut rows = q.query([])?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
+        let disarm_on_trigger: Option<bool> = row.get(12)?;
         items.push(ObservedAutomation {
             id: parse_id(&row.get::<_, String>(0)?)?,
             agent_id: parse_id(&row.get::<_, String>(1)?)?,
@@ -150,6 +162,10 @@ pub(super) fn automations(db: &Connection) -> Result<Vec<ObservedAutomation>, Ho
             failed_runs: count(row, 9)?,
             skipped_runs: count(row, 10)?,
             last_run: None,
+            has_check: disarm_on_trigger.is_some(),
+            disarm_on_trigger,
+            last_checked_ms: row.get(13)?,
+            last_check_error: row.get(14)?,
         });
     }
     for automation in &mut items {

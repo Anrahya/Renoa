@@ -60,6 +60,7 @@ impl PluginSearchTool {
                     description: description.description,
                     input_schema: description.input_schema,
                     output_schema: None,
+                    read_only: false,
                 }
             } else {
                 described

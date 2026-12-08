@@ -141,7 +141,7 @@ process.stdout.write(JSON.stringify({
   catalog: {
     endpoint: request.endpoint,
     protocol_version: "2026-07-28",
-    adapter_revision: "mcp-client-node-v0.11.0",
+    adapter_revision: "mcp-client-node-v0.12.0",
     tools: [{
       name: "execute",
       description: "Run browser command.",
@@ -269,7 +269,7 @@ process.stdout.write(JSON.stringify({{
   catalog: {{
     endpoint: request.endpoint,
     protocol_version: "2026-07-28",
-    adapter_revision: "mcp-client-node-v0.11.0",
+    adapter_revision: "mcp-client-node-v0.12.0",
     tools: [{{
       name: "get_me",
       description: `token ${{request.credential.secret}}`,

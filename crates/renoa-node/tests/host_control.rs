@@ -1370,6 +1370,7 @@ async fn seed_automation(host: &LocalHost) -> AutomationRecord {
                     timezone: "UTC".to_owned(),
                 },
                 enabled: true,
+                check: None,
             },
         },
         0,

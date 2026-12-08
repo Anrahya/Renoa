@@ -255,6 +255,7 @@ impl PluginSearchTool {
                         None
                     },
                     output_schema: None,
+                    read_only: false,
                 });
             }
         }
@@ -376,6 +377,9 @@ struct ToolMatch {
     /// Only exact lookups carry it; previews stay small.
     #[serde(skip_serializing_if = "Option::is_none")]
     output_schema: Option<Value>,
+    /// True when the MCP server explicitly annotates the tool `readOnlyHint: true`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
 }
 
 #[derive(Serialize)]

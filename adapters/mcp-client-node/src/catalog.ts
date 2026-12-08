@@ -193,6 +193,8 @@ function normalizeTool(tool: Tool): NormalizedTool {
     assertSchemaSize(outputSchema, "output schema");
   }
 
+  const readOnly = tool.annotations?.readOnlyHint === true;
+
   return {
     tool: {
       name: tool.name,
@@ -200,6 +202,7 @@ function normalizeTool(tool: Tool): NormalizedTool {
       input_schema: inputSchema,
       model_input_schema: modelInputSchema,
       ...(outputSchema === undefined ? {} : { output_schema: outputSchema }),
+      ...(readOnly ? { read_only: true } : {}),
     },
     validateInput,
   };

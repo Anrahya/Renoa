@@ -225,6 +225,7 @@ fn selected_tool(endpoint: &str) -> ResolvedMcpTool {
                 "required": ["text"]
             }),
             output_schema: None,
+            read_only: false,
         },
     }
 }

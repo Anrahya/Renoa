@@ -46,11 +46,11 @@ pub(crate) use stdio::is_stdio_endpoint;
 pub(crate) use stdio::{valid_package_stdio_cwd, validate_connection_binding};
 pub use store::McpConnectionStatus;
 pub(crate) use store::{McpCatalogStore, McpConnectionCandidate};
-pub(crate) use tool::{adapter_tool_error, agent_registry_bindings};
+pub(crate) use tool::{adapter_tool_error, agent_registry_bindings, read_only_execute_tool};
 
 pub(super) const WIRE_VERSION: u32 = 10;
 const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
-const MCP_ADAPTER_REVISION: &str = "mcp-client-node-v0.11.0";
+const MCP_ADAPTER_REVISION: &str = "mcp-client-node-v0.12.0";
 const MCP_LEGACY_ADAPTER_REVISIONS: &[&str] = &[
     "mcp-client-node-v0.1.0",
     "mcp-client-node-v0.2.0",
@@ -61,6 +61,7 @@ const MCP_LEGACY_ADAPTER_REVISIONS: &[&str] = &[
     "mcp-client-node-v0.8.0",
     "mcp-client-node-v0.9.0",
     "mcp-client-node-v0.10.0",
+    "mcp-client-node-v0.11.0",
 ];
 const MCP_HEADERLESS_DIGEST_REVISIONS: &[&str] =
     &["mcp-client-node-v0.1.0", "mcp-client-node-v0.2.0"];
@@ -88,6 +89,8 @@ pub struct McpCatalogTool {
     model_input_schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
 }
 
 impl McpCatalogTool {
@@ -114,6 +117,11 @@ impl McpCatalogTool {
     #[must_use]
     pub fn output_schema(&self) -> Option<&Value> {
         self.output_schema.as_ref()
+    }
+
+    #[must_use]
+    pub const fn read_only(&self) -> bool {
+        self.read_only
     }
 }
 

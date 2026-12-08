@@ -34,6 +34,8 @@ data class Note(
     val title: String,
     val body: String,
     val at: Instant,
+    /** Whether a [NoteKind.Problem] offers "Run again" (false for auto-paused checked watches). */
+    val canRetry: Boolean = kind == NoteKind.Problem,
 ) {
     /**
      * What Home shows of it in one line: an update's own words, else its title, which names the
@@ -60,6 +62,7 @@ internal data class FeedItem(
     val done: Boolean,
     /** For an ask or an update, the task it was made in, or the Host session when no task of the node runs it; for a problem, its routine. */
     @SerialName("subject_id") val subjectId: String,
+    val action: String? = null,
     val choices: List<String>? = null,
 )
 
@@ -200,7 +203,9 @@ internal class HeldFeed(private val host: HostFeed, private val changed: () -> U
      * open on the Host, so it shows again once a read finds a new failure.
      */
     suspend fun runAgain(itemId: String, operationId: String) {
-        val item = open().firstOrNull { it.id == itemId && it.kind == NoteKind.Problem.wire } ?: throw RepositoryException(Problem.NotFound, "no problem $itemId")
+        val item =
+            open().firstOrNull { it.id == itemId && it.kind == NoteKind.Problem.wire && it.action != "open" }
+                ?: throw RepositoryException(Problem.NotFound, "no retryable problem $itemId")
         host.runNow(item.subjectId, operationId)
         deal(itemId)
     }
@@ -232,7 +237,8 @@ internal class HeldFeed(private val host: HostFeed, private val changed: () -> U
         val notes =
             open().mapNotNull { item ->
                 val kind = NoteKind.entries.firstOrNull { it.wire == item.kind } ?: return@mapNotNull null
-                Note(item.id, rosterId(item.agent.id), kind, item.title, item.body, Instant.ofEpochMilli(item.atMs))
+                val canRetry = kind == NoteKind.Problem && item.action != "open"
+                Note(item.id, rosterId(item.agent.id), kind, item.title, item.body, Instant.ofEpochMilli(item.atMs), canRetry)
             }
         return Feed(today, notes)
     }

@@ -333,3 +333,34 @@ impl Tool for EndToEndMcpTool {
         })
     }
 }
+
+#[tokio::test]
+async fn exact_worker_injects_globals_for_automation_check_scripts() {
+    let Some(worker) = std::env::var_os("RENOA_TEST_MONTY_WORKER").map(PathBuf::from) else {
+        return;
+    };
+    let evaluator = MontyEvaluator::new(&worker).expect("verify exact worker");
+    let out = evaluator
+        .evaluate_with_globals(
+            CodeStepRequest {
+                run_id: "test-globals".to_owned(),
+                step: CodeStep::Start {
+                    source: "{'wake': state['n'] == 1 and now_ms == 1234, 'state': {'n': state['n'] + 1}}".to_owned(),
+                },
+            },
+            &[
+                ("state".to_owned(), json!({"n": 1})),
+                ("now_ms".to_owned(), json!(1234)),
+            ],
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("evaluate with globals");
+    assert_eq!(
+        out,
+        CodeStepOutput::Completed {
+            result: json!({"wake": true, "state": {"n": 2}}),
+            is_error: false,
+        }
+    );
+}

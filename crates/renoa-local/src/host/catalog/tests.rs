@@ -1168,3 +1168,101 @@ fn schema_57_upgrades_to_58_with_library_table() {
         .expect("plugin stdio server survives cutover");
     assert_eq!(pkg_cfg, r#"{"command":"browse"}"#);
 }
+
+#[test]
+fn schema_58_upgrades_and_cuts_over_to_schema_59_preserving_mcp_tools_and_enforcing_check_constraints()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("host.sqlite3");
+    initialize(&path).expect("initialize schema 59");
+    {
+        let connection = open_verified(&path).expect("open schema 59");
+        // Seed one mcp_catalog + mcp_tools row before downgrading to schema 58.
+        connection
+            .execute_batch(
+                "INSERT INTO mcp_integrations(integration_id, kind, endpoint, request_headers_json)
+                 VALUES ('int-1', 'direct_streamable_http', 'https://example.com/mcp', '{}');
+                 INSERT INTO mcp_connections(connection_id, integration_id, auth_kind)
+                 VALUES ('conn-1', 'int-1', 'none');
+                 INSERT INTO mcp_catalogs(connection_id, endpoint, request_headers_json, protocol_version, adapter_revision, catalog_digest)
+                 VALUES ('conn-1', 'https://example.com/mcp', '{}', '2026-07-28', 'mcp-client-node-v0.11.0', '0000000000000000000000000000000000000000000000000000000000000000');
+                 INSERT INTO mcp_tools(connection_id, name, description, input_schema_json, model_input_schema_json)
+                 VALUES ('conn-1', 'search', 'Search', '{}', '{}');",
+            )
+            .expect("seed mcp_tools");
+        super::restore_schema_58(&connection);
+        connection
+            .execute_batch(
+                "UPDATE host_metadata SET schema_version = 58 WHERE singleton = 1;
+                 PRAGMA user_version = 58;",
+            )
+            .expect("set schema 58");
+    }
+    initialize(&path).expect("upgrade schema 58 to 59");
+    let upgraded = open_verified(&path).expect("open verified schema 59");
+    let read_only: i64 = upgraded
+        .query_row(
+            "SELECT read_only FROM mcp_tools WHERE connection_id = 'conn-1' AND name = 'search'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("existing mcp_tools row gets default read_only = 0");
+    assert_eq!(read_only, 0);
+    let check_count: i64 = upgraded
+        .query_row("SELECT COUNT(*) FROM host_automation_checks", [], |r| {
+            r.get(0)
+        })
+        .expect("query host_automation_checks");
+    assert_eq!(check_count, 0);
+    // Schema 59 enforces non-empty script and object state_json.
+    crate::test_agents::insert_agent(&path, "00000000-0000-0000-0000-000000000001");
+    upgraded
+        .execute(
+            "INSERT INTO host_automations(id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms)
+             VALUES ('00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000001', 'Watch', 'p', '{\"kind\":\"cron\",\"expression\":\"* * * * *\",\"timezone\":\"UTC\"}', 1, 1, 100)",
+            [],
+        )
+        .expect("seed automation");
+    assert!(
+        upgraded
+            .execute(
+                "INSERT INTO host_automation_checks(automation_id, script, disarm_on_trigger, state_json)
+                 VALUES ('00000000-0000-0000-0000-000000000002', '', 0, '{}')",
+                [],
+            )
+            .is_err(),
+        "empty script must be rejected by CHECK constraint"
+    );
+    assert!(
+        upgraded
+            .execute(
+                "INSERT INTO host_automation_checks(automation_id, script, disarm_on_trigger, state_json)
+                 VALUES ('00000000-0000-0000-0000-000000000002', 'False', 0, '[]')",
+                [],
+            )
+            .is_err(),
+        "non-object state_json must be rejected by CHECK constraint"
+    );
+
+    // Schema 58 cutover also succeeds cleanly.
+    let cutover_path = dir.path().join("cutover58.sqlite3");
+    initialize(&cutover_path).expect("init cutover");
+    {
+        let connection = open_verified(&cutover_path).expect("open cutover");
+        super::restore_schema_58(&connection);
+        connection
+            .execute_batch(
+                "UPDATE host_metadata SET schema_version = 58 WHERE singleton = 1;
+                 PRAGMA user_version = 58;",
+            )
+            .expect("set cutover schema 58");
+    }
+    super::cutover(&cutover_path).expect("cutover schema 58 to 59");
+    let cut = open_verified(&cutover_path).expect("open verified cutover");
+    let cut_checks: i64 = cut
+        .query_row("SELECT COUNT(*) FROM host_automation_checks", [], |r| {
+            r.get(0)
+        })
+        .expect("cutover host_automation_checks");
+    assert_eq!(cut_checks, 0);
+}

@@ -35,6 +35,7 @@ impl PluginSearchTool {
                     description: tool.description().to_owned(),
                     input_schema: None,
                     output_schema: None,
+                    read_only: tool.read_only(),
                 })
             })
             .collect::<Result<Vec<_>, ToolError>>()?;
@@ -151,6 +152,7 @@ impl PluginSearchTool {
                     } else {
                         resolved.tool().output_schema().cloned()
                     },
+                    read_only: resolved.tool().read_only(),
                 })
             })
             .collect()

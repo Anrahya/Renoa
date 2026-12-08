@@ -2022,14 +2022,41 @@ fields, minute, hour, day of month, month and weekday, each accepting `*`,
 values, ranges, `/` steps and comma lists, with `JAN`–`DEC` and `SUN`–`SAT`
 names and 7 as Sunday. When both day of month and weekday are restricted, a day
 matching either runs; a field starting with `*` is unrestricted. The timezone is
-required and must be an IANA name. Runs must be at least five minutes apart,
-which the minute field alone decides, and an expression that never runs is
-refused. Repeated fall-back times run once and nonexistent spring times shift
-forward across the gap. Downtime coalesces missed times into one occurrence. A
-recurring occurrence admitted more than half the gap to its next occurrence
-after its due time (3 hours for `0 */6 * * *`, 36 hours for a Friday run of
-`0 9 * * 1-5`) is recorded as skipped, with the reason, in the admitting
-transaction and never executes.
+required and must be an IANA name. Runs must be at least five minutes apart for
+unconditional automations (or one minute apart when gated by an optional Code
+Mode `check`), which the minute field alone decides, and an expression that
+never runs is refused. Repeated fall-back times run once and nonexistent spring
+times shift forward across the gap. Downtime coalesces missed times into one
+occurrence. An unconditional recurring occurrence admitted more than half the
+gap to its next occurrence after its due time (3 hours for `0 */6 * * *`, 36
+hours for a Friday run of `0 9 * * 1-5`) is recorded as skipped, with the
+reason, in the admitting transaction and never executes; checked watches
+evaluate on wake rather than skipping for lateness.
+
+An automation may optionally carry a Host-evaluated Code Mode `check` (`script`,
+1–8192 bytes, and `disarm_on_trigger`), stored in `host_automation_checks`
+(Schema 59) alongside bounded persisted JSON object `state` (8 KiB max). Creation
+or update with `check` is refused before commit if Code Mode is not configured on
+the Host. When a checked automation comes due, the Host runs the script in its
+pinned Monty worker (4 waves / 8 plugin calls / 15 s wall limit) with `state`,
+`now_ms`, `last_checked_ms`, and `last_triggered_ms` globals, permitting only
+MCP tools whose discovered catalog declares `readOnlyHint: true` (`mcp_tools.read_only`).
+Returning `False`/`None`/`{"wake": false, ...}` updates `state` and advances the
+schedule without creating a run or calling a model; returning `True`/`{"wake": true, ...}`
+atomically commits `state`, disarms the automation when `disarm_on_trigger` is
+set or the schedule is `once`, and admits one durable run with any bounded
+`context` (16 KiB max) wrapped in `<untrusted_check_output>` ahead of the
+standing task. On success, `last_checked_ms` records the evaluation's `now_ms`
+cutoff (never advancing on failure) so time-window scripts do not miss events
+between evaluation and commit. Pending checked wakes still allow due ordinary
+schedules with an earlier or equal `next_due_ms` to admit first so alternating
+watches cannot starve ordinary schedules. Stale check evaluations whose
+automation changed in flight are discarded; three consecutive check failures (or
+one failure on a `once` watch) pause the automation and record one `Failed` run
+and an owner problem item with `action: open` (instructing the owner to fix and
+re-enable rather than offering `run_now`, which bypasses the check gate). Deleting
+a checked automation removes its `host_automation_checks` row and scrubs `check`
+from its retained mutation receipts.
 
 The submitted message is one context line, a blank line, and the standing task:
 `(Scheduled run "Morning digest", due 09:30 IST.)`. The due time is the local

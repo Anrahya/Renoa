@@ -42,9 +42,31 @@ pub(crate) fn agent_registry_bindings(
             authorizations,
             session_id,
             command_id,
+            false,
         )),
         EffectRecovery::NeverReplay,
     )]
+}
+
+/// Plugin tool executor for unattended automation check scripts: enforces that
+/// every invoked MCP tool explicitly declares `readOnlyHint: true`.
+pub(crate) fn read_only_execute_tool(
+    agent_id: AgentId,
+    store: McpCatalogStore,
+    adapter: Option<PathBuf>,
+    authorizations: McpAuthorizationResolver,
+    session_id: SessionId,
+    command_id: Option<CommandId>,
+) -> Arc<dyn Tool> {
+    Arc::new(ExecuteTool::new(
+        agent_id,
+        store,
+        adapter,
+        authorizations,
+        session_id,
+        command_id,
+        true,
+    ))
 }
 
 struct ExecuteTool {
@@ -54,6 +76,7 @@ struct ExecuteTool {
     authorizations: McpAuthorizationResolver,
     session_id: SessionId,
     command_id: Option<CommandId>,
+    read_only_only: bool,
     spec: ToolSpec,
 }
 
@@ -65,6 +88,7 @@ impl ExecuteTool {
         authorizations: McpAuthorizationResolver,
         session_id: SessionId,
         command_id: Option<CommandId>,
+        read_only_only: bool,
     ) -> Self {
         Self {
             agent_id,
@@ -73,6 +97,7 @@ impl ExecuteTool {
             authorizations,
             session_id,
             command_id,
+            read_only_only,
             spec: ToolSpec {
                 name: EXECUTE_TOOL.to_owned(),
                 description: "Execute one plugin MCP tool. Use an unchanged reference returned by plugin_search, and pass an arguments object matching that result's complete input_schema. If input_schema was absent, first call plugin_search with only references. A stale reference fails; search again.".to_owned(),
@@ -123,6 +148,12 @@ impl Tool for ExecuteTool {
             let selected = resolved.pop().ok_or_else(|| {
                 ToolError::not_found("the referenced extension tool is not available")
             })?;
+            if self.read_only_only && !selected.tool().read_only() {
+                return Err(ToolError::permission_denied(format!(
+                    "automation check scripts may only call read-only plugin tools; `{}` is not marked read-only",
+                    selected.tool().name()
+                )));
+            }
             let adapter = self.adapter.as_ref().ok_or_else(|| {
                 ToolError::unavailable(
                     "RENOA_MCP_ADAPTER must be set before an extension tool can execute",

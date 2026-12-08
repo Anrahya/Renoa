@@ -267,6 +267,7 @@ async fn a_reset_removes_agent_state_and_keeps_shared_state() {
                     timezone: "UTC".to_owned(),
                 },
                 enabled: true,
+                check: None,
             },
         },
         0,
