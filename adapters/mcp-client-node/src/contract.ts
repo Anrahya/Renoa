@@ -129,6 +129,7 @@ export interface CatalogTool {
   readonly input_schema: JsonObject;
   readonly model_input_schema: JsonObject;
   readonly output_schema?: JsonObject;
+  readonly read_only?: boolean;
 }
 
 export interface RejectedTool {

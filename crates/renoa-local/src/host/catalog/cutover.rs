@@ -57,6 +57,15 @@ fn migrate(
         SCHEMA_VERSION => {}
         57 => {
             crate::library::initialize(&transaction)?;
+            super::automation_checks::upgrade(&transaction)?;
+            transaction.execute(
+                "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
+                [SCHEMA_VERSION],
+            )?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        58 => {
+            super::automation_checks::upgrade(&transaction)?;
             transaction.execute(
                 "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
                 [SCHEMA_VERSION],
@@ -108,6 +117,7 @@ fn migrate(
             crate::apps::initialize(&transaction)?;
             super::mcp_stdio::upgrade(&transaction)?;
             crate::library::initialize(&transaction)?;
+            super::automation_checks::upgrade(&transaction)?;
             transaction.execute(
                 "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
                 [SCHEMA_VERSION],

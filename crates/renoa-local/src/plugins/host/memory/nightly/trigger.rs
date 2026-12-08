@@ -44,6 +44,7 @@ pub(crate) fn wanted(db: &Connection, now_ms: i64) -> Result<Option<AutomationSp
         prompt: TASK.to_owned(),
         schedule: schedule(&notebook_zone(db)?, at),
         enabled: true,
+        check: None,
     }))
 }
 

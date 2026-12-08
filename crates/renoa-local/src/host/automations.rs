@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use super::{LocalHost, LocalHostError};
 
+mod check;
 mod control;
 mod cron;
 pub(crate) mod follow_up;
@@ -13,6 +14,9 @@ mod result_tool;
 mod results;
 mod retention;
 mod runs;
+pub use check::{
+    AutomationCheck, AutomationCheckStatus, CheckCommit, CheckEvaluation, CheckOutcome, DueCheck,
+};
 pub use control::{AutomationEnablement, AutomationRunRequest, HostAutomationControl};
 pub use results::AutomationResultSummary;
 mod schedule;
@@ -34,7 +38,7 @@ pub enum AutomationSchedule {
     },
     Cron {
         /// Five fields, "minute hour day-of-month month weekday"; runs at
-        /// least 5 minutes apart.
+        /// least 5 minutes apart (or 1 minute apart when gated by `check`).
         expression: String,
         /// The IANA timezone the expression's times are read in.
         timezone: String,
@@ -50,6 +54,8 @@ pub struct AutomationSpec {
     pub prompt: String,
     pub schedule: AutomationSchedule,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<AutomationCheck>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +265,18 @@ impl LocalHost {
         now_ms: i64,
         cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<AutomationRecord, LocalHostError> {
+        let requests_check = matches!(
+            &mutation,
+            AutomationMutation::Create { spec } | AutomationMutation::Update { spec, .. }
+                if spec.check.is_some()
+        );
+        if requests_check && self.config.code_mode.is_none() {
+            return Err(AutomationError::Invalid(
+                "checked automations require Code Mode (Monty worker) to be configured on this Host"
+                    .to_owned(),
+            )
+            .into());
+        }
         let database = self.config.database.clone();
         Ok(tokio::task::spawn_blocking(move || {
             store::mutate(
@@ -310,6 +328,48 @@ impl LocalHost {
             let record = store::get(&db, id)?;
             store::authorize(&db, actor, record.spec.agent_id)?;
             Ok::<_, AutomationError>(record)
+        })
+        .await??)
+    }
+
+    /// Reads one automation together with its live check status (if checked).
+    pub(super) async fn automation_with_check_status(
+        &self,
+        actor: AgentId,
+        id: Uuid,
+    ) -> Result<(AutomationRecord, Option<AutomationCheckStatus>), LocalHostError> {
+        let database = self.config.database.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            let mut db = super::catalog::open_verified(&database)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            let record = store::get(&tx, id)?;
+            store::authorize(&tx, actor, record.spec.agent_id)?;
+            let status = check::store::status(&tx, id)?;
+            Ok::<_, AutomationError>((record, status))
+        })
+        .await??)
+    }
+
+    /// Lists a bounded page of an agent's automations with live check status.
+    pub(super) async fn list_automations_with_check_status(
+        &self,
+        actor: AgentId,
+        agent: AgentId,
+        after: Option<Uuid>,
+    ) -> Result<Vec<(AutomationRecord, Option<AutomationCheckStatus>)>, LocalHostError> {
+        let database = self.config.database.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            let mut db = super::catalog::open_verified(&database)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            store::authorize(&tx, actor, agent)?;
+            let records = store::list(&tx, agent, after)?;
+            records
+                .into_iter()
+                .map(|record| {
+                    let status = check::store::status(&tx, record.id)?;
+                    Ok::<_, AutomationError>((record, status))
+                })
+                .collect::<Result<Vec<_>, _>>()
         })
         .await??)
     }

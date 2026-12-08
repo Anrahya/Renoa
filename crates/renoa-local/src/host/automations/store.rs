@@ -34,6 +34,7 @@ pub(in crate::host) fn initialize(tx: &Transaction<'_>) -> Result<(), catalog::H
     tx.execute_batch(super::retention::RUN_INDEXES)?;
     tx.execute_batch(super::retention::CONVERSATION_DELETIONS)?;
     super::follow_up::initialize(tx)?;
+    tx.execute_batch(catalog::automation_checks::CHECKS_TABLE)?;
     super::receipts::initialize(tx)
 }
 
@@ -72,7 +73,7 @@ pub(super) fn mutate(
             let old = get(&tx, id)?;
             actor.authorize(&tx, old.spec.agent_id)?;
             let record = updated_record(&old, expected_revision, spec, now_ms)?;
-            save(&tx, &record, false)?;
+            save_with_check(&tx, Some(&old), &record, false)?;
             record
         }
         AutomationMutation::SetEnabled {
@@ -85,7 +86,7 @@ pub(super) fn mutate(
             let mut spec = old.spec.clone();
             spec.enabled = enabled;
             let record = updated_record(&old, expected_revision, spec, now_ms)?;
-            save(&tx, &record, false)?;
+            save_with_check(&tx, Some(&old), &record, false)?;
             record
         }
         AutomationMutation::Delete {
@@ -152,10 +153,14 @@ pub(super) fn create(
     let record = AutomationRecord {
         id: operation,
         revision: 1,
-        next_due_ms: spec.schedule.first_due(now_ms, spec.enabled)?,
+        next_due_ms: spec.schedule.first_due_with_min_gap(
+            now_ms,
+            spec.enabled,
+            spec.min_cron_gap_minutes(),
+        )?,
         spec,
     };
-    save(tx, &record, true)?;
+    save_with_check(tx, None, &record, true)?;
     if let Some(session) = origin {
         tx.execute(
             "UPDATE host_automations SET origin_session_id=?2 WHERE id=?1",
@@ -172,7 +177,8 @@ pub(super) fn updated_record(
     now_ms: i64,
 ) -> Result<AutomationRecord, AutomationError> {
     revised(old, expected_revision, spec, now_ms, |spec| {
-        spec.schedule.first_due(now_ms, spec.enabled)
+        spec.schedule
+            .first_due_with_min_gap(now_ms, spec.enabled, spec.min_cron_gap_minutes())
     })
 }
 
@@ -184,7 +190,8 @@ pub(super) fn updated_trigger(
     now_ms: i64,
 ) -> Result<AutomationRecord, AutomationError> {
     revised(old, old.revision, spec, now_ms, |spec| {
-        spec.schedule.next_after(now_ms)
+        spec.schedule
+            .next_after_with_min_gap(now_ms, spec.min_cron_gap_minutes())
     })
 }
 
@@ -269,11 +276,39 @@ pub(in crate::host) fn insert_first_automation(
     let record = AutomationRecord {
         id,
         revision: 1,
-        next_due_ms: spec.schedule.first_due(now_ms, spec.enabled)?,
+        next_due_ms: spec.schedule.first_due_with_min_gap(
+            now_ms,
+            spec.enabled,
+            spec.min_cron_gap_minutes(),
+        )?,
         spec,
     };
-    save(transaction, &record, true)?;
+    save_with_check(transaction, None, &record, true)?;
     Ok(record)
+}
+
+pub(super) const RECORD_SELECT: &str = "SELECT a.id,a.agent_id,a.name,a.prompt,a.schedule_json,a.enabled,a.revision,a.next_due_ms,c.script,c.disarm_on_trigger FROM host_automations a LEFT JOIN host_automation_checks c ON c.automation_id=a.id";
+
+fn save_with_check(
+    tx: &rusqlite::Connection,
+    old: Option<&AutomationRecord>,
+    r: &AutomationRecord,
+    create: bool,
+) -> Result<(), AutomationError> {
+    save(tx, r, create)?;
+    super::check::store::sync_on_save(
+        tx,
+        old.and_then(|o| o.spec.check.as_ref()),
+        old.map(|o| o.spec.enabled),
+        r,
+    )
+}
+
+pub(super) fn update_row_only(
+    tx: &rusqlite::Connection,
+    r: &AutomationRecord,
+) -> Result<(), AutomationError> {
+    save(tx, r, false)
 }
 
 pub(super) fn save(
@@ -303,6 +338,23 @@ pub(super) fn save(
 }
 
 pub(super) fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRecord> {
+    let check = match (
+        row.get::<_, Option<String>>(8)?,
+        row.get::<_, Option<bool>>(9)?,
+    ) {
+        (Some(script), Some(disarm_on_trigger)) => Some(super::AutomationCheck {
+            script,
+            disarm_on_trigger,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                8,
+                rusqlite::types::Type::Text,
+                "host_automation_checks row has incomplete check columns".into(),
+            ));
+        }
+    };
     Ok(AutomationRecord {
         id: parse(row, 0)?,
         spec: AutomationSpec {
@@ -311,6 +363,7 @@ pub(super) fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationReco
             prompt: row.get(3)?,
             schedule: json_column(row, 4)?,
             enabled: row.get(5)?,
+            check,
         },
         revision: row.get(6)?,
         next_due_ms: row.get(7)?,
@@ -334,21 +387,37 @@ fn json_column<T: serde::de::DeserializeOwned>(
 /// One automation an agent or the owner may read and change: not deleted,
 /// and not a plugin's.
 pub(super) fn get(db: &Connection, id: Uuid) -> Result<AutomationRecord, AutomationError> {
-    db.query_row(&format!("SELECT id,agent_id,name,prompt,schedule_json,enabled,revision,next_due_ms FROM host_automations WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) AND id NOT IN ({PLUGIN_OWNED})"),[id.to_string()],record).optional()?.ok_or(AutomationError::NotFound)
+    db.query_row(
+        &format!(
+            "{RECORD_SELECT} WHERE a.id=?1 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=a.id) AND a.id NOT IN ({PLUGIN_OWNED})"
+        ),
+        [id.to_string()],
+        record,
+    )
+    .optional()?
+    .ok_or(AutomationError::NotFound)
 }
 /// Any stored automation, a plugin's included.
 pub(super) fn stored(
     db: &Connection,
     id: Uuid,
 ) -> Result<Option<AutomationRecord>, AutomationError> {
-    Ok(db.query_row("SELECT id,agent_id,name,prompt,schedule_json,enabled,revision,next_due_ms FROM host_automations WHERE id=?1",[id.to_string()],record).optional()?)
+    Ok(db
+        .query_row(
+            &format!("{RECORD_SELECT} WHERE a.id=?1"),
+            [id.to_string()],
+            record,
+        )
+        .optional()?)
 }
 pub(super) fn list(
     db: &Connection,
     agent: AgentId,
     after: Option<Uuid>,
 ) -> Result<Vec<AutomationRecord>, AutomationError> {
-    let mut query=db.prepare(&format!("SELECT id,agent_id,name,prompt,schedule_json,enabled,revision,next_due_ms FROM host_automations WHERE agent_id=?1 AND id>?2 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) AND id NOT IN ({PLUGIN_OWNED}) ORDER BY id LIMIT 20"))?;
+    let mut query = db.prepare(&format!(
+        "{RECORD_SELECT} WHERE a.agent_id=?1 AND a.id>?2 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=a.id) AND a.id NOT IN ({PLUGIN_OWNED}) ORDER BY a.id LIMIT 20"
+    ))?;
     Ok(query
         .query_map(
             params![

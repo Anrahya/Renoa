@@ -51,6 +51,7 @@ fn tool(name: &str) -> McpCatalogTool {
         input_schema: json!({"type": "object"}),
         model_input_schema: json!({"type": "object"}),
         output_schema: Some(json!({"type": "object"})),
+        read_only: false,
     }
 }
 
@@ -691,5 +692,165 @@ fn stdio_connection_binding_is_enforced_on_register_and_read() {
     assert!(
         store.resolve_agent_tools(&agent, &[reference]).is_err(),
         "resolve_agent_tools must reject tampered stdio_config_json"
+    );
+}
+
+#[test]
+fn read_only_tool_flag_persists_through_store_and_preserves_false_digest_shape() {
+    let (_directory, store) = store();
+    let agent = agent_id(9).to_string();
+    crate::test_agents::insert_agent(store.path(), &agent);
+    store
+        .register_direct_connection("gmail", "gmail-ro", ENDPOINT)
+        .expect("register connection");
+
+    let mut ro = tool("list_messages");
+    ro.read_only = true;
+    let mut rw = tool("send_message");
+    rw.read_only = false;
+
+    // `read_only: false` is skipped in serialization so pre-schema-59 digests stay stable.
+    assert!(
+        !serde_json::to_string(&rw)
+            .expect("serialize rw")
+            .contains("read_only")
+    );
+    assert!(
+        serde_json::to_string(&ro)
+            .expect("serialize ro")
+            .contains("\"read_only\":true")
+    );
+
+    let snap = McpCatalogSnapshot::from_adapter(
+        "gmail-ro",
+        AdapterCatalog {
+            endpoint: ENDPOINT.to_owned(),
+            protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
+            adapter_revision: MCP_ADAPTER_REVISION.to_owned(),
+            tools: vec![ro, rw],
+            rejected_tools: Vec::new(),
+        },
+    )
+    .expect("snapshot");
+    store.publish_catalog(&snap).expect("publish");
+    store
+        .enable_agent_connection(&agent, "gmail-ro")
+        .expect("enable");
+
+    let summaries = store.agent_tool_summaries(&agent).expect("summaries");
+    let list_summary = summaries
+        .iter()
+        .find(|s| s.name() == "list_messages")
+        .expect("list summary");
+    let send_summary = summaries
+        .iter()
+        .find(|s| s.name() == "send_message")
+        .expect("send summary");
+    assert!(list_summary.read_only());
+    assert!(!send_summary.read_only());
+
+    let refs = vec![
+        list_summary.reference().expect("list ref"),
+        send_summary.reference().expect("send ref"),
+    ];
+    let resolved = store.resolve_agent_tools(&agent, &refs).expect("resolve");
+    assert!(resolved[0].tool().read_only());
+    assert!(!resolved[1].tool().read_only());
+}
+
+#[tokio::test]
+async fn read_only_execute_tool_blocks_non_read_only_mcp_tools_before_dispatch() {
+    let (_directory, store) = store();
+    let agent = agent_id(10);
+    crate::test_agents::insert_agent(store.path(), &agent.to_string());
+    store
+        .register_direct_connection("gmail", "gmail-gate", ENDPOINT)
+        .expect("register connection");
+
+    let mut ro = tool("list_messages");
+    ro.read_only = true;
+    let rw = tool("send_message");
+    let snap = McpCatalogSnapshot::from_adapter(
+        "gmail-gate",
+        AdapterCatalog {
+            endpoint: ENDPOINT.to_owned(),
+            protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
+            adapter_revision: MCP_ADAPTER_REVISION.to_owned(),
+            tools: vec![ro, rw],
+            rejected_tools: Vec::new(),
+        },
+    )
+    .expect("snapshot");
+    let digest = snap.digest().to_owned();
+    store.publish_catalog(&snap).expect("publish");
+    store
+        .enable_agent_connection(&agent.to_string(), "gmail-gate")
+        .expect("enable");
+
+    let send_ref = super::McpToolReference::new("gmail-gate", &digest, "send_message")
+        .expect("send ref")
+        .to_string();
+    let list_ref = super::McpToolReference::new("gmail-gate", &digest, "list_messages")
+        .expect("list ref")
+        .to_string();
+
+    let authorizations =
+        super::McpAuthorizationResolver::new(&store, None, super::McpCredentialResolver::default());
+    let exec = super::read_only_execute_tool(
+        agent,
+        store,
+        None,
+        authorizations,
+        renoa_kernel::SessionId::from_uuid(uuid::Uuid::new_v4()),
+        None,
+    );
+
+    let send_output = renoa_agent::invoke_tool(
+        Some(exec.as_ref()),
+        renoa_agent::ToolCall {
+            id: "c1".to_owned(),
+            name: crate::capabilities::TOOL_EXECUTE.to_owned(),
+            arguments: json!({"reference": send_ref, "arguments": {}}),
+            thought_signature: None,
+            namespace: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+        None,
+    )
+    .await
+    .expect("invoke send");
+    assert!(send_output.is_error);
+    assert_eq!(
+        send_output
+            .details
+            .as_ref()
+            .and_then(|d| d.get("error"))
+            .and_then(|e| e.get("code")),
+        Some(&json!("permission_denied"))
+    );
+
+    let list_output = renoa_agent::invoke_tool(
+        Some(exec.as_ref()),
+        renoa_agent::ToolCall {
+            id: "c2".to_owned(),
+            name: crate::capabilities::TOOL_EXECUTE.to_owned(),
+            arguments: json!({"reference": list_ref, "arguments": {}}),
+            thought_signature: None,
+            namespace: None,
+        },
+        tokio_util::sync::CancellationToken::new(),
+        None,
+    )
+    .await
+    .expect("invoke list");
+    assert!(list_output.is_error);
+    // Passed the read-only gate and reached the missing adapter check (`unavailable`), NOT `permission_denied`.
+    assert_eq!(
+        list_output
+            .details
+            .as_ref()
+            .and_then(|d| d.get("error"))
+            .and_then(|e| e.get("code")),
+        Some(&json!("unavailable"))
     );
 }

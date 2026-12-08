@@ -214,6 +214,7 @@ fn spec(agent_id: AgentId) -> AutomationSpec {
         prompt: "scheduled digest".to_owned(),
         schedule: cron("0 */12 * * *", "UTC"),
         enabled: true,
+        check: None,
     }
 }
 async fn turn(session: &AgentSession, prompt: String, label: &str) -> String {
@@ -630,6 +631,7 @@ mod once;
 mod results;
 mod retention;
 
+mod checks;
 mod control;
 mod cron;
 mod deletion;

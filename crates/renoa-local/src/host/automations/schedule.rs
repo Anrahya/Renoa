@@ -1,7 +1,19 @@
-use super::{AutomationError, AutomationSchedule, AutomationSpec, cron::Cron};
+use super::{
+    AutomationError, AutomationSchedule, AutomationSpec,
+    check::MAX_CHECK_SCRIPT_BYTES,
+    cron::{Cron, MIN_CHECK_GAP_MINUTES, MIN_GAP_MINUTES},
+};
 use jiff::{Timestamp, tz::TimeZone};
 
 impl AutomationSpec {
+    pub(super) const fn min_cron_gap_minutes(&self) -> u32 {
+        if self.check.is_some() {
+            MIN_CHECK_GAP_MINUTES
+        } else {
+            MIN_GAP_MINUTES
+        }
+    }
+
     pub(super) fn validate(&self, now_ms: i64) -> Result<(), AutomationError> {
         if self.name.trim().is_empty()
             || self.name.len() > 512
@@ -12,14 +24,27 @@ impl AutomationSpec {
                 "name and standing task must be nonempty and bounded".to_owned(),
             ));
         }
-        self.schedule.next_after(now_ms)?;
+        if let Some(check) = &self.check
+            && (check.script.trim().is_empty() || check.script.len() > MAX_CHECK_SCRIPT_BYTES)
+        {
+            return Err(AutomationError::Invalid(format!(
+                "check script must be nonempty and at most {MAX_CHECK_SCRIPT_BYTES} bytes"
+            )));
+        }
+        self.schedule
+            .next_after_with_min_gap(now_ms, self.min_cron_gap_minutes())?;
         Ok(())
     }
 }
 
 impl AutomationSchedule {
-    pub(super) fn first_due(&self, now_ms: i64, enabled: bool) -> Result<i64, AutomationError> {
-        let due = self.next_after(now_ms)?;
+    pub(super) fn first_due_with_min_gap(
+        &self,
+        now_ms: i64,
+        enabled: bool,
+        min_gap_minutes: u32,
+    ) -> Result<i64, AutomationError> {
+        let due = self.next_after_with_min_gap(now_ms, min_gap_minutes)?;
         if enabled && matches!(self, Self::Once { .. }) && due <= now_ms {
             return Err(AutomationError::Invalid(
                 "one-time schedules must be in the future when armed".to_owned(),
@@ -54,6 +79,14 @@ impl AutomationSchedule {
     }
 
     pub(super) fn next_after(&self, now_ms: i64) -> Result<i64, AutomationError> {
+        self.next_after_with_min_gap(now_ms, MIN_GAP_MINUTES)
+    }
+
+    pub(super) fn next_after_with_min_gap(
+        &self,
+        now_ms: i64,
+        min_gap_minutes: u32,
+    ) -> Result<i64, AutomationError> {
         if now_ms < 0 {
             return Err(AutomationError::Invalid(
                 "time must follow the Unix epoch".to_owned(),
@@ -77,7 +110,7 @@ impl AutomationSchedule {
             Self::Cron {
                 expression,
                 timezone,
-            } => Ok(Cron::parse(expression)?
+            } => Ok(Cron::parse_with_min_gap(expression, min_gap_minutes)?
                 .next_after(&zone(timezone)?, Timestamp::from_millisecond(now_ms)?)?
                 .as_millisecond()),
         }

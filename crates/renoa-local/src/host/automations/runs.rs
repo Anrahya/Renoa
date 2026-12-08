@@ -39,6 +39,25 @@ pub(in crate::host) const SCHEDULER_TABLE: &str =
 /// A run that starts later than this after its due time tells the agent so.
 const LATE_NOTE_AFTER_MS: i64 = 5 * 60_000;
 
+pub(super) fn insert_checked_wake(
+    tx: &Connection,
+    r: &AutomationRecord,
+    id: Uuid,
+    due_ms: i64,
+    admitted_at: i64,
+    context: Option<&serde_json::Value>,
+) -> Result<(), AutomationError> {
+    let header = submission_header(r, Some(due_ms), admitted_at)?;
+    let full = match context {
+        Some(ctx) => {
+            let framed = super::check::eval::format_untrusted_context(ctx);
+            format!("{header}\n\n{framed}\n\n{}", r.spec.prompt)
+        }
+        None => format!("{header}\n\n{}", r.spec.prompt),
+    };
+    insert(tx, r, id, Some(due_ms), admitted_at, &full)
+}
+
 /// Admits a run of `r`. A scheduled run has the time it was `due`; a run
 /// requested with `run_now` has none and is due when admitted.
 pub(super) fn insert_run(
@@ -78,6 +97,15 @@ fn submission(
     due: Option<i64>,
     admitted_at: i64,
 ) -> Result<String, AutomationError> {
+    let header = submission_header(r, due, admitted_at)?;
+    Ok(format!("{header}\n\n{}", r.spec.prompt))
+}
+
+fn submission_header(
+    r: &AutomationRecord,
+    due: Option<i64>,
+    admitted_at: i64,
+) -> Result<String, AutomationError> {
     let name = &r.spec.name;
     let mut context = match due {
         None => format!("Requested run of \"{name}\"."),
@@ -90,7 +118,7 @@ fn submission(
     if late > LATE_NOTE_AFTER_MS {
         context = format!("{context} Started {} late.", duration(late));
     }
-    Ok(format!("({context})\n\n{}", r.spec.prompt))
+    Ok(format!("({context})"))
 }
 
 /// Maps a row selected with [`RUN_COLUMNS`]. A finished run has both a status
@@ -156,7 +184,7 @@ pub(super) fn next(
     }
     let retired = super::owned::converge(&tx, &prepared, now_ms)?;
     let due = tx
-        .prepare(&format!("SELECT id FROM host_automations WHERE enabled=1 AND next_due_ms<=?1 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) AND NOT (?2 AND id IN ({HOST_RUN})) ORDER BY next_due_ms,id"))?
+        .prepare(&format!("SELECT id FROM host_automations WHERE enabled=1 AND next_due_ms<=?1 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) AND NOT EXISTS(SELECT 1 FROM host_automation_checks WHERE automation_id=host_automations.id) AND NOT (?2 AND id IN ({HOST_RUN})) ORDER BY next_due_ms,id"))?
         .query_map(params![now_ms, plugin_running], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     // One automation whose row cannot be read or scheduled is left as it is
@@ -215,7 +243,7 @@ fn admit(
     now_ms: i64,
 ) -> Result<Option<(AutomationRun, Option<retention::Removed>)>, AutomationError> {
     let mut r = tx.query_row(
-        "SELECT id,agent_id,name,prompt,schedule_json,enabled,revision,next_due_ms FROM host_automations WHERE id=?1",
+        &format!("{} WHERE a.id=?1", store::RECORD_SELECT),
         [automation],
         store::record,
     )?;
@@ -371,7 +399,7 @@ fn close(
 }
 
 /// Ends an unfinished run and returns its automation.
-fn record(
+pub(super) fn record(
     db: &Connection,
     id: Uuid,
     status: RunStatus,

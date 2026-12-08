@@ -155,6 +155,29 @@ test("one tool schema cannot resolve references through another tool", () => {
   assert.equal("rejected" in second, true);
 });
 
+test("readOnlyHint true projects read_only while false or absent omits it", () => {
+  const schema: Tool["inputSchema"] = { type: "object", properties: {} };
+  const readOnly = inspectDiscoveredTool(
+    { name: "list_messages", inputSchema: schema, annotations: { readOnlyHint: true } },
+    0,
+  );
+  const mutating = inspectDiscoveredTool(
+    { name: "send_message", inputSchema: schema, annotations: { readOnlyHint: false } },
+    1,
+  );
+  const unlabeled = inspectDiscoveredTool({ name: "search", inputSchema: schema }, 2);
+
+  assert.equal("accepted" in readOnly, true);
+  assert.equal("accepted" in mutating, true);
+  assert.equal("accepted" in unlabeled, true);
+  if (!("accepted" in readOnly) || !("accepted" in mutating) || !("accepted" in unlabeled)) {
+    return;
+  }
+  assert.equal(readOnly.accepted.read_only, true);
+  assert.equal("read_only" in mutating.accepted, false);
+  assert.equal("read_only" in unlabeled.accepted, false);
+});
+
 function tool(inputSchema: Tool["inputSchema"]): Tool {
   return { name: "example", inputSchema };
 }

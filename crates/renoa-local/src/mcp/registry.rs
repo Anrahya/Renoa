@@ -99,6 +99,7 @@ pub(crate) struct McpToolSummary {
     pub(super) catalog_digest: String,
     pub(super) name: String,
     pub(super) description: String,
+    pub(super) read_only: bool,
 }
 
 impl McpToolSummary {
@@ -124,6 +125,10 @@ impl McpToolSummary {
 
     pub(crate) fn description(&self) -> &str {
         &self.description
+    }
+
+    pub(crate) const fn read_only(&self) -> bool {
+        self.read_only
     }
 }
 
@@ -317,6 +322,7 @@ mod tests {
             catalog_digest: "a".repeat(64),
             name: name.to_owned(),
             description: description.to_owned(),
+            read_only: false,
         }
     }
 }

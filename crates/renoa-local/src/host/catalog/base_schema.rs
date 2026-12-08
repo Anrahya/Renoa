@@ -103,6 +103,7 @@ pub(super) const SCHEMA: &str = "
         output_schema_json TEXT CHECK (
             output_schema_json IS NULL OR json_valid(output_schema_json)
         ),
+        read_only INTEGER NOT NULL DEFAULT 0 CHECK (read_only IN (0, 1)),
         PRIMARY KEY (connection_id, name)
     ) STRICT;
 

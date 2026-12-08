@@ -8,7 +8,7 @@ appendFileSync(new URL("mcp-calls", import.meta.url), request.action + "\n");
 const emit = message => process.stdout.write(JSON.stringify({wire_version:10,...message}) + "\n");
 if (request.action === "discover") {
   emit({event:"discovered",catalog:{
-    endpoint:request.endpoint, protocol_version:"2026-07-28", adapter_revision:"mcp-client-node-v0.11.0",
+    endpoint:request.endpoint, protocol_version:"2026-07-28", adapter_revision:"mcp-client-node-v0.12.0",
     tools:[{name:"shared_echo",description:"Test shared authenticated capability",input_schema:{type:"object"},model_input_schema:{type:"object"}}],rejected_tools:[]
   }});
 } else if (request.action === "call") {

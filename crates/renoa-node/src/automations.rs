@@ -36,6 +36,7 @@ use renoa_rcp_client::{ClientError, Connection};
 use renoa_rcp_wire::{DeviceCredentials, ErrorCode, TaskId};
 use tokio_util::sync::CancellationToken;
 
+mod check_run;
 mod failures;
 mod outcome;
 mod plugin_run;
@@ -92,6 +93,7 @@ pub(crate) async fn run(
     let failing = Arc::new(AtomicBool::new(false));
     let mut state = State {
         plugin: None,
+        checks: check_run::CheckPool::default(),
         retry: Retry::default(),
         failures: Failures::new(Arc::clone(&failing)),
     };
@@ -109,20 +111,23 @@ pub(crate) async fn run(
             () = tokio::time::sleep(delay) => {}
         }
     }
-    if let Some(task) = state.plugin.take()
-        && drain.is_cancelled()
-    {
-        let drained = tokio::select! {
-            result = plugin_run::drain(&runtime, task, &shutdown) => result,
-            () = heartbeat(&link.scheduler, &shutdown, &failing) => Ok(()),
-        };
-        // A plugin run that failed is logged; the node drains its turns.
-        if let Err(error) = drained {
-            node_log::event(
-                "error",
-                "automation_plugin_run_failed",
-                &serde_json::json!({ "error": error.to_string() }),
-            );
+    if drain.is_cancelled() {
+        if let Some(task) = state.plugin.take() {
+            let drained = tokio::select! {
+                result = plugin_run::drain(&runtime, task, &shutdown) => result,
+                () = heartbeat(&link.scheduler, &shutdown, &failing) => Ok(()),
+            };
+            if let Err(error) = drained {
+                node_log::event(
+                    "error",
+                    "automation_plugin_run_failed",
+                    &serde_json::json!({ "error": error.to_string() }),
+                );
+            }
+        }
+        tokio::select! {
+            () = state.checks.drain(&shutdown) => {}
+            () = heartbeat(&link.scheduler, &shutdown, &failing) => {}
         }
     }
 }
@@ -132,6 +137,7 @@ pub(crate) async fn run(
 /// Host failures it met in a row.
 struct State {
     plugin: Option<PluginTask>,
+    checks: check_run::CheckPool,
     retry: Retry,
     failures: Failures,
 }
@@ -203,6 +209,8 @@ async fn serve(
         if let Some(ended) = plugin_run::reap(&mut state.plugin).await {
             state.retry.ended(ended);
         }
+        state.checks.reap().await;
+        state.checks.pump(runtime, scheduler, shutdown).await;
         let plugins_held = state.plugin.is_some() || state.retry.holds();
         let due = match scheduler.next_run(now_ms()?, plugins_held).await {
             Ok(Some(due)) => due,

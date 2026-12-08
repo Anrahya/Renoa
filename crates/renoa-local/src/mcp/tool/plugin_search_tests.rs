@@ -48,6 +48,7 @@ async fn local_search_groups_many_mcp_tools_under_one_plugin_and_pages_nested_to
             input_schema: json!({"type":"object", "properties":{"value":{"type":"string"}}}),
             model_input_schema: json!({"type":"object", "properties":{"value":{"type":"string"}}}),
             output_schema: None,
+            read_only: index == 999,
         })
         .collect();
     let snapshot = McpCatalogSnapshot::from_adapter(
@@ -72,6 +73,7 @@ async fn local_search_groups_many_mcp_tools_under_one_plugin_and_pages_nested_to
     assert_eq!(local["items"][0]["catalog_tool_count"], 1_000);
     assert_eq!(local["items"][0]["credential_configured_connections"], 0);
     assert_eq!(local["tool_matches"][0]["name"], "tool_0999");
+    assert_eq!(local["tool_matches"][0]["read_only"], true);
     assert_eq!(
         local["tool_matches"][0]["input_schema"]["properties"]["value"]["type"],
         "string"
@@ -82,6 +84,7 @@ async fn local_search_groups_many_mcp_tools_under_one_plugin_and_pages_nested_to
     let exact = call(&search, json!({"references": [reference]})).await;
     assert_eq!(exact["tools"][0]["reference"], reference);
     assert_eq!(exact["tools"][0]["name"], "tool_0999");
+    assert_eq!(exact["tools"][0]["read_only"], true);
     assert_eq!(
         exact["tools"][0]["input_schema"],
         local["tool_matches"][0]["input_schema"]
@@ -99,6 +102,7 @@ async fn local_search_groups_many_mcp_tools_under_one_plugin_and_pages_nested_to
     assert_eq!(first["next_offset"], items.len());
     assert!(first.to_string().len() <= MAX_TOOL_OUTPUT_BYTES);
     assert!(!first.to_string().contains("input_schema"));
+    assert!(items[0].get("read_only").is_none());
     assert!(
         items[0]["reference"]
             .as_str()
@@ -192,6 +196,7 @@ async fn assert_visibility_and_stale_references(
                 input_schema: json!({"type":"object"}),
                 model_input_schema: json!({"type":"object"}),
                 output_schema: None,
+                read_only: false,
             }],
             rejected_tools: Vec::new(),
         },
@@ -257,6 +262,7 @@ async fn exact_search_returns_complete_large_schema_or_fails_without_truncation(
                     input_schema: schema.clone(),
                     model_input_schema: schema.clone(),
                     output_schema: None,
+                    read_only: false,
                 }],
                 rejected_tools: Vec::new(),
             },
@@ -432,6 +438,7 @@ fn fixture_tool(name: &str, input: Value, output: Option<Value>) -> McpCatalogTo
         input_schema: input.clone(),
         model_input_schema: input,
         output_schema: output,
+        read_only: false,
     }
 }
 

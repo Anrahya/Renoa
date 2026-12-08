@@ -156,6 +156,10 @@ pub(super) fn purge_deleted(
         "INSERT OR IGNORE INTO host_automation_conversation_deletions(automation_id) VALUES(?1)",
         [&id],
     )?;
+    let checks = tx.execute(
+        "DELETE FROM host_automation_checks WHERE automation_id=?1",
+        [&id],
+    )?;
     tx.execute(
         "UPDATE host_automations SET name='', prompt='' WHERE id=?1",
         [&id],
@@ -179,14 +183,14 @@ pub(super) fn purge_deleted(
             receipts += tx.execute(
                 &format!(
                     "UPDATE {table} SET request_json=json_object('sha256', ?2),
-                        result_json=json_set(result_json, '$.spec.name', '', '$.spec.prompt', '')
+                        result_json=json_remove(json_set(result_json, '$.spec.name', '', '$.spec.prompt', ''), '$.spec.check')
                      WHERE operation_id=?1"
                 ),
                 [operation, digest(&request)],
             )?;
         }
     }
-    if runs == 0 && receipts == 0 && marked == 0 && feed_items == 0 {
+    if runs == 0 && receipts == 0 && marked == 0 && feed_items == 0 && checks == 0 {
         return Ok(None);
     }
     Ok(Some(Removed {

@@ -124,6 +124,29 @@ impl MontyEvaluator {
     }
 
     async fn evaluate(&self, request: CodeStepRequest) -> Result<CodeStepOutput, EvaluationError> {
+        self.evaluate_inner(request, None).await
+    }
+
+    pub(crate) async fn evaluate_with_globals(
+        &self,
+        request: CodeStepRequest,
+        globals: &[(String, serde_json::Value)],
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<CodeStepOutput, CodeEvaluationError> {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(CodeEvaluationError::Infrastructure(
+                "Code Mode evaluation was cancelled".to_owned(),
+            )),
+            result = self.evaluate_inner(request, Some(globals)) => result.map_err(Into::into),
+        }
+    }
+
+    async fn evaluate_inner(
+        &self,
+        request: CodeStepRequest,
+        globals: Option<&[(String, serde_json::Value)]>,
+    ) -> Result<CodeStepOutput, EvaluationError> {
         let pool = self.pool().await.map_err(EvaluationError::Infrastructure)?;
         let repl = ReplConfig {
             script_name: "code_mode.py".to_owned(),
@@ -150,8 +173,15 @@ impl MontyEvaluator {
         let mut on_print = on_print_sync(|_, _| {});
         let event = match request.step {
             CodeStep::Start { source } => {
+                let mut inputs = NamedValues::new();
+                if let Some(globals) = globals {
+                    for (name, value) in globals {
+                        let object = from_json(value, 0).map_err(EvaluationError::User)?;
+                        inputs.push(name.clone(), object);
+                    }
+                }
                 checkout
-                    .feed(source, NamedValues::new(), Vec::new(), false, &mut on_print)
+                    .feed(source, inputs, Vec::new(), false, &mut on_print)
                     .await?
             }
             CodeStep::Resume { snapshot, results } => {
@@ -242,6 +272,23 @@ impl EffectAdapter for MontyEvaluator {
                 .into(),
             }
         })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CodeEvaluationError {
+    User(String),
+    Retryable,
+    Infrastructure(String),
+}
+
+impl From<EvaluationError> for CodeEvaluationError {
+    fn from(error: EvaluationError) -> Self {
+        match error {
+            EvaluationError::User(message) => Self::User(message),
+            EvaluationError::Retryable => Self::Retryable,
+            EvaluationError::Infrastructure(message) => Self::Infrastructure(message),
+        }
     }
 }
 

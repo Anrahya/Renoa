@@ -193,7 +193,7 @@ impl McpCatalogStore {
         validate_identity("agent", agent_id)?;
         let mut statement = connection.prepare(
             "SELECT connection.integration_id, binding.connection_id,
-                    catalog.catalog_digest, tool.name, tool.description
+                    catalog.catalog_digest, tool.name, tool.description, tool.read_only
              FROM host_agent_enabled_mcp_connections AS binding
              JOIN mcp_connections AS connection
                ON connection.connection_id = binding.connection_id
@@ -213,6 +213,7 @@ impl McpCatalogStore {
                     catalog_digest: row.get(2)?,
                     name: row.get(3)?,
                     description: row.get(4)?,
+                    read_only: row.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

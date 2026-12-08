@@ -63,7 +63,7 @@ const terminal = {
   catalog: {
     endpoint: "https://example.com/mcp",
     protocol_version: "2026-07-28",
-    adapter_revision: "mcp-client-node-v0.11.0",
+    adapter_revision: "mcp-client-node-v0.12.0",
     tools: [],
     rejected_tools: []
   }
@@ -106,7 +106,7 @@ const terminal = {
   catalog: {
     endpoint: "https://example.com/mcp",
     protocol_version: "2026-07-28",
-    adapter_revision: "mcp-client-node-v0.11.0",
+    adapter_revision: "mcp-client-node-v0.12.0",
     tools: [],
     rejected_tools: []
   }

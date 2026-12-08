@@ -105,6 +105,7 @@ impl LocalHost {
                     prompt: automation.prompt,
                     schedule: automation.schedule,
                     enabled: automation.enabled,
+                    check: None,
                 },
             )
         });

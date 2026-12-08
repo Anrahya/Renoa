@@ -473,8 +473,8 @@ fn insert_tool(
     transaction.execute(
         "INSERT INTO mcp_tools(
             connection_id, name, description, input_schema_json,
-            model_input_schema_json, output_schema_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            model_input_schema_json, output_schema_json, read_only
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             connection_id,
             tool.name.as_str(),
@@ -485,6 +485,7 @@ fn insert_tool(
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?,
+            tool.read_only,
         ],
     )?;
     Ok(())

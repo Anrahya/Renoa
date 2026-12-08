@@ -133,10 +133,11 @@ pub use uploads::{MAX_UPLOAD_BYTES, UPLOAD_PART_BYTES, UploadError, UploadStatus
 pub use workspace::{LocalWorkspace, LocalWorkspaceError};
 
 pub use host::automations::{
-    AutomationEnablement, AutomationError, AutomationMutation, AutomationRecord,
-    AutomationResultSummary, AutomationRun, AutomationRunRequest, AutomationSchedule,
-    AutomationScheduler, AutomationSpec, HostAutomationControl, PluginRun, RunLanding, RunOutcome,
-    RunResult, RunStatus, ScheduledRun,
+    AutomationCheck, AutomationCheckStatus, AutomationEnablement, AutomationError,
+    AutomationMutation, AutomationRecord, AutomationResultSummary, AutomationRun,
+    AutomationRunRequest, AutomationSchedule, AutomationScheduler, AutomationSpec, CheckCommit,
+    CheckEvaluation, CheckOutcome, DueCheck, HostAutomationControl, PluginRun, RunLanding,
+    RunOutcome, RunResult, RunStatus, ScheduledRun,
 };
 pub use host::feed::{
     FEED_PAGE, FeedAction, FeedAgent, FeedError, FeedItem, FeedKind, FeedPage, FeedSeen, FeedWake,

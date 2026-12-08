@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 use thiserror::Error;
 
 mod agents;
+pub(crate) mod automation_checks;
 mod automation_delivery;
 mod automation_outcomes;
 mod automation_rename;
@@ -25,6 +26,8 @@ mod run_retention;
 mod selection_migration;
 mod time_plugin;
 
+#[cfg(test)]
+pub(crate) use automation_checks::restore_schema_58;
 #[cfg(test)]
 pub(crate) use automation_delivery::restore_schema_34_automations;
 #[cfg(test)]
@@ -61,7 +64,7 @@ pub(crate) use run_retention::{restore_schema_38, restore_schema_39};
 #[cfg(test)]
 pub(crate) use time_plugin::restore_schema_40;
 
-const SCHEMA_VERSION: u32 = 58;
+const SCHEMA_VERSION: u32 = 59;
 pub(crate) use renoa_home::HOST_DATABASE_PATH as HOST_DATABASE;
 
 #[derive(Debug, Error)]
@@ -165,6 +168,11 @@ fn upgrade(
     if version < 38 {
         cron_schedules::adopt_cron_schedules(transaction)?;
     }
+    // Schema 59's check table comes before schema 40's purge, which deletes
+    // from `host_automation_checks` when purging deleted automations.
+    if version < 59 {
+        automation_checks::upgrade(transaction)?;
+    }
     let purged = if version < 40 {
         run_retention::bound_run_history(transaction)?
     } else {
@@ -241,7 +249,7 @@ fn initialize_connection(connection: &mut Connection) -> Result<(), HostCatalogE
             transaction.commit()?;
             Ok(())
         }
-        28..=57 => {
+        28..=58 => {
             let metadata = transaction.query_row(
                 "SELECT schema_version FROM host_metadata WHERE singleton = 1",
                 [],

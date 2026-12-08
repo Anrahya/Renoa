@@ -48,6 +48,7 @@ pub(crate) fn wanted(db: &Connection) -> Result<Option<(Uuid, AutomationSpec)>, 
                 at: instant(at)?.to_string(),
             },
             enabled: true,
+            check: None,
         },
     )))
 }

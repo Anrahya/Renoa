@@ -148,6 +148,7 @@ async fn ordinary_run(host: &LocalHost, agent: renoa_kernel::AgentId, at_ms: i64
                         timezone: "UTC".to_owned(),
                     },
                     enabled: false,
+                    check: None,
                 },
             },
             at_ms,

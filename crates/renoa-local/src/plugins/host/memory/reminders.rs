@@ -275,6 +275,7 @@ fn trigger(
             at: instant(at_ms)?.to_string(),
         },
         enabled: true,
+        check: None,
     };
     Ok((id(agent, &reminder), spec, reminder))
 }

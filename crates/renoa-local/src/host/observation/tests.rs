@@ -159,6 +159,7 @@ async fn projects_shared_inventory_and_automation_mutations_without_copying_secr
                         timezone: "Asia/Kolkata".to_owned(),
                     },
                     enabled: true,
+                    check: None,
                 },
             },
             1_789_000_000_000,

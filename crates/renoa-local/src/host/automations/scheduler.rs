@@ -8,7 +8,8 @@ use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 use super::{
-    AutomationRun, LocalHost, LocalHostError, RunOutcome, RunStatus, retention, runs, store,
+    AutomationRun, CheckCommit, CheckEvaluation, DueCheck, LocalHost, LocalHostError, RunOutcome,
+    RunStatus, check, retention, runs, store,
 };
 use crate::{
     host::{catalog, lease::ExecutionLease},
@@ -182,6 +183,49 @@ impl AutomationScheduler {
         })
         .await??;
         Ok(())
+    }
+
+    /// Selects the oldest due checked automation not already in flight.
+    ///
+    /// # Errors
+    /// Returns catalog and stored-data failures.
+    pub async fn next_due_check(
+        &self,
+        now_ms: i64,
+        in_flight: Vec<Uuid>,
+    ) -> Result<Option<DueCheck>, LocalHostError> {
+        let database = self.database.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            check::store::next_due_check(&database, now_ms, &in_flight)
+        })
+        .await??)
+    }
+
+    /// Evaluates one due check script on `host` outside any database transaction.
+    pub async fn evaluate_check(
+        &self,
+        host: &LocalHost,
+        due: DueCheck,
+        now_ms: i64,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> CheckEvaluation {
+        check::eval::evaluate(host, due, now_ms, cancellation).await
+    }
+
+    /// Atomically commits one completed [`CheckEvaluation`] to `host.sqlite3`.
+    ///
+    /// # Errors
+    /// Returns catalog and stored-data failures.
+    pub async fn commit_check(
+        &self,
+        evaluation: CheckEvaluation,
+        now_ms: i64,
+    ) -> Result<CheckCommit, LocalHostError> {
+        let database = self.database.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            check::store::commit_check(&database, &evaluation, now_ms)
+        })
+        .await??)
     }
 
     /// Records how an executed run ended, which ends it.

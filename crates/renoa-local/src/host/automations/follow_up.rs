@@ -235,6 +235,7 @@ fn save(
         prompt: request.note.clone(),
         schedule: AutomationSchedule::Once { at: at.to_string() },
         enabled: true,
+        check: None,
     };
     let record = store::create(&tx, actor, operation, spec, now_ms)?;
     tx.execute(
@@ -276,6 +277,7 @@ pub(crate) fn note_now(
         prompt: note.to_owned(),
         schedule: AutomationSchedule::Once { at: at.to_string() },
         enabled: true,
+        check: None,
     };
     let record = store::create(tx, actor, operation, spec, now_ms)?;
     tx.execute(
