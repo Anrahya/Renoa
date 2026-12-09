@@ -17,11 +17,11 @@ const FROZEN: [(&str, &str); 4] = [
     ),
     (
         APP_PRESET_ID,
-        "f2008bea4848986c0ea821e8cd6f4505370904dee21417825db8f68735a9be73",
+        "2f5eb0e5ed1f90aa246df7acb5c0adb42882071b06160fc2e1d1c5142e08559d",
     ),
     (
         ARCEE_PRESET_ID,
-        "6bc02c9e1151d06b4b53bb41e9155d0d2672084bcf086342b3af41aad30fb066",
+        "ddbf1c409a2c44f8d71ff4b2f13fbd3b34ea5bdaa10076a29432f67d3ed3e27c",
     ),
     (
         GENERAL_PRESET_ID,

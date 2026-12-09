@@ -10,15 +10,18 @@ use crate::ModelProvider;
 const MAX_PRESET_ID_BYTES: usize = 128;
 pub(crate) const MAX_NAME_BYTES: usize = 512;
 pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
+const MAX_JOB_BYTES_CAP: usize = 16 * 1024;
 pub(crate) const MAX_PURPOSE_BYTES: usize = 1024;
-/// Derived from `renoa.app.v7`'s compaction target minus max summary tokens,
+/// Derived from `renoa.app.v8`'s compaction target minus max summary tokens,
 /// less the fixed prompt blocks, 19 reference tool schemas (`~24 KiB` + framing),
-/// and 1,000 tokens reserved for `USER.md` and retained conversation tail.
+/// and 1,000 tokens reserved for `USER.md` and retained conversation tail,
+/// capped at 16 KiB so jobs stay compact and strictly below
+/// `MAX_INSTRUCTIONS_BYTES`.
 pub(crate) const MAX_JOB_BYTES: usize = derived_max_job_bytes();
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "compaction budget is ~90 KiB, far below u32::MAX"
+    reason = "compaction tail budget is ~288 KiB, far below u32::MAX"
 )]
 const fn derived_max_job_bytes() -> usize {
     let target = crate::presets::APP_COMPACTION_TARGET;
@@ -43,7 +46,12 @@ const fn derived_max_job_bytes() -> usize {
             + 1_228
             + 18)
         + 3_000; // 1,000-token reserve for USER.md and retained post-compaction turns
-    tail_budget_bytes - fixed_bytes
+    let available = tail_budget_bytes - fixed_bytes;
+    if available < MAX_JOB_BYTES_CAP {
+        available
+    } else {
+        MAX_JOB_BYTES_CAP
+    }
 }
 pub(crate) const MAX_CONNECTIONS: usize = 64;
 pub(crate) const MAX_CONNECTION_ID_BYTES: usize = 256;

@@ -565,8 +565,10 @@ async fn validation_rejects_untrusted_pairs_unknown_names_and_preset_mismatches(
         "renoa.app.v4",
         "renoa.app.v5",
         "renoa.app.v6",
+        "renoa.app.v7",
         "renoa.personal.arcee.v3",
         "renoa.personal.arcee.v4",
+        "renoa.personal.arcee.v5",
     ] {
         let request = AgentCreateRequest::from_preset(
             Uuid::new_v4(),

@@ -1,7 +1,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use super::{
-    AUTOMATIC_COMPACTION_BYTES, COMPACTION_TAIL_BYTES, MAX_OUTPUT_TOKENS,
+    AUTOMATIC_COMPACTION_BYTES, COMPACTION_TAIL_BYTES, MAX_CHECKPOINT_TOKENS, MAX_OUTPUT_TOKENS,
     REQUEST_DISPATCH_LIMIT_BYTES, compaction_limits, compaction_settings, effective_output_cap,
 };
 use crate::{AutomaticCompaction, ReasoningLevel, runtime::model_revision_for};
@@ -67,16 +67,54 @@ fn runtime_compaction_limits_bind_the_request_byte_budget() {
 #[test]
 fn host_output_cap_is_64k_and_preserves_400k_compaction_trigger() {
     assert_eq!(MAX_OUTPUT_TOKENS.get(), 65_536);
+    assert_eq!(MAX_CHECKPOINT_TOKENS, 32_768);
     let settings = compaction_settings(
         tokens(1_000_000),
         MAX_OUTPUT_TOKENS,
-        Some(policy(400_000, 40_000)),
+        Some(policy(400_000, 128_000)),
         None,
     )
     .expect("settings");
     assert_eq!(settings.reserved, 65_536 + 20_000);
     assert_eq!(settings.automatic_compaction.get(), 400_000);
-    assert_eq!(settings.target.get(), 40_000);
+    assert_eq!(settings.target.get(), 128_000);
+    assert_eq!(settings.max_summary.get(), 32_000);
+}
+
+#[test]
+fn large_target_caps_checkpoint_at_32k_while_smaller_windows_clamp_both() {
+    let large = compaction_settings(
+        tokens(1_000_000),
+        MAX_OUTPUT_TOKENS,
+        Some(policy(400_000, 200_000)),
+        None,
+    )
+    .expect("large target settings");
+    assert_eq!(large.max_summary.get(), 32_768);
+
+    // A 200k-context model clamps the 400k/128k policy to dispatch and 3/5 of dispatch.
+    let mid = compaction_settings(
+        tokens(200_000),
+        MAX_OUTPUT_TOKENS,
+        Some(policy(400_000, 128_000)),
+        None,
+    )
+    .expect("200k model settings");
+    assert_eq!(mid.automatic_compaction.get(), 200_000 - (65_536 + 8_192));
+    assert_eq!(mid.target.get(), mid.automatic_compaction.get() * 3 / 5);
+    assert_eq!(mid.max_summary.get(), mid.target.get() / 4);
+
+    // A large-context model with a smaller provider output cap never advertises
+    // a checkpoint summary budget above what it can output in one turn.
+    let capped_output = compaction_settings(
+        tokens(1_000_000),
+        NonZeroU32::new(16_384).expect("non-zero"),
+        Some(policy(400_000, 128_000)),
+        None,
+    )
+    .expect("capped output settings");
+    assert_eq!(capped_output.target.get(), 128_000);
+    assert_eq!(capped_output.max_summary.get(), 16_384);
 }
 
 #[test]

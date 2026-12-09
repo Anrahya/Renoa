@@ -69,6 +69,50 @@ fn plan_cuts_only_after_a_complete_tool_group_and_preserves_the_active_user() {
 }
 
 #[test]
+fn summary_prompt_states_the_configured_checkpoint_token_budget() {
+    let prior = OperationId::new();
+    let active = OperationId::new();
+    let limits = CompactionLimits::new(nz(400_000), 80_000, nz(128_000), nz(32_000))
+        .expect("valid compaction limits");
+    let custom_planner = CompactionPlanner::new(limits);
+
+    let automatic_input = context(
+        active,
+        vec![
+            (prior, Message::user_text("prior request")),
+            (prior, assistant_text("prior answer")),
+            (active, Message::user_text("active request")),
+        ],
+    );
+    let auto_plan = custom_planner
+        .plan(&automatic_input, None, "system", &[], &BudgetSizer)
+        .expect("automatic plan")
+        .expect("compactable");
+    let auto_prompt = serde_json::to_string(auto_plan.summary_request()).expect("encode");
+    assert!(
+        auto_prompt.contains("within 32000 tokens"),
+        "automatic compaction prompt must state the checkpoint budget: {auto_prompt}"
+    );
+
+    let explicit_input = context(
+        active,
+        vec![
+            (prior, Message::user_text("prior request")),
+            (prior, assistant_text("prior answer")),
+        ],
+    );
+    let explicit_plan = custom_planner
+        .plan_explicit(&explicit_input, None, &BudgetSizer)
+        .expect("explicit plan")
+        .expect("compactable");
+    let explicit_prompt = serde_json::to_string(explicit_plan.summary_request()).expect("encode");
+    assert!(
+        explicit_prompt.contains("within 32000 tokens"),
+        "explicit compaction prompt must state the checkpoint budget: {explicit_prompt}"
+    );
+}
+
+#[test]
 fn summary_input_does_not_expose_host_only_tool_details() {
     let prior = OperationId::new();
     let active = OperationId::new();

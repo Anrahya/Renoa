@@ -257,7 +257,8 @@ compacting, it also keeps the exact summary request, durable cut,
 and bounded attempt counters so restart cannot silently re-plan work already in
 flight.
 
-Loop binding revision 16 ends a turn on a tool result that carries a closing
+Loop binding revision 17 tells the compactor its exact checkpoint token budget
+in the summary prompt. Revision 16 ends a turn on a tool result that carries a closing
 message. Revision 15 adds the receipted prompt command and the
 `renoa.agent.receipted.v1` marker, and shows a finished marked operation as
 its receipt. Revision 14 gives a context summary its own model effect binding,

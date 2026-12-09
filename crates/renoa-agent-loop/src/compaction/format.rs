@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, io::Write};
+use std::{collections::VecDeque, fmt::Write as _, io::Write, num::NonZeroU64};
 
 use renoa_agent::{AssistantContent, ContentBlock, Message, ModelRequest, ToolResult};
 use serde::Serialize;
@@ -15,6 +15,7 @@ const TOOL_IMAGE_METADATA_LIMIT: usize = 16;
 pub(super) fn summary_request(
     previous: Option<&str>,
     entries: &[ContextEntry<'_>],
+    max_summary_tokens: NonZeroU64,
 ) -> Result<ModelRequest, CompactionPlanningError> {
     let mut input = String::new();
     if let Some(previous) = previous {
@@ -30,6 +31,11 @@ pub(super) fn summary_request(
         input.push('\n');
     }
     input.push_str("</transcript>\n\n");
+    let _ = writeln!(
+        input,
+        "Keep the entire checkpoint concise and within {max_summary_tokens} tokens; \
+         synthesize key facts instead of quoting transcripts verbatim.\n"
+    );
     input.push_str(
         "Return these exact non-empty Markdown headings:\n\
          ## Goal and user intent\n\
