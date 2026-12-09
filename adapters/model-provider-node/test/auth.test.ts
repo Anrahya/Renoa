@@ -13,6 +13,7 @@ const PROVIDERS = [
   { id: "opencode-go", label: "OpenCode Go" },
   { id: "deepseek", label: "DeepSeek" },
   { id: "qwen-token-plan-individual", label: "Qwen Token Plan Individual" },
+  { id: "meta", label: "Meta" },
 ] as const;
 
 for (const { id, label } of PROVIDERS) {

@@ -4,6 +4,7 @@ import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-work
 import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
 import { DEEPSEEK_MODELS } from "@earendil-works/pi-ai/providers/deepseek.models";
 import { GOOGLE_VERTEX_MODELS } from "@earendil-works/pi-ai/providers/google-vertex.models";
+import { META_MODELS } from "@earendil-works/pi-ai/providers/meta.models";
 import { OPENCODE_GO_MODELS } from "@earendil-works/pi-ai/providers/opencode-go.models";
 import { OPENROUTER_MODELS } from "@earendil-works/pi-ai/providers/openrouter.models";
 import { QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS } from "@earendil-works/pi-ai/providers/qwen-token-plan-individual.models";
@@ -19,6 +20,7 @@ import { ANTHROPIC_BASE_URL } from "./providers/anthropic.js";
 import { DEEPSEEK_BASE_URL } from "./providers/deepseek.js";
 import { OPENROUTER_BASE_URL } from "./providers/openrouter.js";
 import { VERTEX_TEMPLATE_BASE_URL } from "./providers/google-vertex.js";
+import { META_BASE_URL, MUSE_EMBER_1_1 } from "./providers/meta.js";
 import { QWEN_TOKEN_PLAN_INDIVIDUAL_BASE_URL } from "./providers/qwen-token-plan-individual.js";
 import { XAI_BASE_URL } from "./providers/xai.js";
 
@@ -58,7 +60,18 @@ const PINNED_CATALOGS: Readonly<Record<ProviderId, Readonly<Record<string, objec
   openrouter: OPENROUTER_MODELS,
   "google-vertex": GOOGLE_VERTEX_MODELS,
   "qwen-token-plan-individual": QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS,
+  meta: withEntry(META_MODELS, MUSE_EMBER_1_1),
 };
+
+/** Adds a Renoa-pinned entry until Pi's own catalog lists that model. */
+function withEntry(
+  catalog: Readonly<Record<string, object>>,
+  entry: { readonly id: string },
+): Readonly<Record<string, object>> {
+  return Object.values(catalog).some((model) => (model as { id?: unknown }).id === entry.id)
+    ? catalog
+    : { ...catalog, [`chat:${entry.id}`]: entry };
+}
 
 export function loadPinnedCatalog(provider: ProviderId): readonly CatalogEntry[] {
   const discovered = Object.values(PINNED_CATALOGS[provider])
@@ -225,6 +238,8 @@ function supportsApi(provider: ProviderId, api: unknown): api is Api {
       return api === "google-vertex";
     case "qwen-token-plan-individual":
       return api === "openai-completions";
+    case "meta":
+      return api === "openai-responses";
   }
 }
 
@@ -254,6 +269,9 @@ function trustedBaseUrl(
   }
   if (provider === "qwen-token-plan-individual") {
     return value === QWEN_TOKEN_PLAN_INDIVIDUAL_BASE_URL;
+  }
+  if (provider === "meta") {
+    return value === META_BASE_URL;
   }
   if (provider === "openrouter") {
     return typeof api === "string" && api in OPENROUTER_BASE_URL

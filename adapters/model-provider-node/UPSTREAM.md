@@ -96,3 +96,10 @@ Pi's `qwen-token-plan-individual` catalog (including `qwen4-max`) and
 `openai-completions` transport (at
 `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1`) are used as
 published.
+
+## Meta
+
+Pi's `meta` catalog and `openai-responses` transport (at
+`https://api.meta.ai/v1`) are used as published, with `muse-ember-1.1` pinned in
+`src/providers/meta.ts` until Pi lists it in `meta.json`. Renoa uses Meta Model
+API keys only (not Meta's Muse subscription OAuth).

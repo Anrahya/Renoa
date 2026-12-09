@@ -14,6 +14,7 @@ export const PROVIDER_IDS = [
   "openrouter",
   "google-vertex",
   "qwen-token-plan-individual",
+  "meta",
 ] as const;
 
 export type ProviderId = (typeof PROVIDER_IDS)[number];
@@ -211,6 +212,8 @@ export function providerDisplayName(provider: string): string {
       return "Google Vertex AI";
     case "qwen-token-plan-individual":
       return "Qwen Token Plan Individual";
+    case "meta":
+      return "Meta";
     default:
       return provider;
   }
