@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroU64};
 
 use renoa_agent::{AssistantContent, Message, ModelRequest, ToolSpec};
 
@@ -28,6 +28,7 @@ pub(super) fn select_plan(
         &cuts,
         limits.dispatch_limit_tokens().get(),
         byte_budget.map(|budget| budget.dispatch_limit_bytes().get()),
+        limits.max_summary_tokens(),
         sizer,
     )?
     else {
@@ -48,7 +49,12 @@ pub(super) fn select_plan(
     let summary_request = if selected == last_fitting {
         last_request
     } else {
-        summary_at(entries, checkpoint, cuts[selected])?
+        summary_at(
+            entries,
+            checkpoint,
+            cuts[selected],
+            limits.max_summary_tokens(),
+        )?
     };
     CompactionPlan::new(summary_request, entries[cuts[selected]].sequence()).map(Some)
 }
@@ -70,6 +76,7 @@ pub(super) fn select_explicit_plan(
         &cuts,
         limits.dispatch_limit_tokens().get(),
         byte_budget.map(|budget| budget.dispatch_limit_bytes().get()),
+        limits.max_summary_tokens(),
         sizer,
     )?
     else {
@@ -175,6 +182,7 @@ fn last_fitting_summary(
     cuts: &[usize],
     dispatch_limit_tokens: u64,
     dispatch_limit_bytes: Option<u64>,
+    max_summary_tokens: NonZeroU64,
     sizer: &dyn ContextSizer,
 ) -> Result<Option<(usize, ModelRequest)>, CompactionPlanningError> {
     let mut first_unknown = 0;
@@ -182,7 +190,7 @@ fn last_fitting_summary(
     let mut best = None;
     while first_unknown < first_oversized {
         let position = first_unknown + (first_oversized - first_unknown) / 2;
-        let request = summary_at(entries, checkpoint, cuts[position])?;
+        let request = summary_at(entries, checkpoint, cuts[position], max_summary_tokens)?;
         if request_fits(sizer, &request, dispatch_limit_tokens, dispatch_limit_bytes)? {
             best = Some((position, request));
             first_unknown = position + 1;
@@ -245,10 +253,12 @@ fn summary_at(
     entries: &[ContextEntry<'_>],
     checkpoint: Option<CompactionCheckpoint<'_>>,
     cut_index: usize,
+    max_summary_tokens: NonZeroU64,
 ) -> Result<ModelRequest, CompactionPlanningError> {
     summary_request(
         checkpoint.map(CompactionCheckpoint::summary),
         &entries[..=cut_index],
+        max_summary_tokens,
     )
 }
 

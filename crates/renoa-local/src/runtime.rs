@@ -385,7 +385,7 @@ pub(crate) fn context_binding(
     )?;
     let skill_revision = skill_context.map_or("none", |context| context.revision.as_str());
     let revision = format!(
-        "renoa.context.compaction.v2/context-{}/reserved-{}/automatic-{}/target-{}/summary-{}/bytes-{}-{}-{}/attempts-{}/skills-{}/receipts-{}",
+        "renoa.context.compaction.v3/context-{}/reserved-{}/automatic-{}/target-{}/summary-{}/bytes-{}-{}-{}/attempts-{}/skills-{}/receipts-{}",
         settings.context,
         settings.reserved,
         settings.automatic_compaction,

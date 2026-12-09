@@ -34,12 +34,12 @@ The first concrete coding preset is Renoa Alpha v1, specified in
 [`renoa-alpha-v1.md`](renoa-alpha-v1.md). Its stable creation preset identity is
 `renoa.coding.alpha.v3`. Alpha is one code-owned creation preset, not a special
 Host execution type. Arcee is the first personal-operator preset, with stable
-identity `renoa.personal.arcee.v5`; Telegram is only its first surface. A
+identity `renoa.personal.arcee.v6`; Telegram is only its first surface. A
 caller-defined agent uses the explicit creation schema; `renoa.general.v1` is an optional general template.
-`renoa.app.v7` seeds the everyday helpers people make in the Android app: plain-spoken
+`renoa.app.v8` seeds the everyday helpers people make in the Android app: plain-spoken
 instructions, its own `SOUL.md` from a neutral default, the person's `USER.md`, no
 workspace instructions, no native file or shell tools, and automatic compaction of its
-one chat at 400,000 input tokens down to 40,000; Host plugins such as Git,
+one chat at 400,000 input tokens down to 128,000 (allowing checkpoints up to 32,000 tokens); Host plugins such as Git,
 skills and agent management stay available, as for every agent. Every agent is
 one durable, provider-neutral `AgentDefinition`: identity and creation provenance,
 an optional preset id (the creation preset, or the preset a later
@@ -55,7 +55,7 @@ words of whoever made it, the owner or a parent agent: 1 to 1,024 bytes, not
 blank, with no control character but newline; an app shows it where a browser
 shows the instructions) and an optional `job` (job rules layered after
 `<purpose>` without replacing the preset base `instructions`: 1 to `MAX_JOB_BYTES`
-bytes derived from `renoa.app.v7`'s post-compaction tail budget, same plain-text
+bytes derived from `renoa.app.v8`'s post-compaction tail budget (capped at 16 KiB), same plain-text
 rules, and rejecting `</job` case-insensitively). An agent without either key omits it, so its stored
 creation request replays unchanged.
 
@@ -117,8 +117,9 @@ data.
 
 An Arcee agent's stored definition starts automatic compaction when the exact
 projected model input reaches 400,000 tokens. The provider's advertised context
-window remains unchanged. Compaction targets a 40,000-token rebuilt request
-containing the fixed instructions and tools, a bounded checkpoint, and the
+window remains unchanged. Compaction targets a 128,000-token rebuilt request
+containing the fixed instructions and tools, a bounded checkpoint (up to 32,000
+tokens), and the
 latest safe conversation tail. When no safe transcript cut can meet that
 target, the planner keeps the smallest safe tail and still respects the real
 provider limit. This stored policy follows the agent across surfaces and does
@@ -620,7 +621,7 @@ its stable operation receipt after restart without another provider lookup.
 uncertain requests in tab storage and retries their exact operation ID and fields.
 The Android app makes the same calls over its RCP connection
 ([`call_host`](rcp-json-ws-v0.md#call-the-host)). It creates from
-`renoa.app.v7` with a name and, when the owner wrote one, a purpose. It then
+`renoa.app.v8` with a name and, when the owner wrote one, a purpose. It then
 waits up to thirty seconds for a node to advertise the `agent:<id>` target, and
 succeeds once that agent's chat is open. Otherwise the owner reads that Renoa could
 not be reached, although the agent may exist; saving the same fields again repeats
@@ -1816,7 +1817,7 @@ The `renoa.agents` plugin exposes the canonical agent creation operation. The
 primary schema accepts a name, job rules (`instructions`, stored as `job` so the
 preset base stays intact), a purpose, exact machine tools,
 provider/model/reasoning defaults, behavior, documents, and existing connections.
-When `preset_id` is omitted, creation uses `renoa.app.v7`. Explicit behavior,
+When `preset_id` is omitted, creation uses `renoa.app.v8`. Explicit behavior,
 documents, model, and tools override template defaults; an explicit empty tool
 selection removes every template machine grant. Fresh sessions consume
 the stored model preference, while saved conversation selections remain separate.

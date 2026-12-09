@@ -5,7 +5,7 @@ use renoa_agent_loop::CompactionLimits;
 use crate::{AutomaticCompaction, BridgeModel, LocalRuntimeError};
 
 pub(crate) const MAX_OUTPUT_TOKENS: NonZeroU32 = NonZeroU32::new(65_536).unwrap();
-pub(crate) const MAX_CHECKPOINT_TOKENS: u64 = 16_384;
+pub(crate) const MAX_CHECKPOINT_TOKENS: u64 = 32_768;
 pub(crate) const MIN_CONTEXT_SAFETY_TOKENS: u64 = 8_192;
 pub(crate) const REQUEST_DISPATCH_LIMIT_BYTES: NonZeroU64 =
     NonZeroU64::new(20 * 1_024 * 1_024).unwrap();
@@ -129,8 +129,12 @@ pub(crate) fn compaction_settings(
             .and_then(NonZeroU64::new)
             .ok_or(LocalRuntimeError::ZeroCompactionTarget)?,
     };
-    let max_summary = NonZeroU64::new(MAX_CHECKPOINT_TOKENS.min(target.get() / 4))
-        .ok_or(LocalRuntimeError::ZeroCheckpointBudget)?;
+    let max_summary = NonZeroU64::new(
+        MAX_CHECKPOINT_TOKENS
+            .min(target.get() / 4)
+            .min(u64::from(max_output.get())),
+    )
+    .ok_or(LocalRuntimeError::ZeroCheckpointBudget)?;
     Ok(CompactionSettings {
         context,
         reserved,

@@ -593,10 +593,13 @@ error-string guessing in the harness. A provider rejection of the compactor
 request itself fails once instead of replaying a known-oversized request.
 
 `renoa-local` resolves context and provider output limits from Pi's selected
-model at startup. It requests at most 32,768 output tokens, reserves that cap
-plus the larger of 8,192 tokens or two percent of the context window, targets
-60 percent of the remaining dispatch budget after compaction, allows a
-checkpoint up to the smaller of 16,384 tokens or one quarter of that target,
+model at startup. It requests at most 65,536 output tokens (clamped so small
+context windows retain input headroom), reserves that cap
+plus the larger of 8,192 tokens or two percent of the context window, uses the
+agent's stored compaction policy when its trigger fits the dispatch budget (or
+otherwise targets 60 percent of the dispatch budget), allows a
+checkpoint up to the smallest of 32,768 tokens, one quarter of that target, and
+the effective output cap,
 and permits two summary attempts per checkpoint. Its deterministic estimator
 counts text and JSON at three UTF-8 bytes per token, adds message/tool framing,
 and assigns a bounded 4,096-token image estimate. These are host defaults, not

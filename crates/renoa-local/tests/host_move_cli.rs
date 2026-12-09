@@ -65,11 +65,11 @@ fn move_to_preset_moves_once_and_then_reports_no_change() {
         .expect("agent id")
         .to_owned();
 
-    let moved = json_of(&host(root, &["move-to-preset", &agent, "renoa.app.v7"]));
+    let moved = json_of(&host(root, &["move-to-preset", &agent, "renoa.app.v8"]));
     assert_eq!(moved["changed"], true);
     assert_eq!(moved["definition"]["id"], agent.as_str());
     assert_eq!(moved["definition"]["name"], "Renoa");
-    assert_eq!(moved["definition"]["preset_id"], "renoa.app.v7");
+    assert_eq!(moved["definition"]["preset_id"], "renoa.app.v8");
     assert!(
         root.join("data/agents")
             .join(&agent)
@@ -77,7 +77,7 @@ fn move_to_preset_moves_once_and_then_reports_no_change() {
             .is_file()
     );
 
-    let again = json_of(&host(root, &["move-to-preset", &agent, "renoa.app.v7"]));
+    let again = json_of(&host(root, &["move-to-preset", &agent, "renoa.app.v8"]));
     assert_eq!(again["changed"], false);
     assert_eq!(again["definition"], moved["definition"]);
 
@@ -88,7 +88,7 @@ fn move_to_preset_moves_once_and_then_reports_no_change() {
         "{}",
         String::from_utf8_lossy(&unknown.stderr)
     );
-    let malformed = host(root, &["move-to-preset", "not-an-agent", "renoa.app.v7"]);
+    let malformed = host(root, &["move-to-preset", "not-an-agent", "renoa.app.v8"]);
     assert!(!malformed.status.success());
 }
 
@@ -117,9 +117,9 @@ fn move_to_preset_keeps_custom_instructions_in_job() {
         .expect("agent id")
         .to_owned();
 
-    let moved = json_of(&host(root, &["move-to-preset", &agent, "renoa.app.v7"]));
+    let moved = json_of(&host(root, &["move-to-preset", &agent, "renoa.app.v8"]));
     assert_eq!(moved["changed"], true);
-    assert_eq!(moved["definition"]["preset_id"], "renoa.app.v7");
+    assert_eq!(moved["definition"]["preset_id"], "renoa.app.v8");
     assert_eq!(
         moved["definition"]["operational"]["job"],
         "Watch my calendar for clashes."

@@ -305,7 +305,7 @@ fn create_tool_error(error: crate::LocalHostError) -> ToolError {
 
 fn description() -> String {
     let mut description = String::from(
-        "Create, list, or rename durable agents on this Host. Create only when the user asks. Put the agent's job rules in instructions (layered on the preset base rather than replacing it), give a short name and a short plain purpose the owner will read, and select only the machine tools the job needs. Without preset_id, create uses renoa.app.v7; optionally select another preset:\n",
+        "Create, list, or rename durable agents on this Host. Create only when the user asks. Put the agent's job rules in instructions (layered on the preset base rather than replacing it), give a short name and a short plain purpose the owner will read, and select only the machine tools the job needs. Without preset_id, create uses renoa.app.v8; optionally select another preset:\n",
     );
     for preset in presets::catalog() {
         writeln!(description, "- {}: {}", preset.id(), preset.description())

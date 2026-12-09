@@ -19,11 +19,11 @@ use crate::{
 /// Renoa's built-in coding agent seed.
 pub(crate) const ALPHA_PRESET_ID: &str = "renoa.coding.alpha.v3";
 /// Renoa's personal operator agent seed.
-pub(crate) const ARCEE_PRESET_ID: &str = "renoa.personal.arcee.v5";
+pub(crate) const ARCEE_PRESET_ID: &str = "renoa.personal.arcee.v6";
 /// The seed general purpose agents can use.
 pub(crate) const GENERAL_PRESET_ID: &str = "renoa.general.v1";
 /// The seed for the everyday helpers people make in the app.
-pub(crate) const APP_PRESET_ID: &str = "renoa.app.v7";
+pub(crate) const APP_PRESET_ID: &str = "renoa.app.v8";
 
 const ALPHA_INSTRUCTIONS: &str = include_str!("../prompts/alpha-v1.md");
 const ARCEE_INSTRUCTIONS: &str = include_str!("../prompts/arcee-v1/system.md");
@@ -32,13 +32,14 @@ pub(crate) const APP_INSTRUCTIONS: &str = include_str!("../prompts/app-v1/system
 pub(crate) const APP_SOUL: &str = include_str!("../prompts/app-v1/SOUL.md");
 
 const ARCEE_COMPACTION_TRIGGER: u64 = 400_000;
-const ARCEE_COMPACTION_TARGET: u64 = 40_000;
+const ARCEE_COMPACTION_TARGET: u64 = 128_000;
 
 // An everyday helper's one long chat compacts at 400,000 tokens, down to its
-// summary and the newest messages within 40,000. A model whose dispatch limit
-// is lower compacts at that limit (see `runtime::compaction_settings`).
+// summary (up to 32,000 tokens) and the newest messages within 128,000. A model
+// whose dispatch limit is lower compacts at that limit (see
+// `runtime::compaction_settings`).
 const APP_COMPACTION_TRIGGER: u64 = 400_000;
-pub(crate) const APP_COMPACTION_TARGET: u64 = 40_000;
+pub(crate) const APP_COMPACTION_TARGET: u64 = 128_000;
 
 const ALPHA_CAPABILITY_BASELINE: &[BuiltInCapability] = &[
     BuiltInCapability::ReadFile,
@@ -255,13 +256,13 @@ const SHIPPED_SEED_INSTRUCTION_DIGESTS: &[&str] = &[
     "8af0eb9324f528a8976acf82216d120282f13783d40b2b075f3893ff03bd53cb",
     // renoa.app.v5
     "a181a4a31001f7a93a486ac91721970eed18df245cc767cebe37bd9bc3db3be6",
-    // renoa.app.v5 / v6 / v7
+    // renoa.app.v5 / v6 / v7 / v8
     "c66e52eb8a09c7b67ce904edb591ef3aed2300eaed8cb48635e9976e004a910c",
     // renoa.coding.alpha.v1 / v2 / v3
     "6dffe8edd7c94fcf6fb7bcda351714d671badda5533495f80251b4c68edb3194",
     // renoa.general.v1
     "55afe297f8f3a3c970d10ef4e66c0f7055978f530a6e89cc21082b560e443cb3",
-    // renoa.personal.arcee early / v1..v5
+    // renoa.personal.arcee early / v1..v6
     "ca712ba95fa0cb4c6401ceaa76e43f6f9e40c0884c9721240c13ac6b561ff4f1",
     "df6219cd051d000b131d3c6b1db4f7fd89d9474ff9a6f25cf6867f1ebc7c93b1",
     "fdd6add5d1f2f3a291eb4fd63a35254550fa2c2b8c5b1a5b3a6f691f24e70b72",

@@ -581,7 +581,7 @@ process.stdout.write(JSON.stringify({{event:"completed",response:{{content:[{{ty
         .automatic_compaction
         .expect("400K compaction set");
     assert_eq!(compaction.trigger_input_tokens.get(), 400_000);
-    assert_eq!(compaction.target_input_tokens.get(), 40_000);
+    assert_eq!(compaction.target_input_tokens.get(), 128_000);
 
     let child_ws = host.agent_workspace(child_id).await.expect("workspace");
     let resolved_child = host.resolve_definition(child_id).await.expect("resolve");
@@ -628,7 +628,7 @@ process.stdout.write(JSON.stringify({{event:"completed",response:{{content:[{{ty
     )
     .expect("compaction settings");
     assert_eq!(effective_compaction.automatic_compaction.get(), 400_000);
-    assert_eq!(effective_compaction.target.get(), 40_000);
+    assert_eq!(effective_compaction.target.get(), 128_000);
 
     let session = host
         .ensure_agent_session(child_id, &child_ws, Uuid::new_v4())
