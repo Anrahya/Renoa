@@ -254,7 +254,8 @@
         "deepseek",
         "openrouter",
         "google-vertex",
-        "qwen-token-plan-individual"
+        "qwen-token-plan-individual",
+        "meta"
       ],
       "type": "string"
     },

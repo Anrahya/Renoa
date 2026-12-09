@@ -11,6 +11,7 @@
     "auth:anthropic": "pnpm run build && node dist/src/auth-anthropic.js",
     "auth:deepseek": "pnpm run build && node dist/src/auth-deepseek.js",
     "auth:google-vertex": "pnpm run build && node dist/src/auth-google-vertex.js",
+    "auth:meta": "pnpm run build && node dist/src/auth-meta.js",
     "auth:opencode-go": "pnpm run build && node dist/src/auth-opencode-go.js",
     "auth:openrouter": "pnpm run build && node dist/src/auth-openrouter.js",
     "auth:qwen-token-plan-individual": "pnpm run build && node dist/src/auth-qwen-token-plan-individual.js",

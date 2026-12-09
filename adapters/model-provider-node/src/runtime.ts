@@ -225,6 +225,9 @@ function requireCredential(
   if (provider === "qwen-token-plan-individual" && credential.type !== "api_key") {
     throw new Error("Qwen Token Plan Individual requires an API key");
   }
+  if (provider === "meta" && credential.type !== "api_key") {
+    throw new Error("Meta requires an API key");
+  }
   return credential;
 }
 

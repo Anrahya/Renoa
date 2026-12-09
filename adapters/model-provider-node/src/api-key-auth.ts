@@ -13,7 +13,13 @@ import {
 /** Providers that authenticate with an API key piped on standard input. */
 export type ApiKeyProvider = Extract<
   ProviderId,
-  "anthropic" | "opencode-go" | "deepseek" | "openrouter" | "google-vertex" | "qwen-token-plan-individual"
+  | "anthropic"
+  | "opencode-go"
+  | "deepseek"
+  | "openrouter"
+  | "google-vertex"
+  | "qwen-token-plan-individual"
+  | "meta"
 >;
 
 /** Stores the API key read from standard input; the key is never printed. */

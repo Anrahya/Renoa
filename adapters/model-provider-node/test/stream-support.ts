@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 
 import type { Credential } from "../src/credentials.js";
-import type { ProviderId, WireModelRequest, WireStreamRecord } from "../src/contract.js";
+import type { ProviderId, ReasoningLevel, WireModelRequest, WireStreamRecord } from "../src/contract.js";
 import { ProviderFailure } from "../src/errors.js";
 import { loadRuntime } from "../src/runtime.js";
 import { streamModel } from "../src/stream.js";
@@ -21,7 +21,7 @@ export interface StreamOptions {
   baseUrl: string;
   credential: Credential;
   provider?: ProviderId;
-  reasoningLevel?: "off" | "low" | "medium" | "high" | "xhigh" | "max";
+  reasoningLevel?: ReasoningLevel;
   maxOutputTokens?: number;
   clock?: ManualClock;
   signal?: AbortSignal;

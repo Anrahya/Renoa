@@ -22,6 +22,8 @@ pub enum ModelProvider {
     GoogleVertex,
     #[serde(rename = "qwen-token-plan-individual")]
     QwenTokenPlanIndividual,
+    #[serde(rename = "meta")]
+    Meta,
 }
 
 impl ModelProvider {
@@ -35,6 +37,7 @@ impl ModelProvider {
             "openrouter" => Some(Self::OpenRouter),
             "google-vertex" => Some(Self::GoogleVertex),
             "qwen-token-plan-individual" => Some(Self::QwenTokenPlanIndividual),
+            "meta" => Some(Self::Meta),
             _ => None,
         }
     }
@@ -49,6 +52,7 @@ impl ModelProvider {
             Self::OpenRouter => "openrouter",
             Self::GoogleVertex => "google-vertex",
             Self::QwenTokenPlanIndividual => "qwen-token-plan-individual",
+            Self::Meta => "meta",
         }
     }
 
@@ -62,6 +66,7 @@ impl ModelProvider {
             Self::OpenRouter => "OpenRouter",
             Self::GoogleVertex => "Google Vertex AI",
             Self::QwenTokenPlanIndividual => "Qwen Token Plan Individual",
+            Self::Meta => "Meta",
         }
     }
 }
@@ -285,6 +290,7 @@ mod tests {
             ModelProvider::OpenRouter,
             ModelProvider::GoogleVertex,
             ModelProvider::QwenTokenPlanIndividual,
+            ModelProvider::Meta,
         ] {
             // A new variant must be added to this list: the match is exhaustive.
             match provider {
@@ -294,7 +300,8 @@ mod tests {
                 | ModelProvider::DeepSeek
                 | ModelProvider::OpenRouter
                 | ModelProvider::GoogleVertex
-                | ModelProvider::QwenTokenPlanIndividual => {}
+                | ModelProvider::QwenTokenPlanIndividual
+                | ModelProvider::Meta => {}
             }
             assert_eq!(ModelProvider::from_id(provider.as_str()), Some(provider));
             assert_eq!(
@@ -329,6 +336,8 @@ mod tests {
             ModelProvider::QwenTokenPlanIndividual.name(),
             "Qwen Token Plan Individual"
         );
+        assert_eq!(ModelProvider::from_id("meta"), Some(ModelProvider::Meta));
+        assert_eq!(ModelProvider::Meta.name(), "Meta");
         assert_eq!(ModelProvider::from_id("mistral"), None);
     }
 }
