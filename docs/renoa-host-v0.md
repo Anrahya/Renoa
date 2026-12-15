@@ -1007,8 +1007,8 @@ machine tools for a child; it exposes no operation to grant tools to its caller.
 owner operations. Their revision-checked receipts remain independent of the
 original creation receipt. Active operations retain their frozen grants.
 
-Eight compiled Host plugins use the same discovery and management boundary as
-external plugins. Seven contribute tools, invoked through the same exact-schema
+Nine compiled Host plugins use the same discovery and management boundary as
+external plugins. Eight contribute tools, invoked through the same exact-schema
 lookup as external MCP tools; `renoa.time` contributes context to each message,
 and `renoa.memory` also contributes the person's `MIND.md` to the system prompt:
 
@@ -1022,6 +1022,7 @@ and `renoa.memory` also contributes the person's `MIND.md` to the system prompt:
 | `renoa.time` | Show the current time and the time since the previous message |
 | `renoa.memory` | Note, recall and zoom into the speaking person's shared notebook; show their `MIND.md` |
 | `renoa.owner` | Ask or notify the owner through the feed, share workspace files, and publish static site snapshots |
+| `renoa.upstox` | Read-only Indian market quotes, candles, instrument search, IPOs, news, option chains, and exchange status via Upstox |
 
 These plugins start enabled, except that an agent created from the Alpha preset
 starts with `renoa.time` off; document tools exist only for definitions that enable
@@ -1665,7 +1666,7 @@ explicit reset instruction. The canonical agent definition replaces the earlier
 profile and bot records rather than reading both shapes. Ordinary startup never
 deletes broad filesystem state.
 
-Catalogs at the canonical database path with schema 28–31 upgrade to schema 57
+Catalogs at the canonical database path with schema 28–31 upgrade to schema 60
 by retaining exact machine grants, removing former Host and plugin protocol
 tool selections (including the `routine_manage` and `routine_results` names),
 dropping the retired GitHub review tables, renaming routines to automations,
@@ -1704,7 +1705,10 @@ empty, every catalog below schema 55 gains the published static site
 snapshots table (`host_sites`), empty, and every catalog below schema 56 gains
 the supervised live apps table (`host_apps`), empty, and every catalog below
 schema 57 lets MCP integrations and package MCP servers keep a stdio launch
-(`direct_stdio`, `transport = 'stdio'`). Live selections
+(`direct_stdio`, `transport = 'stdio'`), every catalog below schema 58 gains
+the library tables, every catalog below schema 59 gains automation check gates,
+and every catalog below schema 60 admits `renoa.upstox` in its compiled-plugin
+tables while keeping stored activations, settings, triggers, and reminders. Live selections
 and creation, rename, and selection receipt results advance one revision when
 their grants change. Agent identities and
 operational definitions stay intact; Host plugins use their activation state.

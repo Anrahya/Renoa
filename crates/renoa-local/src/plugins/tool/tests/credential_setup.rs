@@ -439,6 +439,10 @@ impl AgentEventSink for CredentialSubmitter {
 }
 
 async fn submit_encrypted(http: &reqwest::Client, update: &Value) {
+    submit_encrypted_value(http, update, "browser-secret").await;
+}
+
+async fn submit_encrypted_value(http: &reqwest::Client, update: &Value, secret_value: &str) {
     let setup = Url::parse(
         update["setup_url"]
             .as_str()
@@ -465,11 +469,15 @@ async fn submit_encrypted(http: &reqwest::Client, update: &Value) {
             "schema_version": 1,
             "issuer": issuer,
             "client_id": "browser-client",
-            "client_secret": "browser-secret"
+            "client_secret": secret_value
         }))
         .expect("encode OAuth client")
     } else {
-        br#"{"schema_version":1,"value":"browser-secret"}"#.to_vec()
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "value": secret_value
+        }))
+        .expect("encode API token")
     };
     LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).expect("valid setup key"))
         .seal_in_place_append_tag(
@@ -647,6 +655,246 @@ fn hex(bytes: &[u8]) -> String {
         encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     encoded
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn upstox_token_rotation_replaces_existing_secret_only_after_submission() {
+    struct CaptureSink {
+        updates: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl AgentEventSink for CaptureSink {
+        fn emit(&self, event: AgentEvent) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                let AgentEvent::ToolExecutionUpdate { update, .. } = event else {
+                    return;
+                };
+                let [ContentBlock::Text { text }] = update.content.as_slice() else {
+                    return;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(text) else {
+                    return;
+                };
+                if value["status"] == "credential_required" {
+                    self.updates.lock().expect("lock").push(value);
+                }
+            })
+        }
+    }
+
+    let directory = tempdir().expect("tempdir");
+    let relay = CredentialRelayServer::start(&directory).await;
+    let database = directory.path().join("host.sqlite3");
+    catalog::initialize(&database).expect("init catalog");
+    let agent = test_agent_id(1);
+    crate::test_agents::insert_agent(&database, &agent.to_string());
+    let mcp = McpCatalogStore::open(database.clone()).expect("open mcp");
+    let manager = plugin_manager(&directory, &relay, &mcp, directory.path().join("unused"));
+    let _runner = manager.setups().attach();
+    let (session, command) = (SessionId::new(), CommandId::new());
+    let tool = ManageTool::for_session(
+        agent,
+        manager.clone(),
+        directory.path().to_path_buf(),
+        session,
+        Some(command),
+    );
+    let http = reqwest::Client::new();
+    let auth = crate::mcp::McpConnectionAuth::SecretServiceBearer {
+        credential_id: crate::plugins::host::upstox::CREDENTIAL_ID.to_owned(),
+    };
+
+    // 1. Initial configure `{}` emits setup link and stores initial token once submitted.
+    let sink = CaptureSink {
+        updates: std::sync::Mutex::default(),
+    };
+    let init_args = json!({
+        "action": "configure_plugin",
+        "plugin_id": "renoa.upstox",
+        "settings": {}
+    });
+    let init_res = invoke_tool(
+        Some(&tool),
+        ToolCall {
+            id: "upstox-init".to_owned(),
+            name: TOOL_NAME.to_owned(),
+            arguments: init_args.clone(),
+            thought_signature: None,
+            namespace: None,
+        },
+        CancellationToken::new(),
+        Some(&sink),
+    )
+    .await
+    .expect("init call");
+    assert_waiting(&init_res);
+    let first_prompt = sink
+        .updates
+        .lock()
+        .expect("lock")
+        .pop()
+        .expect("initial setup link");
+    assert_eq!(
+        first_prompt["credential"],
+        crate::plugins::host::upstox::CREDENTIAL_ID
+    );
+    submit_encrypted_value(&http, &first_prompt, "old-upstox-token").await;
+    let init_op = crate::mcp::oauth_operation_id(session, Some(command), "upstox-init");
+    let finished = crate::plugins::replay_manage_call(
+        &manager,
+        agent,
+        directory.path(),
+        &init_args,
+        &init_op,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("finish initial setup");
+    assert!(finished.contains("renoa.upstox"), "{finished}");
+    let resolved = manager
+        .authorizations()
+        .resolve(
+            "renoa.upstox",
+            "https://api.upstox.com",
+            &auth,
+            "resolve-1",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("resolve")
+        .expect("header");
+    assert_eq!(resolved.secret(), "old-upstox-token");
+
+    // 2. Normal `{}` configure in a fresh operation is idempotent (no new prompt).
+    let noop = invoke_tool(
+        Some(&tool),
+        ToolCall {
+            id: "upstox-noop".to_owned(),
+            name: TOOL_NAME.to_owned(),
+            arguments: init_args.clone(),
+            thought_signature: None,
+            namespace: None,
+        },
+        CancellationToken::new(),
+        Some(&sink),
+    )
+    .await
+    .expect("noop call");
+    assert!(!noop.is_error, "{noop:?}");
+    assert!(sink.updates.lock().expect("lock").is_empty());
+
+    // 3. Explicit rotation `{"replace_token": true}` opens a new setup prompt WITHOUT
+    //    discarding the old token until the replacement is submitted.
+    let rotate_args = json!({
+        "action": "configure_plugin",
+        "plugin_id": "renoa.upstox",
+        "settings": {"replace_token": true}
+    });
+    let rotate_res = invoke_tool(
+        Some(&tool),
+        ToolCall {
+            id: "upstox-rotate".to_owned(),
+            name: TOOL_NAME.to_owned(),
+            arguments: rotate_args.clone(),
+            thought_signature: None,
+            namespace: None,
+        },
+        CancellationToken::new(),
+        Some(&sink),
+    )
+    .await
+    .expect("rotate call");
+    assert_waiting(&rotate_res);
+    let rotate_prompt = sink
+        .updates
+        .lock()
+        .expect("lock")
+        .pop()
+        .expect("rotation setup link");
+
+    // Old token must still be intact before submission!
+    let still_old = manager
+        .authorizations()
+        .resolve(
+            "renoa.upstox",
+            "https://api.upstox.com",
+            &auth,
+            "resolve-mid",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("resolve mid")
+        .expect("header mid");
+    assert_eq!(still_old.secret(), "old-upstox-token");
+
+    // Submitting replacement completes rotation and updates the stored token.
+    submit_encrypted_value(&http, &rotate_prompt, "new-upstox-token").await;
+    let rotate_op = crate::mcp::oauth_operation_id(session, Some(command), "upstox-rotate");
+    let rotated = crate::plugins::replay_manage_call(
+        &manager,
+        agent,
+        directory.path(),
+        &rotate_args,
+        &rotate_op,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("finish rotation");
+    assert!(rotated.contains("renoa.upstox"), "{rotated}");
+    let updated = manager
+        .authorizations()
+        .resolve(
+            "renoa.upstox",
+            "https://api.upstox.com",
+            &auth,
+            "resolve-2",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("resolve updated")
+        .expect("header updated");
+    assert_eq!(updated.secret(), "new-upstox-token");
+
+    // 4. Exact replay of completed rotation operation is idempotent (no new prompt).
+    let replay_res = invoke_tool(
+        Some(&tool),
+        ToolCall {
+            id: "upstox-rotate".to_owned(),
+            name: TOOL_NAME.to_owned(),
+            arguments: rotate_args,
+            thought_signature: None,
+            namespace: None,
+        },
+        CancellationToken::new(),
+        Some(&sink),
+    )
+    .await
+    .expect("replay call");
+    assert!(!replay_res.is_error, "{replay_res:?}");
+    assert!(sink.updates.lock().expect("lock").is_empty());
+
+    // 5. Reusing the same rotation operation ID with `{}` fails with conflict.
+    let conflict_res = invoke_tool(
+        Some(&tool),
+        ToolCall {
+            id: "upstox-rotate".to_owned(),
+            name: TOOL_NAME.to_owned(),
+            arguments: init_args,
+            thought_signature: None,
+            namespace: None,
+        },
+        CancellationToken::new(),
+        Some(&sink),
+    )
+    .await
+    .expect("conflict call");
+    assert!(
+        conflict_res.is_error,
+        "reused operation with different fields must fail"
+    );
+
+    relay.stop().await;
 }
 
 #[cfg(unix)]

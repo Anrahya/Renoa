@@ -153,6 +153,26 @@ impl McpAuthorizationResolver {
             .await
     }
 
+    /// Prompts through the credential setup relay to replace an existing
+    /// stored credential without discarding the old value until the
+    /// replacement is stored.
+    pub(crate) async fn replace_credentials(
+        &self,
+        reference: &McpConnectionAuth,
+        operation_id: &str,
+        updates: Option<&ToolUpdates>,
+        cancellation: CancellationToken,
+    ) -> Result<(), McpHostError> {
+        let Some(setup) = &self.credential_setup else {
+            return Err(McpHostError::Invalid(
+                "interactive credential rotation requires the Host credential setup relay; update the stored secret in your local keyring directly".to_owned(),
+            ));
+        };
+        setup
+            .replace(reference, operation_id, updates, cancellation)
+            .await
+    }
+
     pub(crate) async fn automatic_oauth(
         &self,
         connection_id: &str,

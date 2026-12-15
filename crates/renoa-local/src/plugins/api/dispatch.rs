@@ -206,17 +206,56 @@ impl PluginManager {
                     crate::plugins::host::HostPluginId::parse(&plugin_id).ok_or_else(|| {
                         PluginError::Invalid(format!("{plugin_id} is not a compiled Host plugin"))
                     })?;
+                let value = serde_json::Value::Object(settings);
                 let database = self.mcp_catalog().path().to_path_buf();
                 let agent = *agent_id;
                 let operation = invocation.operation_id.to_owned();
+                if plugin == crate::plugins::host::HostPluginId::Upstox {
+                    let parsed =
+                        crate::plugins::host::upstox::UpstoxSettings::validate(value.clone())?;
+                    let preflight_db = database.clone();
+                    let preflight_val = value.clone();
+                    let preflight_op = operation.clone();
+                    if let Some(replayed) = tokio::task::spawn_blocking(move || {
+                        crate::plugins::host::settings::preflight_configure(
+                            &preflight_db,
+                            agent,
+                            plugin,
+                            preflight_val,
+                            &preflight_op,
+                        )
+                    })
+                    .await??
+                    {
+                        return Ok(PluginOutcome::HostSettings(replayed));
+                    }
+                    let auth = crate::mcp::McpConnectionAuth::SecretServiceBearer {
+                        credential_id: crate::plugins::host::upstox::CREDENTIAL_ID.to_owned(),
+                    };
+                    if parsed.replace_token {
+                        self.authorizations()
+                            .replace_credentials(
+                                &auth,
+                                invocation.operation_id,
+                                invocation.updates,
+                                invocation.cancellation.clone(),
+                            )
+                            .await?;
+                    } else {
+                        self.authorizations()
+                            .ensure_credentials(
+                                &auth,
+                                invocation.operation_id,
+                                invocation.updates,
+                                invocation.cancellation.clone(),
+                            )
+                            .await?;
+                    }
+                }
                 Ok(PluginOutcome::HostSettings(
                     tokio::task::spawn_blocking(move || {
                         crate::plugins::host::settings::configure(
-                            &database,
-                            agent,
-                            plugin,
-                            serde_json::Value::Object(settings),
-                            &operation,
+                            &database, agent, plugin, value, &operation,
                         )
                     })
                     .await??,

@@ -136,6 +136,7 @@ fn contribution(
         | HostPluginId::Documents
         | HostPluginId::Skills
         | HostPluginId::Git
-        | HostPluginId::Owner => Ok(None),
+        | HostPluginId::Owner
+        | HostPluginId::Upstox => Ok(None),
     }
 }

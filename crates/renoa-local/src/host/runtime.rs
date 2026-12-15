@@ -289,6 +289,14 @@ fn protocol_bindings_with_commands(
         session_id,
         command_id,
     ));
+    controls.extend(crate::plugins::host::upstox::bindings(
+        crate::plugins::host::upstox::UpstoxTurn::production(
+            host.home.path(),
+            session_id,
+            command_id,
+            host.mcp_authorizations.clone(),
+        ),
+    ));
     controls.extend(git);
     let plugins = Arc::new(
         crate::plugins::host::HostPlugins::new(host.database.clone(), agent, controls)

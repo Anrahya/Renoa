@@ -217,7 +217,8 @@ fn contribution(
         | HostPluginId::Skills
         | HostPluginId::Git
         | HostPluginId::Time
-        | HostPluginId::Owner => Ok(None),
+        | HostPluginId::Owner
+        | HostPluginId::Upstox => Ok(None),
     }
 }
 
@@ -234,7 +235,8 @@ const fn budget(plugin: HostPluginId) -> usize {
         | HostPluginId::Skills
         | HostPluginId::Git
         | HostPluginId::Time
-        | HostPluginId::Owner => 0,
+        | HostPluginId::Owner
+        | HostPluginId::Upstox => 0,
     }
 }
 

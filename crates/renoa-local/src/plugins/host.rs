@@ -22,6 +22,7 @@ pub(crate) mod settings;
 pub(crate) mod state;
 pub(crate) mod time;
 pub(crate) mod triggers;
+pub(crate) mod upstox;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum HostPluginId {
@@ -33,10 +34,11 @@ pub(crate) enum HostPluginId {
     Time,
     Memory,
     Owner,
+    Upstox,
 }
 
 impl HostPluginId {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Agents,
         Self::Automations,
         Self::Documents,
@@ -45,6 +47,7 @@ impl HostPluginId {
         Self::Time,
         Self::Memory,
         Self::Owner,
+        Self::Upstox,
     ];
     pub(crate) const fn id(self) -> &'static str {
         match self {
@@ -56,6 +59,7 @@ impl HostPluginId {
             Self::Time => time::PLUGIN_ID,
             Self::Memory => memory::PLUGIN_ID,
             Self::Owner => owner::PLUGIN_ID,
+            Self::Upstox => upstox::PLUGIN_ID,
         }
     }
     pub(crate) fn parse(id: &str) -> Option<Self> {
@@ -72,6 +76,7 @@ impl HostPluginId {
             Self::Time => "Time",
             Self::Memory => "Memory",
             Self::Owner => "Reach you",
+            Self::Upstox => upstox::DISPLAY_NAME,
         }
     }
     pub(crate) const fn description(self) -> &'static str {
@@ -92,6 +97,7 @@ impl HostPluginId {
             Self::Time => time::DESCRIPTION,
             Self::Memory => memory::DESCRIPTION,
             Self::Owner => owner::DESCRIPTION,
+            Self::Upstox => upstox::DESCRIPTION,
         }
     }
     /// The tools this plugin keeps in the agent's own tool list, besides
@@ -121,7 +127,7 @@ impl HostPluginId {
                 crate::capabilities::AGENT_ROSTER,
                 crate::capabilities::MESSAGE_AGENT,
             ],
-            Self::Memory | Self::Skills | Self::Git | Self::Time => &[],
+            Self::Memory | Self::Skills | Self::Git | Self::Time | Self::Upstox => &[],
         }
     }
     pub(crate) fn owner(tool: &str) -> Option<Self> {
@@ -142,6 +148,13 @@ impl HostPluginId {
             | owner::site::MANAGE
             | owner::app::MANAGE
             | owner::library::TOOL => Some(Self::Owner),
+            upstox::SEARCH_INSTRUMENTS
+            | upstox::QUOTES
+            | upstox::CANDLES
+            | upstox::IPOS
+            | upstox::NEWS
+            | upstox::OPTION_CHAIN
+            | upstox::MARKET_STATUS => Some(Self::Upstox),
             _ => None,
         }
     }
@@ -156,7 +169,8 @@ impl HostPluginId {
             | Self::Skills
             | Self::Git
             | Self::Time
-            | Self::Memory => format!(
+            | Self::Memory
+            | Self::Upstox => format!(
                 "{} is turned off for this agent, so {tool} cannot run. Answer without it; if the person wants it back, turn it on with plugin_manage enable_plugin.",
                 self.id()
             ),
