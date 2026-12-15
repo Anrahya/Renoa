@@ -188,16 +188,40 @@ pub(crate) fn validate_candle_unit_interval(
 
 pub(crate) fn validate_iso_date(field: &str, value: &str) -> Result<(), ToolError> {
     let bytes = value.as_bytes();
-    let ok = bytes.len() == 10
+    let shape_ok = bytes.len() == 10
         && bytes[4] == b'-'
         && bytes[7] == b'-'
         && bytes
             .iter()
             .enumerate()
             .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
-    if !ok {
+    if !shape_ok {
         return Err(ToolError::invalid_input(format!(
             "{field} must use YYYY-MM-DD format"
+        )));
+    }
+    let year: u16 = value[0..4]
+        .parse()
+        .map_err(|_| ToolError::invalid_input(format!("{field} must use YYYY-MM-DD format")))?;
+    let month: u8 = value[5..7]
+        .parse()
+        .map_err(|_| ToolError::invalid_input(format!("{field} must use YYYY-MM-DD format")))?;
+    let day: u8 = value[8..10]
+        .parse()
+        .map_err(|_| ToolError::invalid_input(format!("{field} must use YYYY-MM-DD format")))?;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    };
+    if !(1900..=2100).contains(&year) || day == 0 || day > max_day {
+        return Err(ToolError::invalid_input(format!(
+            "{field} `{value}` is not a valid calendar date"
         )));
     }
     Ok(())

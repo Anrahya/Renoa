@@ -24,6 +24,9 @@ use super::client::{UpstoxClient, UpstoxHttpError};
 const MAX_GZ_BYTES: usize = 32 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 160 * 1024 * 1024;
 const CACHE_TTL: Duration = Duration::from_hours(12);
+/// Upper bound on cached `(cache_dir, exchange)` snapshots held in memory.
+/// Production uses at most two (`NSE`, `BSE`); the cap bounds multi-root/test usage.
+const MAX_MEMORY_CACHE_ENTRIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ExchangeScope {
@@ -41,6 +44,14 @@ impl ExchangeScope {
             other => Err(format!(
                 "exchange `{other}` must be one of NSE, BSE, or ALL"
             )),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Nse => "NSE",
+            Self::Bse => "BSE",
+            Self::All => "ALL",
         }
     }
 
@@ -96,6 +107,7 @@ fn single_flight_lock(key: &CacheKey) -> Arc<AsyncMutex<()>> {
     let mut guard = map
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|existing, lock| existing == key || Arc::strong_count(lock) > 1);
     Arc::clone(
         guard
             .entry(key.clone())
@@ -112,11 +124,35 @@ pub(crate) async fn search(
     limit: usize,
     cancellation: &CancellationToken,
 ) -> Result<Vec<InstrumentRecord>, UpstoxHttpError> {
+    search_at(
+        client,
+        cache_dir,
+        query,
+        exchange,
+        instrument_type,
+        limit,
+        SystemTime::now(),
+        cancellation,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_at(
+    client: &UpstoxClient,
+    cache_dir: &Path,
+    query: &str,
+    exchange: ExchangeScope,
+    instrument_type: Option<&str>,
+    limit: usize,
+    now: SystemTime,
+    cancellation: &CancellationToken,
+) -> Result<Vec<InstrumentRecord>, UpstoxHttpError> {
     let needle = query.trim().to_ascii_lowercase();
     let filter_type = instrument_type.map(|t| t.trim().to_ascii_uppercase());
     let mut loaded: Vec<Arc<Vec<InstrumentRecord>>> = Vec::new();
     for code in exchange.files() {
-        loaded.push(load_exchange(client, cache_dir, code, cancellation).await?);
+        loaded.push(load_exchange_at(client, cache_dir, code, now, cancellation).await?);
     }
 
     // Rank by lightweight indices so only the final `limit` records are cloned.
@@ -220,14 +256,14 @@ fn match_score(rec: &InstrumentRecord, needle: &str) -> Option<u8> {
     }
 }
 
-async fn load_exchange(
+async fn load_exchange_at(
     client: &UpstoxClient,
     cache_dir: &Path,
     exchange: &str,
+    now: SystemTime,
     cancellation: &CancellationToken,
 ) -> Result<Arc<Vec<InstrumentRecord>>, UpstoxHttpError> {
     let cache_key = (cache_dir.to_path_buf(), exchange.to_owned());
-    let now = SystemTime::now();
     if let Some(records) = lookup_memory(&cache_key, now).await {
         return Ok(records);
     }
@@ -238,7 +274,6 @@ async fn load_exchange(
         () = cancellation.cancelled() => return Err(UpstoxHttpError::Cancelled),
         guard = flight.lock() => guard,
     };
-    let now = SystemTime::now();
     if let Some(records) = lookup_memory(&cache_key, now).await {
         return Ok(records);
     }
@@ -263,16 +298,32 @@ async fn load_exchange(
         // Validate & decode BEFORE writing to disk so corrupt responses leave zero residue.
         let parsed = tokio::task::spawn_blocking(move || {
             let parsed = decode_gz_instruments(&downloaded)?;
-            let _ = write_disk_cache(&disk_path_for_write, &downloaded);
+            if let Err(error) = write_disk_cache(&disk_path_for_write, &downloaded) {
+                eprintln!(
+                    "Upstox instrument cache write failed for {}: {error}",
+                    disk_path_for_write.display()
+                );
+            }
             Ok::<Vec<InstrumentRecord>, UpstoxHttpError>(parsed)
         })
         .await
         .map_err(|error| UpstoxHttpError::Transport(error.to_string()))??;
-        (SystemTime::now(), parsed)
+        (now, parsed)
     };
 
     let records = Arc::new(records);
     let mut guard = memory_cache().write().await;
+    guard.retain(|_, entry| is_fresh(entry.loaded_at, now));
+    while guard.len() >= MAX_MEMORY_CACHE_ENTRIES && !guard.contains_key(&cache_key) {
+        let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.loaded_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
     guard.insert(
         cache_key,
         CachedExchange {
@@ -306,7 +357,12 @@ fn read_and_decode_disk_cache(
     if let Ok(records) = decode_gz_instruments(&bytes) {
         Some((modified, records))
     } else {
-        let _ = fs::remove_file(path);
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!(
+                "Upstox corrupt instrument cache removal failed for {}: {error}",
+                path.display()
+            );
+        }
         None
     }
 }

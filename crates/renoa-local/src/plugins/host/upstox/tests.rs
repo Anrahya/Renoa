@@ -328,7 +328,7 @@ async fn all_seven_tools_execute_strictly_get_with_auth_and_cache() {
     assert!(
         v["echo_target"]
             .as_str()
-            .unwrap()
+            .expect("echo_target string")
             .starts_with("/v2/market-quote/quotes?instrument_key="),
         "default full quote must hit /v2/market-quote/quotes, got {:?}",
         v["echo_target"]
@@ -351,7 +351,7 @@ async fn all_seven_tools_execute_strictly_get_with_auth_and_cache() {
     assert!(
         v["echo_target"]
             .as_str()
-            .unwrap()
+            .expect("echo_target string")
             .starts_with("/v3/market-quote/ohlc?instrument_key=")
     );
 
@@ -398,7 +398,7 @@ async fn all_seven_tools_execute_strictly_get_with_auth_and_cache() {
     assert!(
         result_json(&res)["echo_target"]
             .as_str()
-            .unwrap()
+            .expect("news echo_target")
             .contains("category=instrument_keys")
     );
 
@@ -413,7 +413,7 @@ async fn all_seven_tools_execute_strictly_get_with_auth_and_cache() {
     assert!(
         result_json(&res)["echo_target"]
             .as_str()
-            .unwrap()
+            .expect("option chain echo_target")
             .starts_with("/v2/option/chain?")
     );
 
@@ -767,15 +767,16 @@ async fn bse_etf_search_includes_group_b_funds_and_excludes_non_etf_equities() {
             &tools,
             SEARCH_INSTRUMENTS,
             "bse1",
-            json!({"query": "BEES", "exchange": "BSE", "instrument_type": "ETF"}),
+            json!({"query": "BEES", "exchange": "bse", "instrument_type": "ETF"}),
         )
         .await,
     );
+    assert_eq!(bees["exchange"], "BSE");
     let syms: Vec<&str> = bees["instruments"]
         .as_array()
-        .unwrap()
+        .expect("instruments array")
         .iter()
-        .map(|r| r["trading_symbol"].as_str().unwrap())
+        .map(|r| r["trading_symbol"].as_str().expect("trading_symbol string"))
         .collect();
     assert!(syms.contains(&"NIFTYBEES"), "got {syms:?}");
     assert!(syms.contains(&"BANKBEES"), "got {syms:?}");
@@ -938,7 +939,7 @@ async fn option_chain_paginates_large_contracts_and_chains_and_rejects_relative_
         .lock()
         .expect("lock")
         .last()
-        .unwrap()
+        .expect("recorded contract request")
         .target
         .clone();
     assert!(
@@ -970,12 +971,18 @@ async fn option_chain_paginates_large_contracts_and_chains_and_rejects_relative_
             "must paginate, not truncate"
         );
         assert_eq!(page["total_records"], 300);
-        for rec in page["data"].as_array().unwrap() {
-            collected_contracts.push(rec["instrument_key"].as_str().unwrap().to_owned());
+        for rec in page["data"].as_array().expect("contracts data array") {
+            collected_contracts.push(
+                rec["instrument_key"]
+                    .as_str()
+                    .expect("contract instrument_key")
+                    .to_owned(),
+            );
         }
         pages += 1;
         if page["has_more"] == json!(true) {
-            offset = usize::try_from(page["next_offset"].as_u64().unwrap()).unwrap();
+            offset = usize::try_from(page["next_offset"].as_u64().expect("next_offset u64"))
+                .expect("next_offset fits usize");
         } else {
             break;
         }
@@ -1012,12 +1019,13 @@ async fn option_chain_paginates_large_contracts_and_chains_and_rejects_relative_
             "must paginate, not truncate"
         );
         assert_eq!(page["total_records"], 120);
-        for rec in page["data"].as_array().unwrap() {
-            collected_strikes.push(rec["strike_price"].as_f64().unwrap());
+        for rec in page["data"].as_array().expect("chain data array") {
+            collected_strikes.push(rec["strike_price"].as_f64().expect("strike_price f64"));
         }
         chain_pages += 1;
         if page["has_more"] == json!(true) {
-            offset = usize::try_from(page["next_offset"].as_u64().unwrap()).unwrap();
+            offset = usize::try_from(page["next_offset"].as_u64().expect("next_offset u64"))
+                .expect("next_offset fits usize");
         } else {
             break;
         }
@@ -1052,7 +1060,8 @@ async fn intraday_candles_reject_weeks_and_months_while_historical_allows_them()
         status: 200,
         content_type: "application/json",
         location: None,
-        body: serde_json::to_vec(&json!({"status": "success", "target": req.target})).unwrap(),
+        body: serde_json::to_vec(&json!({"status": "success", "target": req.target}))
+            .expect("serialize echo"),
     })
     .await;
 
@@ -1075,11 +1084,28 @@ async fn intraday_candles_reject_weeks_and_months_while_historical_allows_them()
         .await;
         assert!(res.is_error, "intraday {bad_unit} must fail");
     }
+    for bad_date in ["2026-02-30", "2026-99-99", "2025-02-29"] {
+        let res = run_tool(
+            &tools,
+            CANDLES,
+            bad_date,
+            json!({
+                "instrument_key": "NSE_EQ|INE002A01018",
+                "unit": "days",
+                "interval": 1,
+                "intraday": false,
+                "to_date": bad_date
+            }),
+        )
+        .await;
+        assert!(res.is_error, "invalid calendar date {bad_date} must fail");
+    }
     assert!(
         recorded.lock().expect("lock").is_empty(),
-        "unsupported intraday units must fail before HTTP"
+        "unsupported intraday units and bogus dates must fail before HTTP"
     );
 
+    // Valid leap day and historical weeks both succeed.
     let hist = result_json(
         &run_tool(
             &tools,
@@ -1090,14 +1116,14 @@ async fn intraday_candles_reject_weeks_and_months_while_historical_allows_them()
                 "unit": "weeks",
                 "interval": 1,
                 "intraday": false,
-                "to_date": "2026-12-15"
+                "to_date": "2024-02-29"
             }),
         )
         .await,
     );
     assert_eq!(
         hist["target"],
-        "/v3/historical-candle/NSE_EQ%7CINE002A01018/weeks/1/2026-12-15"
+        "/v3/historical-candle/NSE_EQ%7CINE002A01018/weeks/1/2024-02-29"
     );
 }
 
@@ -1129,46 +1155,55 @@ async fn disk_cache_reload_preserves_original_mtime_freshness() {
     .await;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let (turn, _, _) = make_turn(dir.path(), origin.clone(), origin, "tok");
-    let tools = bindings(turn);
-
     let cache_dir = dir.path().join("upstox-cache");
     std::fs::create_dir_all(&cache_dir).expect("mkdir");
     let disk_file = cache_dir.join("NSE.json.gz");
     std::fs::write(&disk_file, &stale_bod).expect("write disk cache");
-    // Set mtime to ~1.5s before the 12-hour TTL expires (wide enough for busy CI runners).
-    let almost_expired = SystemTime::now() - Duration::from_hours(12) + Duration::from_millis(1500);
+
+    // Stamp the disk snapshot at a deterministic base timestamp `t0` and drive
+    // freshness checks with an injected clock (zero wall-clock sleeps).
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     std::fs::File::options()
         .write(true)
         .open(&disk_file)
         .expect("open")
-        .set_modified(almost_expired)
+        .set_modified(t0)
         .expect("set mtime");
 
-    // First lookup promotes the almost-expired disk snapshot without an HTTP fetch.
-    let first = result_json(
-        &run_tool(
-            &tools,
-            SEARCH_INSTRUMENTS,
-            "m1",
-            json!({"query": "RELIANCE"}),
-        )
-        .await,
-    );
-    assert_eq!(first["instruments"][0]["trading_symbol"], "STALERELIANCE");
+    let client = super::client::UpstoxClient::new(origin.clone(), origin).expect("client");
+    let cancel = CancellationToken::new();
+
+    // At t0 + 11h 59m (1 minute before 12h TTL), disk snapshot is promoted with 0 HTTP calls.
+    let before_expiry = t0 + Duration::from_hours(12) - Duration::from_mins(1);
+    let first = super::instruments::search_at(
+        &client,
+        &cache_dir,
+        "RELIANCE",
+        super::instruments::ExchangeScope::Nse,
+        None,
+        5,
+        before_expiry,
+        &cancel,
+    )
+    .await
+    .expect("disk-promoted search");
+    assert_eq!(first[0].trading_symbol, "STALERELIANCE");
     assert!(recorded.lock().expect("lock").is_empty());
 
-    // Wait past the original 12-hour TTL: promoted memory entry must expire and refresh via HTTP.
-    tokio::time::sleep(Duration::from_millis(1700)).await;
-    let second = result_json(
-        &run_tool(
-            &tools,
-            SEARCH_INSTRUMENTS,
-            "m2",
-            json!({"query": "RELIANCE"}),
-        )
-        .await,
-    );
-    assert_eq!(second["instruments"][0]["trading_symbol"], "FRESHRELIANCE");
+    // At t0 + 12h + 1s, promoted memory entry MUST expire (not reset to +12h from promotion).
+    let after_expiry = t0 + Duration::from_hours(12) + Duration::from_secs(1);
+    let second = super::instruments::search_at(
+        &client,
+        &cache_dir,
+        "RELIANCE",
+        super::instruments::ExchangeScope::Nse,
+        None,
+        5,
+        after_expiry,
+        &cancel,
+    )
+    .await
+    .expect("refreshed search");
+    assert_eq!(second[0].trading_symbol, "FRESHRELIANCE");
     assert_eq!(recorded.lock().expect("lock").len(), 1);
 }

@@ -31,20 +31,19 @@ const MAX_NEWS_KEYS: usize = 30;
 
 pub(crate) struct UpstoxContext {
     turn: UpstoxTurn,
-    client: Result<UpstoxClient, String>,
+    client: Result<UpstoxClient, UpstoxHttpError>,
 }
 
 impl UpstoxContext {
     pub(crate) fn new(turn: UpstoxTurn) -> Self {
-        let client = UpstoxClient::new(turn.api_origin.clone(), turn.assets_origin.clone())
-            .map_err(|error| error.to_string());
+        let client = UpstoxClient::new(turn.api_origin.clone(), turn.assets_origin.clone());
         Self { turn, client }
     }
 
     pub(super) fn client(&self) -> Result<&UpstoxClient, ToolError> {
         self.client
             .as_ref()
-            .map_err(|error| ToolError::internal(error.clone()))
+            .map_err(|error| ToolError::internal(error.to_string()))
     }
 
     pub(super) async fn resolve_credential(
@@ -177,7 +176,7 @@ async fn run_search(
     .map_err(map_http_error)?;
     Ok(json!({
         "query": query,
-        "exchange": input.exchange.unwrap_or_else(|| "NSE".to_owned()),
+        "exchange": exchange.as_str(),
         "count": matches.len(),
         "instruments": matches,
     }))

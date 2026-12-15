@@ -8,7 +8,8 @@
 use std::collections::BTreeSet;
 
 use renoa_agent::ToolError;
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -132,6 +133,24 @@ fn validate_strike_bounds(
     Ok(())
 }
 
+#[derive(Serialize)]
+struct OptionChainPage<'a> {
+    status: &'a str,
+    view: &'static str,
+    instrument_key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expiry_date: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_expiries: Option<Vec<String>>,
+    total_records: usize,
+    offset: usize,
+    returned: usize,
+    has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_offset: Option<usize>,
+    data: Vec<Value>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paginate_response(
     raw: Value,
@@ -159,16 +178,20 @@ fn paginate_response(
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("success");
-    let mut envelope = build_envelope(
+    let mut envelope = OptionChainPage {
         status,
-        view,
+        view: view.as_str(),
         instrument_key,
         expiry_date,
-        available_expiries.as_ref(),
+        available_expiries,
         total_records,
-        start,
-    );
-    let base_bytes = serde_json::to_string(&Value::Object(envelope.clone()))
+        offset: start,
+        returned: 0,
+        has_more: false,
+        next_offset: None,
+        data: Vec::new(),
+    };
+    let base_bytes = serde_json::to_string(&envelope)
         .map_err(|error| ToolError::internal(error.to_string()))?
         .len();
     let budget = crate::output::MAX_TOOL_OUTPUT_BYTES
@@ -191,14 +214,11 @@ fn paginate_response(
 
     let returned = page.len();
     let next = start + returned;
-    let has_more = next < total_records;
-    envelope.insert("returned".to_owned(), json!(returned));
-    envelope.insert("has_more".to_owned(), json!(has_more));
-    if has_more {
-        envelope.insert("next_offset".to_owned(), json!(next));
-    }
-    envelope.insert("data".to_owned(), Value::Array(page));
-    Ok(Value::Object(envelope))
+    envelope.returned = returned;
+    envelope.has_more = next < total_records;
+    envelope.next_offset = envelope.has_more.then_some(next);
+    envelope.data = page;
+    serde_json::to_value(envelope).map_err(|error| ToolError::internal(error.to_string()))
 }
 
 fn collect_expiries(records: &[Value]) -> Vec<String> {
@@ -231,31 +251,4 @@ fn matches_strike_bounds(record: &Value, min_strike: Option<f64>, max_strike: Op
         return false;
     }
     true
-}
-
-fn build_envelope(
-    status: &str,
-    view: OptionView,
-    instrument_key: &str,
-    expiry_date: Option<&str>,
-    available_expiries: Option<&Vec<String>>,
-    total_records: usize,
-    offset: usize,
-) -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert("status".to_owned(), json!(status));
-    map.insert("view".to_owned(), json!(view.as_str()));
-    map.insert("instrument_key".to_owned(), json!(instrument_key));
-    if let Some(date) = expiry_date {
-        map.insert("expiry_date".to_owned(), json!(date));
-    }
-    if let Some(expiries) = available_expiries {
-        map.insert("available_expiries".to_owned(), json!(expiries));
-    }
-    map.insert("total_records".to_owned(), json!(total_records));
-    map.insert("offset".to_owned(), json!(offset));
-    map.insert("returned".to_owned(), json!(0));
-    map.insert("has_more".to_owned(), json!(false));
-    map.insert("data".to_owned(), Value::Array(Vec::new()));
-    map
 }

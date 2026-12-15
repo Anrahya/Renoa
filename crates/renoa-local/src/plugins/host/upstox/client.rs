@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use reqwest::{
     Client, StatusCode,
-    header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue},
+    header::{ACCEPT, HeaderName, HeaderValue},
     redirect::Policy,
 };
 use serde_json::{Map, Value};
@@ -22,6 +22,7 @@ use crate::mcp::McpCredentialHeader;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_SNIPPET_CHARS: usize = 320;
 const USER_AGENT: &str = "renoa-upstox/0.1";
 
@@ -89,7 +90,12 @@ impl UpstoxClient {
             .get(url)
             .header(ACCEPT, HeaderValue::from_static("application/json"));
         if let Some(header) = credential {
-            let name = HeaderName::from_bytes(header.name().as_bytes()).unwrap_or(AUTHORIZATION);
+            let name = HeaderName::from_bytes(header.name().as_bytes()).map_err(|_| {
+                UpstoxHttpError::Unauthorized {
+                    status: 401,
+                    detail: "stored Upstox credential header name is invalid".to_owned(),
+                }
+            })?;
             let mut raw = format!("{}{}", header.prefix(), header.secret()).into_bytes();
             let value = HeaderValue::from_bytes(&raw);
             raw.fill(0);
@@ -109,9 +115,8 @@ impl UpstoxClient {
         };
 
         let status = response.status();
-        let bytes =
-            read_bounded(response, MAX_JSON_RESPONSE_BYTES, credential, cancellation).await?;
         if !status.is_success() {
+            let bytes = read_error_snippet(response, cancellation).await?;
             let detail = extract_redacted_error_detail(&bytes, credential);
             return Err(match status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => UpstoxHttpError::Unauthorized {
@@ -128,6 +133,8 @@ impl UpstoxClient {
                 },
             });
         }
+        let bytes =
+            read_bounded(response, MAX_JSON_RESPONSE_BYTES, credential, cancellation).await?;
 
         let mut parsed: Value = serde_json::from_slice(&bytes).map_err(|error| {
             let mut msg = error.to_string();
@@ -162,9 +169,7 @@ impl UpstoxClient {
         };
         let status = response.status();
         if !status.is_success() {
-            let bytes = read_bounded(response, 8 * 1024, None, cancellation)
-                .await
-                .unwrap_or_default();
+            let bytes = read_error_snippet(response, cancellation).await?;
             return Err(UpstoxHttpError::Http {
                 status: status.as_u16(),
                 detail: extract_redacted_error_detail(&bytes, None),
@@ -186,6 +191,10 @@ fn redact_transport(
 }
 
 fn redact_json_with_keys(header: &McpCredentialHeader, value: &mut Value) {
+    let secret = header.secret();
+    if secret.is_empty() {
+        return;
+    }
     match value {
         Value::String(text) => header.redact_text(text),
         Value::Array(items) => {
@@ -194,7 +203,6 @@ fn redact_json_with_keys(header: &McpCredentialHeader, value: &mut Value) {
             }
         }
         Value::Object(map) => {
-            let secret = header.secret();
             let has_secret_key = map.keys().any(|k| k.contains(secret));
             if has_secret_key {
                 let old = std::mem::take(map);
@@ -251,7 +259,7 @@ async fn read_bounded(
     cancellation: &CancellationToken,
 ) -> Result<Vec<u8>, UpstoxHttpError> {
     if let Some(len) = response.content_length()
-        && usize::try_from(len).is_ok_and(|n| n > limit)
+        && len > u64::try_from(limit).unwrap_or(u64::MAX)
     {
         return Err(UpstoxHttpError::ResponseTooLarge { limit });
     }
@@ -267,6 +275,29 @@ async fn read_bounded(
             return Err(UpstoxHttpError::ResponseTooLarge { limit });
         }
         out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Reads up to [`MAX_ERROR_BODY_BYTES`] of a non-2xx error body without failing
+/// on oversized bodies, while preserving [`UpstoxHttpError::Cancelled`].
+async fn read_error_snippet(
+    response: reqwest::Response,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>, UpstoxHttpError> {
+    let mut stream = response.bytes_stream();
+    let mut out = Vec::new();
+    while out.len() < MAX_ERROR_BODY_BYTES {
+        let next = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(UpstoxHttpError::Cancelled),
+            next = stream.next() => next,
+        };
+        let Some(Ok(chunk)) = next else {
+            break;
+        };
+        let remaining = MAX_ERROR_BODY_BYTES - out.len();
+        out.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
     }
     Ok(out)
 }

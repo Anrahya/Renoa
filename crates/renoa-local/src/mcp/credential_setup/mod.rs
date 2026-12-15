@@ -17,6 +17,12 @@ use state::{CredentialSetupState, CredentialSetupStateStore, state_id};
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_STORED_SECRET_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupMode {
+    Ensure,
+    Replace,
+}
+
 #[derive(Clone)]
 pub(super) struct CredentialSetupCoordinator {
     client: CredentialRelayClient,
@@ -45,8 +51,14 @@ impl CredentialSetupCoordinator {
         updates: Option<&ToolUpdates>,
         cancellation: CancellationToken,
     ) -> Result<(), McpHostError> {
-        self.ensure_with_mode(reference, operation_id, updates, cancellation, false)
-            .await
+        self.run_setup(
+            reference,
+            operation_id,
+            updates,
+            cancellation,
+            SetupMode::Ensure,
+        )
+        .await
     }
 
     /// Runs interactive credential setup even when a secret already exists for
@@ -59,31 +71,40 @@ impl CredentialSetupCoordinator {
         updates: Option<&ToolUpdates>,
         cancellation: CancellationToken,
     ) -> Result<(), McpHostError> {
-        self.ensure_with_mode(reference, operation_id, updates, cancellation, true)
-            .await
+        self.run_setup(
+            reference,
+            operation_id,
+            updates,
+            cancellation,
+            SetupMode::Replace,
+        )
+        .await
     }
 
-    async fn ensure_with_mode(
+    async fn run_setup(
         &self,
         reference: &McpConnectionAuth,
         operation_id: &str,
         updates: Option<&ToolUpdates>,
         cancellation: CancellationToken,
-        replace: bool,
+        mode: SetupMode,
     ) -> Result<(), McpHostError> {
         let Some((credential_id, kind, expected_issuer)) = setup_requirement(reference) else {
             return Ok(());
         };
         let state_id = state_id(operation_id, credential_id, kind, expected_issuer);
         let saved_state = self.states.load(&state_id).await?;
-        if !replace && saved_state.is_none() && self.secret_exists(credential_id).await? {
+        if mode == SetupMode::Ensure
+            && saved_state.is_none()
+            && self.secret_exists(credential_id).await?
+        {
             return Ok(());
         }
         // With no one to show a link to, only a setup this operation already
         // showed is waited for. A replacement cannot silently succeed without
         // either showing a link or resuming an active replacement state.
         if updates.is_none() && saved_state.is_none() {
-            if replace {
+            if mode == SetupMode::Replace {
                 return Err(McpHostError::Invalid(
                     "token rotation requires an interactive credential setup session".to_owned(),
                 ));
@@ -104,7 +125,7 @@ impl CredentialSetupCoordinator {
         state.expires_at_ms = self.client.reserve(&state, &cancellation).await?;
         self.states.store(&state_id, &state).await?;
 
-        if !replace && self.secret_exists(credential_id).await? {
+        if mode == SetupMode::Ensure && self.secret_exists(credential_id).await? {
             return self.finish_existing(&state_id, &state, cancellation).await;
         }
 
@@ -133,7 +154,7 @@ impl CredentialSetupCoordinator {
                 CredentialRelayStatus::Pending { .. } => {
                     // Another setup of the same credential may have finished.
                     // During rotation, keep waiting until the replacement is submitted.
-                    if !replace && self.secret_exists(credential_id).await? {
+                    if mode == SetupMode::Ensure && self.secret_exists(credential_id).await? {
                         return self.finish_existing(&state_id, &state, cancellation).await;
                     }
                     tokio::select! {
