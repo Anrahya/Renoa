@@ -58,6 +58,7 @@ fn migrate(
         57 => {
             crate::library::initialize(&transaction)?;
             super::automation_checks::upgrade(&transaction)?;
+            super::upstox_plugin::admit_upstox_plugin(&transaction)?;
             transaction.execute(
                 "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
                 [SCHEMA_VERSION],
@@ -66,6 +67,15 @@ fn migrate(
         }
         58 => {
             super::automation_checks::upgrade(&transaction)?;
+            super::upstox_plugin::admit_upstox_plugin(&transaction)?;
+            transaction.execute(
+                "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
+                [SCHEMA_VERSION],
+            )?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        59 => {
+            super::upstox_plugin::admit_upstox_plugin(&transaction)?;
             transaction.execute(
                 "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
                 [SCHEMA_VERSION],

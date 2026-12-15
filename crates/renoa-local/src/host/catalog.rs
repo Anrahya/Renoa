@@ -25,6 +25,7 @@ mod registry_sync;
 mod run_retention;
 mod selection_migration;
 mod time_plugin;
+mod upstox_plugin;
 
 #[cfg(test)]
 pub(crate) use automation_checks::restore_schema_58;
@@ -63,8 +64,10 @@ pub(crate) use registry_sync::restore_schema_35;
 pub(crate) use run_retention::{restore_schema_38, restore_schema_39};
 #[cfg(test)]
 pub(crate) use time_plugin::restore_schema_40;
+#[cfg(test)]
+pub(crate) use upstox_plugin::restore_schema_59;
 
-const SCHEMA_VERSION: u32 = 59;
+const SCHEMA_VERSION: u32 = 60;
 pub(crate) use renoa_home::HOST_DATABASE_PATH as HOST_DATABASE;
 
 #[derive(Debug, Error)]
@@ -229,6 +232,9 @@ fn upgrade(
     if version < 58 {
         crate::library::initialize(transaction)?;
     }
+    if version < 60 {
+        upstox_plugin::admit_upstox_plugin(transaction)?;
+    }
     Ok(purged)
 }
 
@@ -249,7 +255,7 @@ fn initialize_connection(connection: &mut Connection) -> Result<(), HostCatalogE
             transaction.commit()?;
             Ok(())
         }
-        28..=58 => {
+        28..=59 => {
             let metadata = transaction.query_row(
                 "SELECT schema_version FROM host_metadata WHERE singleton = 1",
                 [],

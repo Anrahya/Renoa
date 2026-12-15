@@ -42,6 +42,7 @@ fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool
 
 #[cfg(test)]
 pub(crate) fn restore_schema_58(connection: &Connection) {
+    super::restore_schema_59(connection);
     connection
         .execute_batch(
             "DROP TABLE IF EXISTS host_automation_checks;

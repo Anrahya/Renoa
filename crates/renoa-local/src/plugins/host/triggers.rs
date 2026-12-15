@@ -167,7 +167,8 @@ pub(crate) fn wanted(
         | HostPluginId::Documents
         | HostPluginId::Skills
         | HostPluginId::Git
-        | HostPluginId::Time => Ok(Vec::new()),
+        | HostPluginId::Time
+        | HostPluginId::Upstox => Ok(Vec::new()),
     }
 }
 
@@ -301,7 +302,8 @@ pub(crate) async fn run(
         | HostPluginId::Documents
         | HostPluginId::Skills
         | HostPluginId::Git
-        | HostPluginId::Time => Ok(Ended {
+        | HostPluginId::Time
+        | HostPluginId::Upstox => Ok(Ended {
             status: RunStatus::Failed,
             output: format!("{} runs no trigger on the Host", plugin.id()),
             failed_tool_calls: None,

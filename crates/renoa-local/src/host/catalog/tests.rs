@@ -1266,3 +1266,125 @@ fn schema_58_upgrades_and_cuts_over_to_schema_59_preserving_mcp_tools_and_enforc
         .expect("cutover host_automation_checks");
     assert_eq!(cut_checks, 0);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn schema_59_upgrades_and_cuts_over_to_schema_60_admitting_upstox_plugin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("host.sqlite3");
+    initialize(&path).expect("initialize schema 60");
+    let agent = "00000000-0000-0000-0000-000000000060";
+    let auto_id = "00000000-0000-0000-0000-000000000061";
+    let upstox_auto_id = "00000000-0000-0000-0000-000000000062";
+    crate::test_agents::insert_agent(&path, agent);
+    {
+        let connection = open_verified(&path).expect("open schema 60");
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO host_agent_builtin_plugins(agent_id, plugin_id, enabled)
+                 VALUES ('{agent}', 'renoa.git', 0);
+                 INSERT INTO host_agent_plugin_settings(agent_id, plugin_id, settings_json)
+                 VALUES ('{agent}', 'renoa.time', '{{\"timezone\":\"Asia/Kolkata\"}}');
+                 INSERT INTO host_automations(id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms)
+                 VALUES ('{auto_id}', '{agent}', 'Reminder', 'p', '{{\"kind\":\"once\",\"at_ms\":1000}}', 1, 1, 1000);
+                 INSERT INTO host_plugin_triggers(automation_id, plugin_id)
+                 VALUES ('{auto_id}', 'renoa.memory');
+                 INSERT INTO host_memory_reminders(automation_id, principal_id, item_id, due, attempt)
+                 VALUES ('{auto_id}', 'owner', 'rem-1', '2026-12-15T09:15:00', 0);"
+            ))
+            .expect("seed existing plugin rows");
+        super::restore_schema_59(&connection);
+        connection
+            .execute_batch(
+                "UPDATE host_metadata SET schema_version = 59 WHERE singleton = 1;
+                 PRAGMA user_version = 59;",
+            )
+            .expect("set schema 59");
+        // Verify FK enforcement was restored by restore_schema_59.
+        let fk_on: i64 = connection
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .expect("pragma foreign_keys");
+        assert_eq!(fk_on, 1);
+        // Schema 59 rejects renoa.upstox before upgrade.
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO host_agent_builtin_plugins(agent_id, plugin_id, enabled)
+                     VALUES (?1, 'renoa.upstox', 0)",
+                    [agent],
+                )
+                .is_err()
+        );
+    }
+    initialize(&path).expect("upgrade schema 59 to 60");
+    let upgraded = open_verified(&path).expect("open verified schema 60");
+    let git_enabled: i64 = upgraded
+        .query_row(
+            "SELECT enabled FROM host_agent_builtin_plugins WHERE agent_id = ?1 AND plugin_id = 'renoa.git'",
+            [agent],
+            |r| r.get(0),
+        )
+        .expect("existing activation preserved");
+    assert_eq!(git_enabled, 0);
+    let time_settings: String = upgraded
+        .query_row(
+            "SELECT settings_json FROM host_agent_plugin_settings WHERE agent_id = ?1 AND plugin_id = 'renoa.time'",
+            [agent],
+            |r| r.get(0),
+        )
+        .expect("existing plugin settings preserved");
+    assert_eq!(time_settings, "{\"timezone\":\"Asia/Kolkata\"}");
+    let rem_item: String = upgraded
+        .query_row(
+            "SELECT item_id FROM host_memory_reminders WHERE automation_id = ?1",
+            [auto_id],
+            |r| r.get(0),
+        )
+        .expect("existing memory reminder preserved across trigger rebuild");
+    assert_eq!(rem_item, "rem-1");
+    upgraded
+        .execute(
+            "INSERT INTO host_agent_builtin_plugins(agent_id, plugin_id, enabled)
+             VALUES (?1, 'renoa.upstox', 1)",
+            [agent],
+        )
+        .expect("schema 60 admits renoa.upstox activation");
+    upgraded
+        .execute(
+            "INSERT INTO host_agent_plugin_settings(agent_id, plugin_id, settings_json)
+             VALUES (?1, 'renoa.upstox', '{\"credential_id\":\"upstox.analytics\"}')",
+            [agent],
+        )
+        .expect("schema 60 admits renoa.upstox settings");
+    upgraded
+        .execute_batch(&format!(
+            "INSERT INTO host_automations(id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms)
+             VALUES ('{upstox_auto_id}', '{agent}', 'Upstox', 'p', '{{\"kind\":\"once\",\"at_ms\":2000}}', 1, 1, 2000);
+             INSERT INTO host_plugin_triggers(automation_id, plugin_id)
+             VALUES ('{upstox_auto_id}', 'renoa.upstox');"
+        ))
+        .expect("schema 60 admits renoa.upstox trigger");
+
+    // Schema 59 cutover also upgrades cleanly to schema 60.
+    let cutover_path = dir.path().join("cutover59.sqlite3");
+    initialize(&cutover_path).expect("init cutover");
+    {
+        let connection = open_verified(&cutover_path).expect("open cutover");
+        super::restore_schema_59(&connection);
+        connection
+            .execute_batch(
+                "UPDATE host_metadata SET schema_version = 59 WHERE singleton = 1;
+                 PRAGMA user_version = 59;",
+            )
+            .expect("set cutover schema 59");
+    }
+    super::cutover(&cutover_path).expect("cutover schema 59 to 60");
+    let cut = open_verified(&cutover_path).expect("open verified cutover");
+    crate::test_agents::insert_agent(&cutover_path, agent);
+    cut.execute(
+        "INSERT INTO host_agent_builtin_plugins(agent_id, plugin_id, enabled)
+         VALUES (?1, 'renoa.upstox', 1)",
+        [agent],
+    )
+    .expect("cutover schema 60 admits renoa.upstox");
+}

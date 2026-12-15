@@ -11,7 +11,9 @@ use rusqlite::{OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{HostPluginId, owner::heartbeat::OwnerSettings, time::TimeSettings};
+use super::{
+    HostPluginId, owner::heartbeat::OwnerSettings, time::TimeSettings, upstox::UpstoxSettings,
+};
 use crate::{host::catalog, plugins::PluginError};
 
 /// The table, whose `CHECK` accepts every [`HostPluginId`]: [`validate`]
@@ -41,6 +43,7 @@ fn validate(plugin: HostPluginId, settings: Value) -> Result<Value, PluginError>
     match plugin {
         HostPluginId::Time => Ok(serde_json::to_value(TimeSettings::validate(settings)?)?),
         HostPluginId::Owner => Ok(serde_json::to_value(OwnerSettings::validate(settings)?)?),
+        HostPluginId::Upstox => Ok(serde_json::to_value(UpstoxSettings::validate(settings)?)?),
         HostPluginId::Agents
         | HostPluginId::Automations
         | HostPluginId::Documents
@@ -146,6 +149,58 @@ pub(crate) fn update_heartbeat_hours(
     )?;
     tx.commit()?;
     Ok(hours)
+}
+
+/// Read-only preflight before running any external credential setup for
+/// `configure`: validates `settings`, checks whether `operation` already has a
+/// replay/conflict receipt, and verifies `agent` exists in `host_agents`.
+///
+/// Returns `Ok(Some(receipt))` when `operation` is an exact replay, `Ok(None)`
+/// when the caller may proceed with credential setup and [`configure`], or an
+/// error without leaving any residue.
+pub(crate) fn preflight_configure(
+    path: &Path,
+    agent: AgentId,
+    plugin: HostPluginId,
+    settings: Value,
+    operation: &str,
+) -> Result<Option<HostPluginSettings>, PluginError> {
+    let settings = validate(plugin, settings)?;
+    let request = serde_json::to_string(&("configure", plugin.id(), &settings))?;
+    let expected = HostPluginSettings {
+        plugin_id: plugin.id().to_owned(),
+        settings,
+    };
+    let db = catalog::open_verified(path)?;
+    let receipt: Option<(String, String)> = db
+        .query_row(
+            "SELECT request_json, result_json FROM host_builtin_plugin_operations
+             WHERE agent_id=?1 AND operation_id=?2",
+            params![agent.to_string(), operation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((previous, stored)) = receipt {
+        if previous != request {
+            return Err(PluginError::Conflict(
+                "plugin operation identity was reused with different fields".to_owned(),
+            ));
+        }
+        let stored: HostPluginSettings = serde_json::from_str(&stored)?;
+        if stored != expected {
+            return Err(PluginError::Invalid("invalid plugin receipt".to_owned()));
+        }
+        return Ok(Some(stored));
+    }
+    let agent_exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_agents WHERE agent_id=?1)",
+        params![agent.to_string()],
+        |row| row.get(0),
+    )?;
+    if !agent_exists {
+        return Err(PluginError::NotFound(format!("agent `{agent}` not found")));
+    }
+    Ok(None)
 }
 
 /// Replaces one agent's settings for `plugin`, once per operation identity.

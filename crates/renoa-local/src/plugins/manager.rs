@@ -144,6 +144,10 @@ impl PluginManager {
         })
     }
 
+    pub(crate) fn authorizations(&self) -> &McpAuthorizationResolver {
+        &self.authorizations
+    }
+
     pub(crate) fn with_shared_registry(
         mut self,
         shared_registry: Option<SharedPluginRegistry>,
