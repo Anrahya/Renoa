@@ -56,6 +56,24 @@ fn validate(plugin: HostPluginId, settings: Value) -> Result<Value, PluginError>
     }
 }
 
+/// Persistent settings stored for `plugin` after validating a `configure`
+/// request. Ephemeral action flags (such as `renoa.upstox`'s `replace_token`)
+/// stay in the operation receipt for replay/conflict checks without remaining
+/// stuck in persistent settings.
+fn stored_settings(plugin: HostPluginId, validated: Value) -> Value {
+    match plugin {
+        HostPluginId::Upstox => Value::Object(serde_json::Map::new()),
+        HostPluginId::Time
+        | HostPluginId::Owner
+        | HostPluginId::Agents
+        | HostPluginId::Automations
+        | HostPluginId::Documents
+        | HostPluginId::Skills
+        | HostPluginId::Git
+        | HostPluginId::Memory => validated,
+    }
+}
+
 /// Whether a plugin takes settings. Derived from [`validate`], its one owner.
 pub(crate) fn configurable(plugin: HostPluginId) -> bool {
     validate(plugin, Value::Object(serde_json::Map::new())).is_ok()
@@ -165,11 +183,11 @@ pub(crate) fn preflight_configure(
     settings: Value,
     operation: &str,
 ) -> Result<Option<HostPluginSettings>, PluginError> {
-    let settings = validate(plugin, settings)?;
-    let request = serde_json::to_string(&("configure", plugin.id(), &settings))?;
+    let validated = validate(plugin, settings)?;
+    let request = serde_json::to_string(&("configure", plugin.id(), &validated))?;
     let expected = HostPluginSettings {
         plugin_id: plugin.id().to_owned(),
-        settings,
+        settings: stored_settings(plugin, validated),
     };
     let db = catalog::open_verified(path)?;
     let receipt: Option<(String, String)> = db
@@ -211,11 +229,11 @@ pub(crate) fn configure(
     settings: Value,
     operation: &str,
 ) -> Result<HostPluginSettings, PluginError> {
-    let settings = validate(plugin, settings)?;
-    let request = serde_json::to_string(&("configure", plugin.id(), &settings))?;
+    let validated = validate(plugin, settings)?;
+    let request = serde_json::to_string(&("configure", plugin.id(), &validated))?;
     let result = HostPluginSettings {
         plugin_id: plugin.id().to_owned(),
-        settings,
+        settings: stored_settings(plugin, validated),
     };
     let mut db = catalog::open_verified(path)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

@@ -75,7 +75,17 @@ pub(crate) struct NewsInput {
 pub(crate) struct OptionChainInput {
     pub(crate) instrument_key: String,
     #[serde(default)]
+    pub(crate) view: Option<String>,
+    #[serde(default)]
     pub(crate) expiry_date: Option<String>,
+    #[serde(default)]
+    pub(crate) min_strike: Option<f64>,
+    #[serde(default)]
+    pub(crate) max_strike: Option<f64>,
+    #[serde(default)]
+    pub(crate) offset: Option<usize>,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -148,7 +158,16 @@ pub(crate) fn validate_instrument_keys(
     Ok(cleaned)
 }
 
-pub(crate) fn validate_candle_unit_interval(unit: &str, interval: u16) -> Result<(), ToolError> {
+pub(crate) fn validate_candle_unit_interval(
+    unit: &str,
+    interval: u16,
+    intraday: bool,
+) -> Result<(), ToolError> {
+    if intraday && matches!(unit, "weeks" | "months") {
+        return Err(ToolError::invalid_input(format!(
+            "unit `{unit}` is only supported for historical candles (intraday supports minutes, hours, or days)"
+        )));
+    }
     let ok = match unit {
         "minutes" => (1..=300).contains(&interval),
         "hours" => (1..=5).contains(&interval),
@@ -182,16 +201,6 @@ pub(crate) fn validate_iso_date(field: &str, value: &str) -> Result<(), ToolErro
         )));
     }
     Ok(())
-}
-
-pub(crate) fn validate_expiry(value: &str) -> Result<(), ToolError> {
-    if matches!(
-        value,
-        "current_week" | "next_week" | "far_week" | "current_month" | "next_month" | "far_month"
-    ) {
-        return Ok(());
-    }
-    validate_iso_date("expiry_date", value)
 }
 
 pub(crate) fn validate_path_id(field: &str, value: &str) -> Result<(), ToolError> {
@@ -239,7 +248,7 @@ pub(crate) fn build_spec(operation: Operation) -> ToolSpec {
         ),
         Operation::Quotes => (
             QUOTES,
-            "Fetch live real-time Upstox v3 market quotes (full, ohlc, ltp, or option_greek) for 1 to 500 instrument_keys (50 max for option_greek).",
+            "Fetch live real-time Upstox market quotes (v2 full, or v3 ohlc, ltp, option_greek) for 1 to 500 instrument_keys (50 max for option_greek).",
             json!({
                 "instrument_keys": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 500},
                 "mode": {"type": "string", "enum": ["full", "ohlc", "ltp", "option_greek"], "default": "full"},
@@ -249,12 +258,12 @@ pub(crate) fn build_spec(operation: Operation) -> ToolSpec {
         ),
         Operation::Candles => (
             CANDLES,
-            "Fetch Upstox v3 historical or current-session intraday OHLCV candles for one instrument_key.",
+            "Fetch Upstox v3 historical or current-session intraday OHLCV candles for one instrument_key. Historical supports minutes, hours, days, weeks, and months; intraday supports minutes, hours, and days only.",
             json!({
                 "instrument_key": {"type": "string"},
-                "unit": {"type": "string", "enum": ["minutes", "hours", "days", "weeks", "months"]},
+                "unit": {"type": "string", "enum": ["minutes", "hours", "days", "weeks", "months"], "description": "Candle unit. Historical supports all five; intraday supports minutes, hours, and days only."},
                 "interval": {"type": "integer", "minimum": 1, "maximum": 300},
-                "intraday": {"type": "boolean", "default": false, "description": "True for current trading session intraday candles."},
+                "intraday": {"type": "boolean", "default": false, "description": "True for current trading session intraday candles (minutes, hours, or days only)."},
                 "to_date": {"type": "string", "description": "End date YYYY-MM-DD (required when intraday is false)."},
                 "from_date": {"type": "string", "description": "Optional start date YYYY-MM-DD."}
             }),
@@ -284,10 +293,15 @@ pub(crate) fn build_spec(operation: Operation) -> ToolSpec {
         ),
         Operation::OptionChain => (
             OPTION_CHAIN,
-            "Fetch Upstox v2 put/call option chain for an underlying instrument_key and expiry_date (YYYY-MM-DD or current_week/next_week/current_month), or omit expiry_date to list available contracts/expiries.",
+            "Fetch paginated Upstox v2 option contracts (/v2/option/contract) or put/call option chain (/v2/option/chain) for an underlying instrument_key. Supports strike filtering and next_offset continuation so large chains fit cleanly within tool output limits.",
             json!({
                 "instrument_key": {"type": "string"},
-                "expiry_date": {"type": "string"}
+                "view": {"type": "string", "enum": ["contracts", "chain"], "description": "Optional endpoint selector: `contracts` lists option contracts (with optional expiry_date) and available_expiries; `chain` fetches the put/call chain (requires expiry_date). Defaults to `chain` when expiry_date is set and `contracts` otherwise."},
+                "expiry_date": {"type": "string", "description": "Exact expiry date in YYYY-MM-DD format (required for `chain`, optional filter for `contracts`)."},
+                "min_strike": {"type": "number", "minimum": 0, "description": "Optional minimum strike_price filter (inclusive)."},
+                "max_strike": {"type": "number", "minimum": 0, "description": "Optional maximum strike_price filter (inclusive)."},
+                "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "Zero-based record offset for pagination (use next_offset from the previous response)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum records per page (further capped automatically so the response fits within the Host output byte limit)."}
             }),
             vec!["instrument_key"],
         ),

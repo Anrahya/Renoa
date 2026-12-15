@@ -2,26 +2,23 @@
 //! REST API v2/v3 and daily BOD instrument masters.
 //!
 //! Only `GET` requests are implemented. Order placement, modification, and
-//! cancellation are structurally absent, and the default `upstox.analytics`
-//! credential is a Host-managed Upstox read-only Analytics Token stored in the
-//! Host secret store (never in SQLite, tool arguments, logs, or chat).
+//! cancellation are structurally absent, and the dedicated
+//! `renoa.upstox.analytics` credential is a Host-managed Upstox read-only
+//! Analytics Token stored in the Host secret store (never in SQLite, tool
+//! arguments, logs, or chat).
 
 use std::{path::PathBuf, sync::Arc};
 
 use renoa_agent_loop::AgentToolBinding;
-use renoa_kernel::{AgentId, CommandId, EffectRecovery, SessionId};
+use renoa_kernel::{CommandId, EffectRecovery, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{HostPluginId, settings};
-use crate::{
-    host::catalog,
-    mcp::{McpAuthorizationResolver, validate_identity},
-    plugins::PluginError,
-};
+use crate::{mcp::McpAuthorizationResolver, plugins::PluginError};
 
 pub(crate) mod client;
 pub(crate) mod instruments;
+mod option_chain;
 mod specs;
 mod tools;
 
@@ -30,8 +27,11 @@ mod tests;
 
 pub(crate) const PLUGIN_ID: &str = "renoa.upstox";
 pub(crate) const DISPLAY_NAME: &str = "Upstox Market";
-pub(crate) const DEFAULT_CREDENTIAL_ID: &str = "upstox.analytics";
-pub(crate) const DESCRIPTION: &str = "Read-only live Indian stock, ETF, index, IPO, news, option chain, and historical/intraday candle market intelligence via Upstox REST APIs. Configure or trigger secure Analytics Token setup with plugin_manage configure_plugin settings {\"credential_id\": \"upstox.analytics\"} (or {} for default).";
+/// Dedicated Host-owned credential slot for the Upstox read-only Analytics
+/// Token. Fixed to the `renoa.upstox` namespace so callers cannot direct
+/// unrelated Host secrets to Upstox.
+pub(crate) const CREDENTIAL_ID: &str = "renoa.upstox.analytics";
+pub(crate) const DESCRIPTION: &str = "Read-only live Indian stock, ETF, index, IPO, news, option chain, and historical/intraday candle market intelligence via Upstox REST APIs. Run plugin_manage configure_plugin with plugin_id `renoa.upstox` and settings {} for initial Analytics Token setup, or {\"replace_token\": true} to securely rotate an expired/rejected token.";
 
 pub(crate) const SEARCH_INSTRUMENTS: &str = "upstox_search_instruments";
 pub(crate) const QUOTES: &str = "upstox_quotes";
@@ -44,14 +44,17 @@ pub(crate) const MARKET_STATUS: &str = "upstox_market_status";
 pub(crate) const API_ORIGIN: &str = "https://api.upstox.com";
 pub(crate) const ASSETS_ORIGIN: &str = "https://assets.upstox.com";
 
-/// Per-agent settings accepted by `renoa.upstox`.
+/// Per-agent configuration payload accepted by `renoa.upstox`.
 ///
-/// An empty object `{}` uses [`DEFAULT_CREDENTIAL_ID`].
+/// An empty object `{}` ensures the dedicated [`CREDENTIAL_ID`] Analytics Token
+/// is set up; `{"replace_token": true}` opens a secure rotation flow to replace
+/// an expired or rejected token without discarding the current token until the
+/// replacement is stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpstoxSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) replace_token: bool,
 }
 
 impl UpstoxSettings {
@@ -61,37 +64,16 @@ impl UpstoxSettings {
                 "renoa.upstox settings must be an object".to_owned(),
             ));
         }
-        let parsed: Self = serde_json::from_value(value).map_err(|error| {
+        serde_json::from_value(value).map_err(|error| {
             PluginError::Invalid(format!("renoa.upstox settings are invalid: {error}"))
-        })?;
-        if let Some(id) = parsed.credential_id.as_deref() {
-            validate_identity("credential_id", id)
-                .map_err(|error| PluginError::Invalid(error.to_string()))?;
-        }
-        Ok(parsed)
-    }
-
-    pub(crate) fn effective_credential_id(&self) -> &str {
-        self.credential_id
-            .as_deref()
-            .unwrap_or(DEFAULT_CREDENTIAL_ID)
-    }
-
-    pub(crate) fn for_agent(
-        database: &std::path::Path,
-        agent: AgentId,
-    ) -> Result<Self, PluginError> {
-        let db = catalog::open_verified(database)?;
-        Self::validate(settings::read_in(&db, agent, HostPluginId::Upstox)?)
+        })
     }
 }
 
 /// Host handles one turn needs to execute `renoa.upstox` tools.
 #[derive(Clone)]
 pub(crate) struct UpstoxTurn {
-    pub(crate) database: PathBuf,
     pub(crate) cache_directory: PathBuf,
-    pub(crate) agent: AgentId,
     pub(crate) session: SessionId,
     pub(crate) command: Option<CommandId>,
     pub(crate) authorizations: McpAuthorizationResolver,
@@ -101,17 +83,13 @@ pub(crate) struct UpstoxTurn {
 
 impl UpstoxTurn {
     pub(crate) fn production(
-        database: PathBuf,
         data_directory: &std::path::Path,
-        agent: AgentId,
         session: SessionId,
         command: Option<CommandId>,
         authorizations: McpAuthorizationResolver,
     ) -> Self {
         Self {
-            database,
             cache_directory: data_directory.join("upstox-cache"),
-            agent,
             session,
             command,
             authorizations,

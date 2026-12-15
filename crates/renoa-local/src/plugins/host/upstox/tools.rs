@@ -11,14 +11,14 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) use super::specs::Operation;
 use super::{
-    PLUGIN_ID, UpstoxSettings, UpstoxTurn,
+    CREDENTIAL_ID, PLUGIN_ID, UpstoxTurn,
     client::{UpstoxClient, UpstoxHttpError},
     instruments::{self, ExchangeScope},
+    option_chain::run_option_chain,
     specs::{
-        CandlesInput, IposInput, MarketStatusInput, NewsInput, OptionChainInput, QuotesInput,
-        SearchInput, build_spec, encode_path_segment, validate_candle_unit_interval,
-        validate_expiry, validate_instrument_keys, validate_iso_date, validate_path_id,
-        validate_single_key,
+        CandlesInput, IposInput, MarketStatusInput, NewsInput, QuotesInput, SearchInput,
+        build_spec, encode_path_segment, validate_candle_unit_interval, validate_instrument_keys,
+        validate_iso_date, validate_path_id, validate_single_key,
     },
 };
 use crate::mcp::{McpConnectionAuth, McpCredentialHeader};
@@ -41,31 +41,23 @@ impl UpstoxContext {
         Self { turn, client }
     }
 
-    fn client(&self) -> Result<&UpstoxClient, ToolError> {
+    pub(super) fn client(&self) -> Result<&UpstoxClient, ToolError> {
         self.client
             .as_ref()
             .map_err(|error| ToolError::internal(error.clone()))
     }
 
-    async fn resolve_credential(
+    pub(super) async fn resolve_credential(
         &self,
         call_id: &str,
         cancellation: CancellationToken,
     ) -> Result<McpCredentialHeader, ToolError> {
-        let settings = UpstoxSettings::for_agent(&self.turn.database, self.turn.agent)
-            .map_err(|error| ToolError::internal(error.to_string()))?;
-        let credential_id = settings.effective_credential_id().to_owned();
         let auth = McpConnectionAuth::SecretServiceBearer {
-            credential_id: credential_id.clone(),
+            credential_id: CREDENTIAL_ID.to_owned(),
         };
         let op_id = match self.turn.command {
             Some(cmd) => format!("upstox:{}:{cmd}:{call_id}", self.turn.session),
             None => format!("upstox:{}:{call_id}", self.turn.session),
-        };
-        let setup_hint = if credential_id == super::DEFAULT_CREDENTIAL_ID {
-            "settings {}".to_owned()
-        } else {
-            format!("settings {{\"credential_id\": \"{credential_id}\"}}")
         };
         let header = self
             .turn
@@ -80,12 +72,12 @@ impl UpstoxContext {
             .await
             .map_err(|error| {
                 ToolError::unavailable(format!(
-                    "Upstox Analytics Token (`{credential_id}`) is not configured or unavailable: {error}. Run plugin_manage configure_plugin with plugin_id `renoa.upstox` and {setup_hint} to store the read-only Analytics Token."
+                    "Upstox Analytics Token (`{CREDENTIAL_ID}`) is not configured or unavailable: {error}. Run plugin_manage configure_plugin with plugin_id `renoa.upstox` and settings {{}} to store the read-only Analytics Token (or settings {{\"replace_token\": true}} to rotate an expired token)."
                 ))
             })?;
         header.ok_or_else(|| {
             ToolError::unavailable(format!(
-                "Upstox Analytics Token (`{credential_id}`) is missing. Run plugin_manage configure_plugin with plugin_id `renoa.upstox` and {setup_hint} to set it up."
+                "Upstox Analytics Token (`{CREDENTIAL_ID}`) is missing. Run plugin_manage configure_plugin with plugin_id `renoa.upstox` and settings {{}} to set it up."
             ))
         })
     }
@@ -200,7 +192,7 @@ async fn run_quotes(
     let input: QuotesInput = crate::tool_input::decode(args)?;
     let mode = input.mode.as_deref().unwrap_or("full");
     let (path, max_keys, need_interval) = match mode {
-        "full" => ("/v3/market-quote/quotes", MAX_QUOTES_KEYS, false),
+        "full" => ("/v2/market-quote/quotes", MAX_QUOTES_KEYS, false),
         "ohlc" => ("/v3/market-quote/ohlc", MAX_QUOTES_KEYS, true),
         "ltp" => ("/v3/market-quote/ltp", MAX_QUOTES_KEYS, false),
         "option_greek" => ("/v3/market-quote/option-greek", MAX_GREEK_KEYS, false),
@@ -239,7 +231,7 @@ async fn run_candles(
     let input: CandlesInput = crate::tool_input::decode(args)?;
     let key = input.instrument_key.trim();
     validate_single_key(key)?;
-    validate_candle_unit_interval(&input.unit, input.interval)?;
+    validate_candle_unit_interval(&input.unit, input.interval, input.intraday)?;
     let encoded_key = encode_path_segment(key);
     let path = if input.intraday {
         format!(
@@ -366,32 +358,6 @@ async fn run_news(
         .map_err(map_http_error)
 }
 
-async fn run_option_chain(
-    ctx: &UpstoxContext,
-    call_id: &str,
-    args: Value,
-    cancellation: &CancellationToken,
-) -> Result<Value, ToolError> {
-    let input: OptionChainInput = crate::tool_input::decode(args)?;
-    let key = input.instrument_key.trim();
-    validate_single_key(key)?;
-    let mut query = vec![("instrument_key", key.to_owned())];
-    let path = if let Some(expiry) = input.expiry_date.as_deref() {
-        validate_expiry(expiry)?;
-        query.push(("expiry_date", expiry.to_owned()));
-        "/v2/option/chain"
-    } else {
-        "/v2/option/contract"
-    };
-    let cred = ctx
-        .resolve_credential(call_id, cancellation.clone())
-        .await?;
-    ctx.client()?
-        .get_json(path, &query, Some(&cred), cancellation)
-        .await
-        .map_err(map_http_error)
-}
-
 async fn run_market_status(
     ctx: &UpstoxContext,
     call_id: &str,
@@ -453,11 +419,13 @@ async fn run_market_status(
     }
 }
 
-fn map_http_error(error: UpstoxHttpError) -> ToolError {
+pub(super) fn map_http_error(error: UpstoxHttpError) -> ToolError {
     match error {
         UpstoxHttpError::Cancelled => ToolError::cancelled("Upstox request cancelled", false),
         UpstoxHttpError::InvalidUrl(msg) => ToolError::invalid_input(msg),
-        UpstoxHttpError::Unauthorized { .. } => ToolError::permission_denied(error.to_string()),
+        UpstoxHttpError::Unauthorized { .. } => ToolError::permission_denied(format!(
+            "{error}. Run plugin_manage configure_plugin with plugin_id `renoa.upstox` and settings {{\"replace_token\": true}} to securely rotate the Analytics Token."
+        )),
         other => ToolError::unavailable(other.to_string()),
     }
 }

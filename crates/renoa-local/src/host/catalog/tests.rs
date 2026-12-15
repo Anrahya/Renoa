@@ -1352,7 +1352,7 @@ fn schema_59_upgrades_and_cuts_over_to_schema_60_admitting_upstox_plugin() {
     upgraded
         .execute(
             "INSERT INTO host_agent_plugin_settings(agent_id, plugin_id, settings_json)
-             VALUES (?1, 'renoa.upstox', '{\"credential_id\":\"upstox.analytics\"}')",
+             VALUES (?1, 'renoa.upstox', '{}')",
             [agent],
         )
         .expect("schema 60 admits renoa.upstox settings");

@@ -152,16 +152,43 @@ pub(crate) async fn search(
 
 fn matches_type(rec: &InstrumentRecord, want: &str) -> bool {
     if want == "ETF" {
-        let is_eq = matches!(rec.instrument_type.as_str(), "EQ" | "E");
-        let name_u = rec.name.to_ascii_uppercase();
-        let sym_u = rec.trading_symbol.to_ascii_uppercase();
-        return is_eq
-            && (name_u.contains("ETF")
-                || sym_u.ends_with("BEES")
-                || sym_u.ends_with("ETF")
-                || sym_u.ends_with("IETF"));
+        return is_etf(rec);
     }
     rec.instrument_type.eq_ignore_ascii_case(want) || rec.segment.eq_ignore_ascii_case(want)
+}
+
+/// Exchange-aware ETF classifier for Upstox BOD masters.
+///
+/// NSE lists cash ETFs under `NSE_EQ` + `instrument_type = "EQ"`, whereas BSE
+/// stores exchange trading groups (`B`, `E`, `F`, ...) in `instrument_type`
+/// under `BSE_EQ` (for example `NIFTYBEES` and `BANKBEES` are in group `B`).
+/// Indian corporate equities carry `INE*` ISINs while ETFs/funds carry `INF*`.
+fn is_etf(rec: &InstrumentRecord) -> bool {
+    let cash_segment = match rec.segment.as_str() {
+        "NSE_EQ" => rec.instrument_type.eq_ignore_ascii_case("EQ"),
+        "BSE_EQ" => true,
+        "" => {
+            rec.exchange.eq_ignore_ascii_case("BSE")
+                || matches!(rec.instrument_type.as_str(), "EQ" | "E")
+        }
+        _ => false,
+    };
+    if !cash_segment {
+        return false;
+    }
+    let is_corporate_equity = rec
+        .isin
+        .as_deref()
+        .is_some_and(|isin| isin.to_ascii_uppercase().starts_with("INE"));
+    if is_corporate_equity {
+        return false;
+    }
+    let name_u = rec.name.to_ascii_uppercase();
+    let sym_u = rec.trading_symbol.to_ascii_uppercase();
+    let name_has_etf = name_u
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "ETF");
+    name_has_etf || sym_u.ends_with("BEES") || sym_u.ends_with("ETF") || sym_u.ends_with("IETF")
 }
 
 /// Lower score = better match.
@@ -218,13 +245,15 @@ async fn load_exchange(
 
     let disk_path = cache_dir.join(format!("{exchange}.json.gz"));
     let disk_path_for_read = disk_path.clone();
-    let disk_records =
+    let disk_entry =
         tokio::task::spawn_blocking(move || read_and_decode_disk_cache(&disk_path_for_read, now))
             .await
             .map_err(|error| UpstoxHttpError::Transport(error.to_string()))?;
 
-    let records = if let Some(records) = disk_records {
-        records
+    let (loaded_at, records) = if let Some((modified, records)) = disk_entry {
+        // Preserve the snapshot's original disk modification time so promoting
+        // a disk snapshot after a Host restart does not extend its 12h TTL.
+        (modified, records)
     } else {
         let path = format!("/market-quote/instruments/exchange/{exchange}.json.gz");
         let downloaded = client
@@ -232,13 +261,14 @@ async fn load_exchange(
             .await?;
         let disk_path_for_write = disk_path.clone();
         // Validate & decode BEFORE writing to disk so corrupt responses leave zero residue.
-        tokio::task::spawn_blocking(move || {
+        let parsed = tokio::task::spawn_blocking(move || {
             let parsed = decode_gz_instruments(&downloaded)?;
             let _ = write_disk_cache(&disk_path_for_write, &downloaded);
             Ok::<Vec<InstrumentRecord>, UpstoxHttpError>(parsed)
         })
         .await
-        .map_err(|error| UpstoxHttpError::Transport(error.to_string()))??
+        .map_err(|error| UpstoxHttpError::Transport(error.to_string()))??;
+        (SystemTime::now(), parsed)
     };
 
     let records = Arc::new(records);
@@ -246,7 +276,7 @@ async fn load_exchange(
     guard.insert(
         cache_key,
         CachedExchange {
-            loaded_at: now,
+            loaded_at,
             records: Arc::clone(&records),
         },
     );
@@ -263,7 +293,10 @@ fn is_fresh(when: SystemTime, now: SystemTime) -> bool {
     now.duration_since(when).is_ok_and(|age| age < CACHE_TTL)
 }
 
-fn read_and_decode_disk_cache(path: &Path, now: SystemTime) -> Option<Vec<InstrumentRecord>> {
+fn read_and_decode_disk_cache(
+    path: &Path,
+    now: SystemTime,
+) -> Option<(SystemTime, Vec<InstrumentRecord>)> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
     if !is_fresh(modified, now) || meta.len() == 0 || meta.len() > MAX_GZ_BYTES as u64 {
@@ -271,7 +304,7 @@ fn read_and_decode_disk_cache(path: &Path, now: SystemTime) -> Option<Vec<Instru
     }
     let bytes = fs::read(path).ok()?;
     if let Ok(records) = decode_gz_instruments(&bytes) {
-        Some(records)
+        Some((modified, records))
     } else {
         let _ = fs::remove_file(path);
         None

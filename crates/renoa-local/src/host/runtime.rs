@@ -291,9 +291,7 @@ fn protocol_bindings_with_commands(
     ));
     controls.extend(crate::plugins::host::upstox::bindings(
         crate::plugins::host::upstox::UpstoxTurn::production(
-            host.database.clone(),
             host.home.path(),
-            agent,
             session_id,
             command_id,
             host.mcp_authorizations.clone(),

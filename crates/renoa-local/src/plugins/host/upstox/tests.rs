@@ -2,6 +2,7 @@ use std::{
     fmt::Write as _,
     io::Write as _,
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
 
 use flate2::{Compression, write::GzEncoder};
@@ -15,8 +16,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CANDLES, IPOS, MARKET_STATUS, NEWS, OPTION_CHAIN, PLUGIN_ID, QUOTES, SEARCH_INSTRUMENTS,
-    UpstoxSettings, UpstoxTurn, bindings,
+    CANDLES, CREDENTIAL_ID, IPOS, MARKET_STATUS, NEWS, OPTION_CHAIN, PLUGIN_ID, QUOTES,
+    SEARCH_INSTRUMENTS, UpstoxSettings, UpstoxTurn, bindings,
 };
 use crate::{
     host::catalog,
@@ -109,8 +110,14 @@ fn gzip_json(value: &Value) -> Vec<u8> {
 
 fn fake_secret_tool(dir: &std::path::Path, token: &str) -> std::path::PathBuf {
     let script = dir.join("fake-secret-tool.sh");
-    std::fs::write(&script, format!("#!/bin/sh\nprintf '%s' '{token}'\n"))
-        .expect("write fake secret-tool");
+    // Only return the token when queried for the dedicated `renoa.upstox.analytics` slot.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *\"{CREDENTIAL_ID}\"*) printf '%s' '{token}' ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    )
+    .expect("write fake secret-tool");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -126,7 +133,7 @@ fn make_turn(
     api_origin: String,
     assets_origin: String,
     token: &str,
-) -> UpstoxTurn {
+) -> (UpstoxTurn, std::path::PathBuf, AgentId) {
     let db = dir.join("host.sqlite3");
     catalog::initialize(&db).expect("init catalog");
     let agent = AgentId::new();
@@ -135,16 +142,18 @@ fn make_turn(
     let secret_tool = fake_secret_tool(dir, token);
     let credentials = McpCredentialResolver::with_executables(dir.join("no-gh"), secret_tool);
     let authorizations = McpAuthorizationResolver::new(&mcp_catalog, None, credentials);
-    UpstoxTurn {
-        database: db,
-        cache_directory: dir.join("upstox-cache"),
+    (
+        UpstoxTurn {
+            cache_directory: dir.join("upstox-cache"),
+            session: SessionId::new(),
+            command: Some(CommandId::new()),
+            authorizations,
+            api_origin,
+            assets_origin,
+        },
+        db,
         agent,
-        session: SessionId::new(),
-        command: Some(CommandId::new()),
-        authorizations,
-        api_origin,
-        assets_origin,
-    }
+    )
 }
 
 async fn run_tool(
@@ -207,12 +216,14 @@ fn plugin_registration_and_settings_validation() {
     );
 
     let default = UpstoxSettings::validate(json!({})).expect("empty settings valid");
-    assert_eq!(default.effective_credential_id(), "upstox.analytics");
-    let custom =
-        UpstoxSettings::validate(json!({"credential_id": "upstox.alt"})).expect("custom valid");
-    assert_eq!(custom.effective_credential_id(), "upstox.alt");
+    assert!(!default.replace_token);
+    let rotate =
+        UpstoxSettings::validate(json!({"replace_token": true})).expect("replace_token valid");
+    assert!(rotate.replace_token);
+    // Arbitrary credential_id must be rejected so unrelated Host secrets cannot be sent to Upstox.
+    assert!(UpstoxSettings::validate(json!({"credential_id": "github.token"})).is_err());
+    assert!(UpstoxSettings::validate(json!({"credential_id": "upstox.analytics"})).is_err());
     assert!(UpstoxSettings::validate(json!({"unknown": 1})).is_err());
-    assert!(UpstoxSettings::validate(json!({"credential_id": "../bad"})).is_err());
     assert!(UpstoxSettings::validate(json!("not-object")).is_err());
 }
 
@@ -276,7 +287,8 @@ async fn all_seven_tools_execute_strictly_get_with_auth_and_cache() {
     .await;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let tools = bindings(make_turn(dir.path(), origin.clone(), origin, secret));
+    let (turn, _, _) = make_turn(dir.path(), origin.clone(), origin, secret);
+    let tools = bindings(turn);
 
     // 1. Instrument search (public, ETF filter + disk/memory cache)
     let res = run_tool(
@@ -303,7 +315,26 @@ async fn all_seven_tools_execute_strictly_get_with_auth_and_cache() {
         "RELIANCE"
     );
 
-    // 2. Quotes (OHLC v3)
+    // 2a. Quotes default mode ("full") MUST hit v2 (/v2/market-quote/quotes), not nonexistent v3.
+    let res = run_tool(
+        &tools,
+        QUOTES,
+        "c2a",
+        json!({"instrument_keys": ["NSE_EQ|INE002A01018"]}),
+    )
+    .await;
+    let v = result_json(&res);
+    assert_eq!(v["echo_method"], "GET");
+    assert!(
+        v["echo_target"]
+            .as_str()
+            .unwrap()
+            .starts_with("/v2/market-quote/quotes?instrument_key="),
+        "default full quote must hit /v2/market-quote/quotes, got {:?}",
+        v["echo_target"]
+    );
+
+    // 2b. Quotes (OHLC v3)
     let res = run_tool(
         &tools,
         QUOTES,
@@ -371,12 +402,12 @@ async fn all_seven_tools_execute_strictly_get_with_auth_and_cache() {
             .contains("category=instrument_keys")
     );
 
-    // 6. Option chain
+    // 6. Option chain (exact YYYY-MM-DD expiry)
     let res = run_tool(
         &tools,
         OPTION_CHAIN,
         "c6",
-        json!({"instrument_key": "NSE_INDEX|Nifty 50", "expiry_date": "current_week"}),
+        json!({"instrument_key": "NSE_INDEX|Nifty 50", "expiry_date": "2026-06-25"}),
     )
     .await;
     assert!(
@@ -448,7 +479,8 @@ async fn token_is_redacted_and_redirects_and_bad_inputs_are_refused() {
     .await;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let tools = bindings(make_turn(dir.path(), origin.clone(), origin, secret));
+    let (turn, _, _) = make_turn(dir.path(), origin.clone(), origin, secret);
+    let tools = bindings(turn);
 
     // Invalid inputs must fail BEFORE any HTTP call.
     let bad = run_tool(&tools, IPOS, "b1", json!({"ipo_id": "../secret"})).await;
@@ -547,9 +579,7 @@ async fn long_jwt_token_is_redacted_before_truncation_and_in_json_keys() {
     .await;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let turn = make_turn(dir.path(), origin.clone(), origin, &long_jwt);
-    let db = turn.database.clone();
-    let agent = turn.agent;
+    let (turn, db, agent) = make_turn(dir.path(), origin.clone(), origin, &long_jwt);
     let tools = bindings(turn);
 
     // 1. Long >400-char JWT in 401 error body must be fully redacted (not truncated raw!).
@@ -610,7 +640,8 @@ async fn long_jwt_token_is_redacted_before_truncation_and_in_json_keys() {
     let dot = run_tool(&tools, IPOS, "dot", json!({"ipo_id": "."})).await;
     assert!(dot.is_error);
 
-    // 5. preflight_configure enforces agent existence, exact replay, and conflict before side effects.
+    // 5. preflight_configure enforces agent existence, exact replay, and conflict before side effects,
+    //    and keeps persistent settings empty `{}` after `replace_token: true`.
     let bogus_agent = AgentId::new();
     assert!(
         crate::plugins::host::settings::preflight_configure(
@@ -626,15 +657,20 @@ async fn long_jwt_token_is_redacted_before_truncation_and_in_json_keys() {
         &db,
         agent,
         HostPluginId::Upstox,
-        json!({"credential_id": "upstox.analytics"}),
+        json!({"replace_token": true}),
         "op-1",
     )
     .expect("configure");
+    assert_eq!(stored.settings, json!({}));
+    assert_eq!(
+        crate::plugins::host::settings::read(&db, agent, HostPluginId::Upstox).expect("read"),
+        json!({})
+    );
     let replayed = crate::plugins::host::settings::preflight_configure(
         &db,
         agent,
         HostPluginId::Upstox,
-        json!({"credential_id": "upstox.analytics"}),
+        json!({"replace_token": true}),
         "op-1",
     )
     .expect("replay preflight");
@@ -644,9 +680,495 @@ async fn long_jwt_token_is_redacted_before_truncation_and_in_json_keys() {
             &db,
             agent,
             HostPluginId::Upstox,
-            json!({"credential_id": "upstox.other"}),
+            json!({}),
             "op-1",
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn bse_etf_search_includes_group_b_funds_and_excludes_non_etf_equities() {
+    let bod_bse = gzip_json(&json!([
+        {
+            "instrument_key": "BSE_EQ|INF204KB14I2",
+            "trading_symbol": "NIFTYBEES",
+            "name": "NIPPON INDIA ETF NIFTY BEES",
+            "exchange": "BSE",
+            "segment": "BSE_EQ",
+            "instrument_type": "B",
+            "isin": "INF204KB14I2"
+        },
+        {
+            "instrument_key": "BSE_EQ|INF204KB15I9",
+            "trading_symbol": "BANKBEES",
+            "name": "NIPPON INDIA ETF BANK BEES",
+            "exchange": "BSE",
+            "segment": "BSE_EQ",
+            "instrument_type": "B",
+            "isin": "INF204KB15I9"
+        },
+        {
+            "instrument_key": "BSE_EQ|INF204KB17I5",
+            "trading_symbol": "GOLDBEES",
+            "name": "NIPPON INDIA ETF GOLD BEES",
+            "exchange": "BSE",
+            "segment": "BSE_EQ",
+            "instrument_type": "E",
+            "isin": "INF204KB17I5"
+        },
+        {
+            "instrument_key": "BSE_EQ|INF740KA1EU7",
+            "trading_symbol": "LIQUIDETF",
+            "name": "DSP NIFTY 1D Rate Liquid ETF",
+            "exchange": "BSE",
+            "segment": "BSE_EQ",
+            "instrument_type": "F",
+            "isin": "INF740KA1EU7"
+        },
+        {
+            "instrument_key": "BSE_EQ|INE999A01018",
+            "trading_symbol": "BEESCORP",
+            "name": "BEES CORPORATE SERVICES LTD",
+            "exchange": "BSE",
+            "segment": "BSE_EQ",
+            "instrument_type": "B",
+            "isin": "INE999A01018"
+        },
+        {
+            "instrument_key": "BSE_EQ|INE888A01018",
+            "trading_symbol": "NETFLIXIN",
+            "name": "NETFLIX INDIA LTD",
+            "exchange": "BSE",
+            "segment": "BSE_EQ",
+            "instrument_type": "B",
+            "isin": "INE888A01018"
+        }
+    ]));
+
+    let (origin, _) = start_mock_server(move |req| {
+        assert_eq!(req.target, "/market-quote/instruments/exchange/BSE.json.gz");
+        MockReply {
+            status: 200,
+            content_type: "application/gzip",
+            location: None,
+            body: bod_bse.clone(),
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (turn, _, _) = make_turn(dir.path(), origin.clone(), origin, "tok");
+    let tools = bindings(turn);
+
+    let bees = result_json(
+        &run_tool(
+            &tools,
+            SEARCH_INSTRUMENTS,
+            "bse1",
+            json!({"query": "BEES", "exchange": "BSE", "instrument_type": "ETF"}),
+        )
+        .await,
+    );
+    let syms: Vec<&str> = bees["instruments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trading_symbol"].as_str().unwrap())
+        .collect();
+    assert!(syms.contains(&"NIFTYBEES"), "got {syms:?}");
+    assert!(syms.contains(&"BANKBEES"), "got {syms:?}");
+    assert!(syms.contains(&"GOLDBEES"), "got {syms:?}");
+    assert!(
+        !syms.contains(&"BEESCORP"),
+        "non-ETF group B leaked: {syms:?}"
+    );
+
+    let netflix = result_json(
+        &run_tool(
+            &tools,
+            SEARCH_INSTRUMENTS,
+            "bse2",
+            json!({"query": "NETFLIX", "exchange": "BSE", "instrument_type": "ETF"}),
+        )
+        .await,
+    );
+    assert_eq!(netflix["count"], 0);
+
+    let liquid = result_json(
+        &run_tool(
+            &tools,
+            SEARCH_INSTRUMENTS,
+            "bse3",
+            json!({"query": "LIQUIDETF", "exchange": "BSE", "instrument_type": "ETF"}),
+        )
+        .await,
+    );
+    assert_eq!(liquid["count"], 1);
+    assert_eq!(liquid["instruments"][0]["trading_symbol"], "LIQUIDETF");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn option_chain_paginates_large_contracts_and_chains_and_rejects_relative_expiry() {
+    // Realistic ~400-byte contracts (300 records ≈ 120 KiB > 50 KiB tool cap).
+    let contracts: Vec<Value> = (0..300)
+        .map(|i| {
+            let strike = 20000.0 + f64::from(i) * 50.0;
+            let expiry = if i % 2 == 0 {
+                "2026-06-25"
+            } else {
+                "2026-07-02"
+            };
+            json!({
+                "name": "NIFTY",
+                "segment": "NSE_FO",
+                "exchange": "NSE",
+                "expiry": expiry,
+                "weekly": true,
+                "instrument_key": format!("NSE_FO|{i:06}"),
+                "exchange_token": format!("{i:06}"),
+                "trading_symbol": format!("NIFTY {strike:.0} CE {expiry}"),
+                "tick_size": 5.0,
+                "lot_size": 75,
+                "instrument_type": "CE",
+                "freeze_quantity": 1800.0,
+                "underlying_key": "NSE_INDEX|Nifty 50",
+                "underlying_type": "INDEX",
+                "underlying_symbol": "NIFTY",
+                "strike_price": strike,
+                "minimum_lot": 75
+            })
+        })
+        .collect();
+    let contracts_body =
+        serde_json::to_vec(&json!({"status": "success", "data": contracts})).expect("contracts");
+    assert!(contracts_body.len() > crate::output::MAX_TOOL_OUTPUT_BYTES);
+
+    // Realistic ~1.1 KiB option chain strikes (120 records ≈ 132 KiB > 50 KiB tool cap).
+    let chain: Vec<Value> = (0..120)
+        .map(|i| {
+            let strike = 22000.0 + f64::from(i) * 50.0;
+            json!({
+                "expiry": "2026-06-25",
+                "pcr": 1.12,
+                "strike_price": strike,
+                "underlying_key": "NSE_INDEX|Nifty 50",
+                "underlying_spot_price": 24500.5,
+                "call_options": {
+                    "instrument_key": format!("NSE_FO|CE{i:05}"),
+                    "market_data": {
+                        "ltp": 120.5, "volume": 123_456, "oi": 543_210, "close_price": 118.0,
+                        "bid_price": 120.0, "bid_qty": 750, "ask_price": 121.0, "ask_qty": 900,
+                        "prev_oi": 500_000
+                    },
+                    "option_greeks": {"vega": 10.1, "theta": -8.2, "gamma": 0.001, "delta": 0.52, "iv": 13.4, "pop": 48.2}
+                },
+                "put_options": {
+                    "instrument_key": format!("NSE_FO|PE{i:05}"),
+                    "market_data": {
+                        "ltp": 115.25, "volume": 223_456, "oi": 643_210, "close_price": 112.0,
+                        "bid_price": 115.0, "bid_qty": 600, "ask_price": 115.5, "ask_qty": 825,
+                        "prev_oi": 600_000
+                    },
+                    "option_greeks": {"vega": 10.2, "theta": -7.9, "gamma": 0.001, "delta": -0.48, "iv": 13.8, "pop": 51.8}
+                }
+            })
+        })
+        .collect();
+    let chain_body =
+        serde_json::to_vec(&json!({"status": "success", "data": chain})).expect("chain");
+    assert!(chain_body.len() > crate::output::MAX_TOOL_OUTPUT_BYTES);
+
+    let (origin, recorded) = start_mock_server(move |req| {
+        if req.target.starts_with("/v2/option/contract") {
+            return MockReply {
+                status: 200,
+                content_type: "application/json",
+                location: None,
+                body: contracts_body.clone(),
+            };
+        }
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            location: None,
+            body: chain_body.clone(),
+        }
+    })
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (turn, _, _) = make_turn(dir.path(), origin.clone(), origin, "tok");
+    let tools = bindings(turn);
+
+    // 1. Relative expiry names must be rejected BEFORE any HTTP call.
+    let bad = run_tool(
+        &tools,
+        OPTION_CHAIN,
+        "rel",
+        json!({"instrument_key": "NSE_INDEX|Nifty 50", "expiry_date": "current_week"}),
+    )
+    .await;
+    assert!(bad.is_error);
+    assert!(recorded.lock().expect("lock").is_empty());
+
+    // 2. Explicit `view: "contracts"` WITH `expiry_date` must stay on /v2/option/contract.
+    let filtered_contracts = result_json(
+        &run_tool(
+            &tools,
+            OPTION_CHAIN,
+            "vc1",
+            json!({
+                "instrument_key": "NSE_INDEX|Nifty 50",
+                "view": "contracts",
+                "expiry_date": "2026-06-25",
+                "limit": 10
+            }),
+        )
+        .await,
+    );
+    assert_eq!(filtered_contracts["view"], "contracts");
+    assert_eq!(
+        filtered_contracts["available_expiries"],
+        json!(["2026-06-25", "2026-07-02"])
+    );
+    let contract_target = recorded
+        .lock()
+        .expect("lock")
+        .last()
+        .unwrap()
+        .target
+        .clone();
+    assert!(
+        contract_target.starts_with("/v2/option/contract?")
+            && contract_target.contains("expiry_date=2026-06-25"),
+        "expected /v2/option/contract with expiry_date, got {contract_target}"
+    );
+
+    // 3. Walk ALL 300 contracts via `next_offset` with zero records lost and every page within cap.
+    let mut collected_contracts = Vec::new();
+    let mut offset = 0usize;
+    let mut pages = 0usize;
+    loop {
+        let res = run_tool(
+            &tools,
+            OPTION_CHAIN,
+            &format!("cp{pages}"),
+            json!({
+                "instrument_key": "NSE_INDEX|Nifty 50",
+                "offset": offset,
+                "limit": 200
+            }),
+        )
+        .await;
+        assert!(result_text(&res).len() <= crate::output::MAX_TOOL_OUTPUT_BYTES);
+        let page = result_json(&res);
+        assert!(
+            page.get("truncated").is_none(),
+            "must paginate, not truncate"
+        );
+        assert_eq!(page["total_records"], 300);
+        for rec in page["data"].as_array().unwrap() {
+            collected_contracts.push(rec["instrument_key"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        if page["has_more"] == json!(true) {
+            offset = usize::try_from(page["next_offset"].as_u64().unwrap()).unwrap();
+        } else {
+            break;
+        }
+    }
+    assert!(
+        pages >= 2,
+        "large contracts response should span multiple pages"
+    );
+    assert_eq!(collected_contracts.len(), 300);
+    assert_eq!(collected_contracts[0], "NSE_FO|000000");
+    assert_eq!(collected_contracts[299], "NSE_FO|000299");
+
+    // 4. Walk ALL 120 option-chain strikes via `next_offset`, plus test strike range filter.
+    let mut collected_strikes = Vec::new();
+    let mut offset = 0usize;
+    let mut chain_pages = 0usize;
+    loop {
+        let res = run_tool(
+            &tools,
+            OPTION_CHAIN,
+            &format!("oc{chain_pages}"),
+            json!({
+                "instrument_key": "NSE_INDEX|Nifty 50",
+                "expiry_date": "2026-06-25",
+                "offset": offset,
+                "limit": 200
+            }),
+        )
+        .await;
+        assert!(result_text(&res).len() <= crate::output::MAX_TOOL_OUTPUT_BYTES);
+        let page = result_json(&res);
+        assert!(
+            page.get("truncated").is_none(),
+            "must paginate, not truncate"
+        );
+        assert_eq!(page["total_records"], 120);
+        for rec in page["data"].as_array().unwrap() {
+            collected_strikes.push(rec["strike_price"].as_f64().unwrap());
+        }
+        chain_pages += 1;
+        if page["has_more"] == json!(true) {
+            offset = usize::try_from(page["next_offset"].as_u64().unwrap()).unwrap();
+        } else {
+            break;
+        }
+    }
+    assert!(
+        chain_pages >= 2,
+        "large chain response should span multiple pages"
+    );
+    assert_eq!(collected_strikes.len(), 120);
+
+    let strike_window = result_json(
+        &run_tool(
+            &tools,
+            OPTION_CHAIN,
+            "band",
+            json!({
+                "instrument_key": "NSE_INDEX|Nifty 50",
+                "expiry_date": "2026-06-25",
+                "min_strike": 24400.0,
+                "max_strike": 24600.0
+            }),
+        )
+        .await,
+    );
+    assert_eq!(strike_window["total_records"], 5);
+    assert_eq!(strike_window["has_more"], false);
+}
+
+#[tokio::test]
+async fn intraday_candles_reject_weeks_and_months_while_historical_allows_them() {
+    let (origin, recorded) = start_mock_server(|req| MockReply {
+        status: 200,
+        content_type: "application/json",
+        location: None,
+        body: serde_json::to_vec(&json!({"status": "success", "target": req.target})).unwrap(),
+    })
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (turn, _, _) = make_turn(dir.path(), origin.clone(), origin, "tok");
+    let tools = bindings(turn);
+
+    for bad_unit in ["weeks", "months"] {
+        let res = run_tool(
+            &tools,
+            CANDLES,
+            bad_unit,
+            json!({
+                "instrument_key": "NSE_EQ|INE002A01018",
+                "unit": bad_unit,
+                "interval": 1,
+                "intraday": true
+            }),
+        )
+        .await;
+        assert!(res.is_error, "intraday {bad_unit} must fail");
+    }
+    assert!(
+        recorded.lock().expect("lock").is_empty(),
+        "unsupported intraday units must fail before HTTP"
+    );
+
+    let hist = result_json(
+        &run_tool(
+            &tools,
+            CANDLES,
+            "hist-w",
+            json!({
+                "instrument_key": "NSE_EQ|INE002A01018",
+                "unit": "weeks",
+                "interval": 1,
+                "intraday": false,
+                "to_date": "2026-12-15"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        hist["target"],
+        "/v3/historical-candle/NSE_EQ%7CINE002A01018/weeks/1/2026-12-15"
+    );
+}
+
+#[tokio::test]
+async fn disk_cache_reload_preserves_original_mtime_freshness() {
+    let fresh_bod = gzip_json(&json!([{
+        "instrument_key": "NSE_EQ|INE002A01018",
+        "trading_symbol": "FRESHRELIANCE",
+        "name": "FRESH RELIANCE",
+        "exchange": "NSE",
+        "segment": "NSE_EQ",
+        "instrument_type": "EQ"
+    }]));
+    let stale_bod = gzip_json(&json!([{
+        "instrument_key": "NSE_EQ|INE002A01018",
+        "trading_symbol": "STALERELIANCE",
+        "name": "STALE RELIANCE",
+        "exchange": "NSE",
+        "segment": "NSE_EQ",
+        "instrument_type": "EQ"
+    }]));
+
+    let (origin, recorded) = start_mock_server(move |_| MockReply {
+        status: 200,
+        content_type: "application/gzip",
+        location: None,
+        body: fresh_bod.clone(),
+    })
+    .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (turn, _, _) = make_turn(dir.path(), origin.clone(), origin, "tok");
+    let tools = bindings(turn);
+
+    let cache_dir = dir.path().join("upstox-cache");
+    std::fs::create_dir_all(&cache_dir).expect("mkdir");
+    let disk_file = cache_dir.join("NSE.json.gz");
+    std::fs::write(&disk_file, &stale_bod).expect("write disk cache");
+    // Set mtime to ~1.5s before the 12-hour TTL expires (wide enough for busy CI runners).
+    let almost_expired = SystemTime::now() - Duration::from_hours(12) + Duration::from_millis(1500);
+    std::fs::File::options()
+        .write(true)
+        .open(&disk_file)
+        .expect("open")
+        .set_modified(almost_expired)
+        .expect("set mtime");
+
+    // First lookup promotes the almost-expired disk snapshot without an HTTP fetch.
+    let first = result_json(
+        &run_tool(
+            &tools,
+            SEARCH_INSTRUMENTS,
+            "m1",
+            json!({"query": "RELIANCE"}),
+        )
+        .await,
+    );
+    assert_eq!(first["instruments"][0]["trading_symbol"], "STALERELIANCE");
+    assert!(recorded.lock().expect("lock").is_empty());
+
+    // Wait past the original 12-hour TTL: promoted memory entry must expire and refresh via HTTP.
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let second = result_json(
+        &run_tool(
+            &tools,
+            SEARCH_INSTRUMENTS,
+            "m2",
+            json!({"query": "RELIANCE"}),
+        )
+        .await,
+    );
+    assert_eq!(second["instruments"][0]["trading_symbol"], "FRESHRELIANCE");
+    assert_eq!(recorded.lock().expect("lock").len(), 1);
 }

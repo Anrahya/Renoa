@@ -230,16 +230,27 @@ impl PluginManager {
                         return Ok(PluginOutcome::HostSettings(replayed));
                     }
                     let auth = crate::mcp::McpConnectionAuth::SecretServiceBearer {
-                        credential_id: parsed.effective_credential_id().to_owned(),
+                        credential_id: crate::plugins::host::upstox::CREDENTIAL_ID.to_owned(),
                     };
-                    self.authorizations()
-                        .ensure_credentials(
-                            &auth,
-                            invocation.operation_id,
-                            invocation.updates,
-                            invocation.cancellation.clone(),
-                        )
-                        .await?;
+                    if parsed.replace_token {
+                        self.authorizations()
+                            .replace_credentials(
+                                &auth,
+                                invocation.operation_id,
+                                invocation.updates,
+                                invocation.cancellation.clone(),
+                            )
+                            .await?;
+                    } else {
+                        self.authorizations()
+                            .ensure_credentials(
+                                &auth,
+                                invocation.operation_id,
+                                invocation.updates,
+                                invocation.cancellation.clone(),
+                            )
+                            .await?;
+                    }
                 }
                 Ok(PluginOutcome::HostSettings(
                     tokio::task::spawn_blocking(move || {
