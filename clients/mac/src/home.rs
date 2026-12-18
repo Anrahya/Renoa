@@ -307,6 +307,7 @@ impl Home {
             task_id: chat,
             text,
             context: None,
+            attachments: Vec::new(),
             steer: false,
             sent: Some(sent),
         };

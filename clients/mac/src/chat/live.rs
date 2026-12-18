@@ -184,6 +184,23 @@ impl Transcript {
         std::mem::take(&mut self.live_library_events)
     }
 
+    /// Adds an owner line carrying optional file/image attachments.
+    pub(super) fn say_owner(&mut self, text: &str, attachments: Vec<renoa_protocol::Attachment>) {
+        let text = text.trim();
+        if !text.is_empty() || !attachments.is_empty() {
+            self.lines.push(Line {
+                speaker: Speaker::Owner,
+                text: text.to_owned(),
+                failed: false,
+                at_ms: None,
+                attachments,
+                trace: Vec::new(),
+                library_updates: Vec::new(),
+            });
+            self.arrived.push(Some(Instant::now()));
+        }
+    }
+
     /// Adds a line, unless it says nothing. An agent exchange or system-run
     /// chip always shows: its label says something even when its text is empty.
     pub(super) fn say(
@@ -220,6 +237,7 @@ impl Transcript {
                 text: text.to_owned(),
                 failed,
                 at_ms,
+                attachments: Vec::new(),
                 trace,
                 library_updates,
             });
@@ -252,6 +270,7 @@ impl Transcript {
             text: note.label,
             failed: false,
             at_ms: Some(note.started_at_ms).or(at_ms),
+            attachments: Vec::new(),
             trace: tools,
             library_updates,
         });

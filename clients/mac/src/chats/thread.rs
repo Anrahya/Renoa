@@ -7,22 +7,25 @@ mod header;
 mod library_card;
 pub(crate) mod links;
 mod prose;
+mod row;
 mod trace;
 pub(crate) mod visuals;
 #[cfg(test)]
 pub(super) use visuals::{action_element_id, card_element_id};
 
+use row::Row;
+
 use chrono::Local;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, ParentElement as _,
-    SharedString, StyleRefinement, Styled as _, Window,
+    AnyElement, ClickEvent, Context, Entity, ExternalPaths, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StyleRefinement, Styled as _, Window,
     component::message_scroller::MessageScroller, div, prelude::FluentBuilder as _,
 };
 use renoa_rcp_wire::TaskId;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::{Chats, Row};
+use super::{Chats, keys};
 use crate::{
     chat::{Speaker, Transcript, app_chat_task_id},
     face::{Face, Look, Mood},
@@ -32,13 +35,13 @@ use crate::{
 };
 
 /// The widest the conversation runs.
-const COLUMN: f32 = 680.;
+const COLUMN: f32 = 710.;
 
 /// Shown over the composer while the agent works and something is typed.
 const STEER_HINT: &str = "Enter tells it now · Ctrl+Enter sends it once it's done";
 
 /// The height of the name over the conversation, which the lines scroll under.
-const HEADER: f32 = 76.;
+const HEADER: f32 = 78.;
 
 /// Who is talking in the open chat, as each row draws them.
 #[derive(Clone)]
@@ -97,12 +100,19 @@ impl Chats {
         let talking = transcript.is_some_and(Transcript::speaking);
         let empty = chosen.is_some() && self.rows() == 0 && !working;
         let typing = !self.composer.read(cx).value().trim().is_empty();
-        let sendable = self.linked && typing;
+        let has_staged = task_id.is_some_and(|id| self.attachments.has_staged(id));
+        let uploading = task_id.and_then(|id| self.attachments.uploading(id));
+        let sendable = self.linked && uploading.is_none() && (typing || has_staged);
         let failed = task_id
             .and_then(|task_id| {
-                self.unsent
-                    .contains(&task_id)
-                    .then_some("Your message didn't send. Try again.".to_owned())
+                self.attachments
+                    .notice(task_id)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.unsent
+                            .contains(&task_id)
+                            .then_some("Your message didn't send. Try again.".to_owned())
+                    })
                     .or_else(|| self.stop_notices.get(&task_id).map(|s| (*s).to_owned()))
             })
             .or_else(|| self.dictation.notice.clone());
@@ -111,6 +121,7 @@ impl Chats {
             .and_then(|host_id| self.home.read(cx).ask_for_agent(host_id));
         let notice = failed
             .map(|failed| (failed, palette.danger))
+            .or_else(|| uploading.map(|u| (u.label(), palette.secondary)))
             .or_else(|| {
                 self.dictation
                     .status_hint()
@@ -146,13 +157,24 @@ impl Chats {
                 .shadow_md()
         })
         .flex_1();
+        let drop_border = palette.clay.opacity(0.65);
+        let drop_tint = palette.clay.opacity(0.05);
         div()
+            .id("chat-drop-zone")
             .flex_1()
             .min_w_0()
             .h_full()
             .relative()
             .flex()
             .flex_col()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(drop_tint).border_2().border_color(drop_border)
+            })
+            .on_drop(
+                cx.listener(|this: &mut Self, paths: &ExternalPaths, window, cx| {
+                    this.on_drop_paths(paths, window, cx);
+                }),
+            )
             .child(thread)
             .when(empty, |column| {
                 column.child(empty_chat(&agent, purpose, palette))
@@ -163,9 +185,20 @@ impl Chats {
                         this.open_profile(task_id, window, cx);
                     })
                 });
-                let toggle_stage = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
-                    this.toggle_companion(window, cx);
-                });
+                let uses_presence = primary && crate::face::stage::stage_pack().is_some();
+                let toggle_stage =
+                    cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
+                        if uses_presence {
+                            this.toggle_presence(window, cx);
+                        } else {
+                            this.toggle_companion(window, cx);
+                        }
+                    });
+                let stage_active = if uses_presence {
+                    self.presence.is_visible()
+                } else {
+                    self.companion.is_open()
+                };
                 let header_mood = if talking {
                     Mood::Talking
                 } else if working {
@@ -179,7 +212,7 @@ impl Chats {
                     &agent,
                     header_mood,
                     self.linked,
-                    self.companion.is_open(),
+                    stage_active,
                     about,
                     toggle_stage,
                     palette,
@@ -256,20 +289,34 @@ impl Chats {
 
 /// Shown when a chat has no messages yet so a fresh agent feels welcoming.
 fn empty_chat(agent: &Agent, purpose: Option<SharedString>, palette: Palette) -> impl IntoElement {
+    let hint = format!(
+        "{} to talk  ·  {} to jump",
+        keys::shown("⌘D"),
+        keys::shown("⌘K")
+    );
     div()
         .absolute()
         .inset_0()
-        .pb(u(64.))
+        .pb(u(68.))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(u(10.))
-        .px(u(24.))
-        .child(agent.face(palette, 48.).alive("empty-face"))
+        .gap(u(12.))
+        .px(u(28.))
         .child(
             div()
-                .text_size(u(19.))
+                .p(u(6.))
+                .rounded_full()
+                .bg(palette.card)
+                .border_1()
+                .border_color(palette.outline)
+                .shadow_sm()
+                .child(agent.face(palette, 54.).alive("empty-face")),
+        )
+        .child(
+            div()
+                .text_size(u(22.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text)
                 .child(agent.name.clone()),
@@ -277,14 +324,28 @@ fn empty_chat(agent: &Agent, purpose: Option<SharedString>, palette: Palette) ->
         .when_some(purpose, |box_, purpose| {
             box_.child(
                 div()
-                    .max_w(u(380.))
+                    .max_w(u(420.))
                     .text_center()
-                    .text_size(u(13.5))
-                    .line_height(u(20.))
+                    .text_size(u(14.))
+                    .line_height(u(21.5))
                     .text_color(palette.secondary)
                     .child(purpose),
             )
         })
+        .child(
+            div()
+                .mt(u(6.))
+                .px(u(12.))
+                .py(u(5.))
+                .rounded_full()
+                .bg(palette.card)
+                .border_1()
+                .border_color(palette.outline)
+                .text_size(u(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.secondary)
+                .child(hint),
+        )
 }
 
 /// Room at the top for the name the lines scroll under, and breathing space above
@@ -343,7 +404,7 @@ fn row(
         .filter(|text| !text.is_empty());
     let top_pad = prose::row_top_padding(row.before.as_ref().map(|b| &b.speaker), &line.speaker);
     let said = match &line.speaker {
-        Speaker::Owner => prose::owner(index, &line, row.live, palette),
+        Speaker::Owner => prose::owner(index, &line, &row.attachment_previews, row.live, palette),
         Speaker::Agent => prose::agent_line(
             index,
             &line,
@@ -386,10 +447,16 @@ fn row(
                     .flex()
                     .items_center()
                     .gap(u(12.))
-                    .py(u(10.))
+                    .py(u(12.))
                     .child(div().flex_1().h(u(1.)).bg(palette.divider))
                     .child(
                         div()
+                            .px(u(10.))
+                            .py(u(2.5))
+                            .rounded_full()
+                            .bg(palette.card)
+                            .border_1()
+                            .border_color(palette.outline)
                             .text_size(u(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.secondary)

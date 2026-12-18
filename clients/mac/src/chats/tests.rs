@@ -1819,7 +1819,7 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
         "dictation must request POST /v1/host/dictation/token from the Host"
     );
 
-    // Feed live VERBATIM events and verify multi-segment accumulation + end cursor + halo render.
+    // Feed live VERBATIM events and verify segment append + end cursor + halo render.
     let generation = chats.read_with(cx, |chats, _| chats.dictation.generation());
     cx.update_window(window, |_, window, cx| {
         chats.update(cx, |chats, cx| {
@@ -1958,6 +1958,90 @@ fn multiline_composer_and_verbatim_dictation_follow_the_end(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn dictation_prewarms_token_on_link_and_reuses_it_without_extra_rpc(cx: &mut TestAppContext) {
+    let (window, chats, mut asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    updates.send(Update::Linked(true)).expect("send linked");
+    updates
+        .send(Update::Agents(vec![agent(node_id, "Renoa")]))
+        .expect("send agents");
+    cx.run_until_parked();
+
+    // Linking must silently pre-warm the dictation token in the background.
+    let mut prewarm_reply = None;
+    while let Ok(command) = asked.try_recv() {
+        if let Command::Host(call) = command
+            && call.path == "/v1/host/dictation/token"
+        {
+            prewarm_reply = Some(call.answered);
+            break;
+        }
+    }
+    let prewarm_reply = prewarm_reply.expect("Update::Linked(true) must prewarm dictation token");
+    let far_future = u64::try_from(crate::notice::now_ms())
+        .unwrap_or(0)
+        .saturating_add(60 * 60 * 1000);
+    prewarm_reply
+        .send(crate::link::host::Answer::Said(
+            serde_json::json!({
+                "access_token": "ya29.prewarmed",
+                "project_id": "renoa-vertex",
+                "location": "global",
+                "model": "gemini-3.5-transcribe-live",
+                "ws_url": "http://invalid-scheme-stops-before-mic",
+                "expires_at_ms": far_future
+            })
+            .to_string(),
+        ))
+        .expect("answer prewarm");
+    cx.run_until_parked();
+    while chat_command(&mut asked).is_ok() {}
+
+    // Clicking dictate uses the cached token immediately with ZERO Host token RPCs.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("dictate", cx);
+        chats.update(cx, |chats, cx| {
+            assert!(
+                chats.dictation.active(),
+                "dictate click must activate session"
+            );
+            // Cancel before the foreground task spawns onto the Tokio runtime so
+            // GPUI's deterministic TestScheduler stays single-threaded.
+            chats.cancel_dictation(cx);
+        });
+    })
+    .expect("click dictate with warm token");
+    cx.run_until_parked();
+    let mut extra_token_calls = 0usize;
+    while let Ok(command) = asked.try_recv() {
+        if let Command::Host(call) = command
+            && call.path == "/v1/host/dictation/token"
+        {
+            extra_token_calls += 1;
+        }
+    }
+    assert_eq!(
+        extra_token_calls, 0,
+        "warm dictation token must skip Host round-trip on click"
+    );
+
+    // Disconnecting clears the cached token so reconnect fetches fresh credentials.
+    updates.send(Update::Linked(false)).expect("unlink");
+    cx.run_until_parked();
+    chats.read_with(cx, |chats, _| {
+        assert!(
+            chats
+                .dictation
+                .tokens
+                .fresh(u64::try_from(crate::notice::now_ms()).unwrap_or(0))
+                .is_none(),
+            "disconnecting must clear cached dictation token"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
     cx: &mut TestAppContext,
 ) {
@@ -2078,6 +2162,7 @@ fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
                     text: "Earlier question".to_owned(),
                     failed: false,
                     at_ms: Some(1_700_000_000_000),
+                    attachments: Vec::new(),
                     trace: Vec::new(),
                     library_updates: Vec::new(),
                 },
@@ -2086,6 +2171,7 @@ fn cached_chats_hydrate_immediately_resume_from_cursor_and_recover_from_reset(
                     text: "Cached answer".to_owned(),
                     failed: false,
                     at_ms: Some(1_700_000_001_000),
+                    attachments: Vec::new(),
                     trace: Vec::new(),
                     library_updates: Vec::new(),
                 },
@@ -2409,6 +2495,145 @@ fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mu
     })
     .expect("render finished turn with visual provenance thread");
     let _ = chats;
+}
+
+#[gpui_kit::test]
+fn intermediate_reply_renders_as_real_response_and_disappears_on_final(cx: &mut TestAppContext) {
+    let (window, chats, _asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    let renoa = agent(node_id, "Renoa");
+    let target = renoa.target.clone();
+    let task_id = app_chat_task_id(node_id, target.as_str());
+
+    updates.send(Update::Linked(true)).unwrap();
+    updates.send(Update::Agents(vec![renoa])).unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        chats.update(cx, |chats, cx| chats.open_agent(0, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let cmd = CommandId::new();
+    let exec_id = ExecutionId::new();
+    let exec = |seq: u64, kind: ExecutionEventKind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id: exec_id,
+                sequence: seq,
+                recorded_at_ms: i64::try_from(seq).expect("seq") * 1_000,
+                kind,
+            },
+        },
+    };
+
+    // Owner sends a prompt; Renoa replies with an intermediate message then runs a tool.
+    updates
+        .send(Update::Events(vec![
+            TaskEvent {
+                event_id: TaskEventId::new(),
+                task_id,
+                sequence: 0,
+                kind: TaskEventKind::CommandSubmitted {
+                    command: renoa_protocol::CommandEnvelope {
+                        command_id: cmd,
+                        principal_id: renoa_protocol::PrincipalId::new(),
+                        surface: renoa_protocol::SurfaceRef::new("mac"),
+                        target,
+                        input: CommandInput::from_text("Check my NIFTY levels"),
+                        origin: None,
+                    },
+                },
+            },
+            exec(1, ExecutionEventKind::TurnStarted),
+            exec(
+                2,
+                ExecutionEventKind::AssistantMessage {
+                    text: "Pulling live **NIFTY** quotes now.".to_owned(),
+                },
+            ),
+            exec(
+                3,
+                ExecutionEventKind::ToolStarted {
+                    call_id: "q1".to_owned(),
+                    name: "upstox.market_quote".to_owned(),
+                    arguments: serde_json::json!({}),
+                    activity: Some("Fetching Upstox quotes".to_owned()),
+                },
+            ),
+        ]))
+        .unwrap();
+    cx.run_until_parked();
+
+    // While working, the intermediate reply renders like a real agent response above live-trace.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("live-note", 1usize)).is_some());
+        assert!(window.try_find(("agent-line", 1usize)).is_some());
+        assert!(window.try_find("live-trace").is_some());
+    })
+    .unwrap();
+
+    // As soon as the final reply streams in, the intermediate reply disappears cleanly.
+    updates
+        .send(Update::Live {
+            task_id,
+            command_id: cmd,
+            activity: renoa_protocol::LiveActivity::TextDelta {
+                sequence: 0,
+                text: "NIFTY is trading at 24,850.".to_owned(),
+            },
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("live-note", 1usize)).is_none());
+        assert!(window.try_find(("agent-line", 1usize)).is_some());
+    })
+    .unwrap();
+
+    // Final message commits; intermediate reply stays gone and provenance + final reply remain.
+    updates
+        .send(Update::Events(vec![
+            exec(
+                4,
+                ExecutionEventKind::ToolFinished {
+                    call_id: "q1".to_owned(),
+                    output: "24850".to_owned(),
+                    is_error: false,
+                },
+            ),
+            exec(
+                5,
+                ExecutionEventKind::AssistantMessage {
+                    text: "NIFTY is trading at 24,850 (+0.6%).".to_owned(),
+                },
+            ),
+            exec(
+                6,
+                ExecutionEventKind::ExecutionTerminated {
+                    terminal: ExecutionTerminal::Completed,
+                },
+            ),
+        ]))
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("live-note", 1usize)).is_none());
+        assert!(window.try_find(("work-trace", 1usize)).is_some());
+        assert!(window.try_find(("agent-line", 1usize)).is_some());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -2825,4 +3050,207 @@ fn library_sidebar_board_blocks_inline_chat_card_live_sync_and_ask_bar(cx: &mut 
         );
     })
     .expect("click inline Library chat card");
+}
+
+#[gpui_kit::test]
+fn chat_attachments_menu_paste_upload_failure_restore_and_transcript_render(
+    cx: &mut TestAppContext,
+) {
+    let (window, chats, mut asked, updates) = open(cx);
+    let node_id = NodeId::new();
+    let task_id = app_chat_task_id(node_id, "renoa");
+    updates.send(Update::Linked(true)).expect("linked");
+    updates
+        .send(Update::Agents(vec![agent(node_id, "Renoa")]))
+        .expect("agents");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("agent", 0usize), cx);
+        window.render_frame(cx);
+    })
+    .expect("open chat");
+    cx.run_until_parked();
+    while chat_command(&mut asked).is_ok() {}
+
+    // 1. Clicking '+' opens the Files/Folder menu; Esc closes it.
+    cx.update_window(window, |_, window, cx| {
+        window.click("attach-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("attach-files").is_some(),
+            "attach popover must show Attach files"
+        );
+        assert!(
+            window.try_find("attach-folder").is_some(),
+            "attach popover must show Attach folder"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("attach-files").is_none(),
+            "Esc must close the attach popover"
+        );
+    })
+    .expect("toggle attach popover");
+
+    // 2. Pasting a PNG screenshot stages it in the composer, and removing clears it.
+    let png = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+    let paste_item = gpui_kit::ClipboardItem {
+        entries: vec![gpui_kit::ClipboardEntry::Image(
+            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png.clone()),
+        )],
+    };
+    cx.update_window(window, |_, window, cx| {
+        let consumed = chats.update(cx, |chats, cx| {
+            chats.handle_composer_paste(&paste_item, window, cx)
+        });
+        assert!(
+            consumed,
+            "pasting an image must be intercepted as an attachment"
+        );
+        window.render_frame(cx);
+        assert!(
+            window.try_find("staged-attachments").is_some(),
+            "staged attachment tray must render in composer"
+        );
+        window.click(("remove-attachment", 0usize), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("staged-attachments").is_none(),
+            "removing the only attachment must hide the tray"
+        );
+    })
+    .expect("paste and remove attachment");
+
+    // 3. Failed upload restores BOTH text and staged attachment with the exact same upload_id.
+    let upload_id = cx
+        .update_window(window, |_, window, cx| {
+            chats.update(cx, |chats, cx| {
+                assert!(chats.handle_composer_paste(&paste_item, window, cx));
+                chats.composer.update(cx, |composer, cx| {
+                    composer.set_value("Look at this", window, cx);
+                });
+                chats.attachments.staged(task_id)[0].upload_id
+            })
+        })
+        .expect("stage for failed upload");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("send", cx);
+    })
+    .expect("click send to trigger upload");
+    cx.run_until_parked();
+
+    let mut failed_once = false;
+    while let Ok(command) = asked.try_recv() {
+        if let Command::Host(call) = command
+            && call.path == format!("/v1/host/uploads/{upload_id}")
+        {
+            let _ = call.answered.send(crate::link::host::Answer::Lost);
+            failed_once = true;
+            break;
+        }
+    }
+    assert!(failed_once, "send must start PUT /v1/host/uploads/{{id}}");
+    cx.run_until_parked();
+    chats.read_with(cx, |chats, cx| {
+        assert_eq!(chats.composer.read(cx).value().as_ref(), "Look at this");
+        let restored = chats.attachments.staged(task_id);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored[0].upload_id, upload_id,
+            "failed upload must preserve upload_id for idempotent resume"
+        );
+        assert!(chats.attachments.notice(task_id).is_some());
+    });
+
+    // 4. Retrying completes the upload, sends Command::Send with Attachment, and renders it in transcript.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("send", cx);
+    })
+    .expect("retry send");
+    cx.run_until_parked();
+
+    let len = png.len();
+    let mut saw_start = false;
+    let mut saw_part = false;
+    let mut sent_attachment = None;
+    for _ in 0..8 {
+        while let Ok(command) = asked.try_recv() {
+            match command {
+                Command::Host(call) if call.path == format!("/v1/host/uploads/{upload_id}") => {
+                    saw_start = true;
+                    let _ = call.answered.send(crate::link::host::Answer::Said(
+                        serde_json::json!({ "size": len, "received": 0, "complete": false })
+                            .to_string(),
+                    ));
+                }
+                Command::Host(call)
+                    if call.path == format!("/v1/host/uploads/{upload_id}/parts/0") =>
+                {
+                    saw_part = true;
+                    let _ = call.answered.send(crate::link::host::Answer::Said(
+                        serde_json::json!({ "size": len, "received": len, "complete": true })
+                            .to_string(),
+                    ));
+                }
+                Command::Send {
+                    task_id: sent_task,
+                    text,
+                    attachments,
+                    sent: Some(ack),
+                    ..
+                } => {
+                    assert_eq!(sent_task, task_id);
+                    assert_eq!(text, "Look at this");
+                    assert_eq!(attachments.len(), 1);
+                    assert_eq!(attachments[0].upload_id(), upload_id);
+                    assert_eq!(attachments[0].name(), "pasted-image.png");
+                    sent_attachment = Some(attachments[0].clone());
+                    let _ = ack.send(true);
+                }
+                _ => {}
+            }
+        }
+        cx.run_until_parked();
+        if sent_attachment.is_some() {
+            break;
+        }
+    }
+    assert!(
+        saw_start && saw_part,
+        "retry must finish start + part 0 upload"
+    );
+    let sent_attachment = sent_attachment.expect("Command::Send must carry uploaded Attachment");
+
+    // Feed the admitted command event back and verify owner-attachments renders cleanly.
+    updates
+        .send(Update::Events(vec![crate::test_events::said(
+            task_id,
+            1,
+            CommandInput::Text {
+                text: "Look at this".to_owned(),
+                context: None,
+                author: renoa_protocol::Author::Principal,
+                quiet: false,
+                steer: true,
+                attachments: vec![sent_attachment],
+            },
+        )]))
+        .expect("emit admitted attachment command");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("owner-attachments", 0usize)).is_some(),
+            "sent attachment must render on the owner row in the transcript"
+        );
+    })
+    .expect("render sent attachment in transcript");
 }

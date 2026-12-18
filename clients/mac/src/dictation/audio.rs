@@ -8,7 +8,8 @@ use tokio::{
     time::timeout,
 };
 
-/// 100 ms of 16 kHz mono s16le PCM (`16000 * 2 * 0.1 = 3200` bytes).
+/// 100 ms of 16 kHz mono s16le PCM (`16000 * 2 * 0.1 = 3200` bytes, 1600 frames),
+/// centered in Vertex Live's recommended 1,024–2,048 frame chunk size.
 pub(crate) const PCM_CHUNK_BYTES: usize = 3_200;
 const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_STDERR_BYTES: usize = 256;
@@ -33,11 +34,27 @@ pub(crate) struct MicStream {
 const RECORDERS: &[(&str, &[&str])] = &[
     (
         "pw-record",
-        &["--rate", "16000", "--channels", "1", "--format", "s16", "-"],
+        &[
+            "--rate",
+            "16000",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--latency",
+            "20ms",
+            "-",
+        ],
     ),
     (
         "parec",
-        &["--format=s16le", "--rate=16000", "--channels=1", "--raw"],
+        &[
+            "--format=s16le",
+            "--rate=16000",
+            "--channels=1",
+            "--latency-msec=40",
+            "--raw",
+        ],
     ),
     (
         "arecord",

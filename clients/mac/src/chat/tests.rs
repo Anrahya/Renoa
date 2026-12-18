@@ -259,6 +259,7 @@ fn line(speaker: Speaker, text: &str, minute: i64) -> Line {
         text: text.to_owned(),
         failed: false,
         at_ms: Some(minute * MINUTE_MS),
+        attachments: Vec::new(),
         trace: Vec::new(),
         library_updates: Vec::new(),
     }
@@ -1098,4 +1099,32 @@ fn delegated_agent_request_library_edit_emits_live_refresh() {
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].slug, "shopping-cart");
     assert_eq!(live[0].item_label.as_deref(), Some("Bread"));
+}
+
+#[test]
+fn owner_command_attachments_survive_projection_including_attachment_only_messages() {
+    let mut transcript = Transcript::default();
+    let attachment = renoa_protocol::Attachment::new(
+        uuid::Uuid::new_v4(),
+        "screenshot.png".to_owned(),
+        "image/png".to_owned(),
+    )
+    .expect("valid attachment");
+    let event = said(
+        TaskId::new(),
+        1,
+        CommandInput::Text {
+            text: String::new(),
+            context: None,
+            author: renoa_protocol::Author::Principal,
+            quiet: false,
+            steer: true,
+            attachments: vec![attachment.clone()],
+        },
+    );
+    transcript.apply(&event, 1_000);
+    assert_eq!(transcript.lines().len(), 1);
+    assert_eq!(transcript.lines()[0].speaker, Speaker::Owner);
+    assert_eq!(transcript.lines()[0].text, "");
+    assert_eq!(transcript.lines()[0].attachments, vec![attachment]);
 }

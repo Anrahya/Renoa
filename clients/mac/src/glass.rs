@@ -16,18 +16,18 @@ pub(crate) fn is_dark(palette: Palette) -> bool {
 /// Crisp translucent specular border for Liquid Glass surfaces.
 pub(crate) fn rim(palette: Palette) -> Hsla {
     if is_dark(palette) {
-        rgba(0xffffff24).into()
+        rgba(0xf3efe81c).into()
     } else {
-        rgba(0x14161a1f).into()
+        rgba(0x1a18161a).into()
     }
 }
 
 /// Stronger rim border when focused or hovered.
 pub(crate) fn rim_strong(palette: Palette) -> Hsla {
     if is_dark(palette) {
-        rgba(0xffffff3d).into()
+        rgba(0xf3efe836).into()
     } else {
-        rgba(0x14161a36).into()
+        rgba(0x1a181633).into()
     }
 }
 
@@ -36,13 +36,13 @@ pub(crate) fn surface_fill(palette: Palette) -> gpui_kit::Background {
     if is_dark(palette) {
         linear_gradient(
             180.,
-            linear_color_stop(palette.surface_raised.opacity(0.86), 0.),
+            linear_color_stop(palette.surface_raised.opacity(0.90), 0.),
             linear_color_stop(palette.frosted, 1.),
         )
     } else {
         linear_gradient(
             180.,
-            linear_color_stop(palette.composer.opacity(0.96), 0.),
+            linear_color_stop(palette.composer.opacity(0.98), 0.),
             linear_color_stop(palette.frosted, 1.),
         )
     }
@@ -67,9 +67,9 @@ pub(crate) fn tinted_fill(tint: Hsla, palette: Palette) -> gpui_kit::Background 
 /// Liquid Glass container so curved glass catches overhead light on the GPU.
 pub(crate) fn top_specular(inset_x: f32, palette: Palette) -> impl IntoElement {
     let peak: Hsla = if is_dark(palette) {
-        rgba(0xffffff38).into()
+        rgba(0xf3efe82a).into()
     } else {
-        rgba(0xffffffcc).into()
+        rgba(0xffffffd8).into()
     };
     let mut edge = peak;
     edge.a = 0.;

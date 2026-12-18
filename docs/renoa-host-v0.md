@@ -649,7 +649,7 @@ An owner with no notebook reads `{"notes": [], "total": 0}`, and none is created
 `POST /v1/host/dictation/token` mints a short-lived Vertex AI OAuth2 access token
 from the owner-only `credentials/vertex-service-account.json` key on the Host,
 caching it in memory until five minutes before expiry, and returns
-`{access_token, project_id, location, model, ws_url, vocabulary}` so surfaces can
+`{access_token, project_id, location, model, ws_url, expires_at_ms}` so surfaces can
 stream live microphone audio directly to `gemini-3.5-transcribe-live` without
 holding the service-account key. It returns `404 dictation_unconfigured` when no
 service-account key is installed.

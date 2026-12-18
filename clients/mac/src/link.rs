@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use renoa_protocol::{CommandId, LiveActivity, TargetRef};
+use renoa_protocol::{Attachment, CommandId, LiveActivity, TargetRef};
 pub use renoa_rcp_client::StopOutcome;
 use renoa_rcp_client::{ClientError, Connection, connect_with_key};
 use renoa_rcp_wire::{DeviceCredentials, ErrorCode, NodeId, TargetSummary, TaskEvent, TaskId};
@@ -93,6 +93,8 @@ pub enum Command {
         /// Optional surface context forwarded to the agent (never shown inside
         /// the owner's chat bubble text).
         context: Option<String>,
+        /// Completed Host uploads attached to this message.
+        attachments: Vec<Attachment>,
         /// Joins the turn the agent is running, before its next model call,
         /// instead of waiting for a turn of its own (`false`). With no turn
         /// running, it runs as any message does.
@@ -178,6 +180,7 @@ impl Kept {
                 task_id,
                 text,
                 context,
+                attachments,
                 steer,
                 sent,
             } => {
@@ -186,6 +189,7 @@ impl Kept {
                     command_id: CommandId::new(),
                     text,
                     context,
+                    attachments,
                     steer,
                     sent,
                 });

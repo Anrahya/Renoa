@@ -163,6 +163,7 @@ impl Chats {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_attach_menu(cx);
         self.cancel_dictation(cx);
         self.jumping = None;
         self.sheets_opened += 1;
@@ -224,6 +225,7 @@ impl Chats {
     }
 
     pub(super) fn open_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_attach_menu(cx);
         self.cancel_dictation(cx);
         self.sheet = None;
         let mut places: Vec<Place> = self
@@ -292,6 +294,10 @@ impl Chats {
                 cx.notify();
             }
             Move::Close if self.sheet.is_none() && self.jumping.is_none() => {
+                if self.attachments.menu_open() {
+                    self.close_attach_menu(cx);
+                    return true;
+                }
                 if self.dictation.active() {
                     self.stop_dictation(cx);
                     return true;
@@ -424,10 +430,10 @@ impl Chats {
         let up = self.sheet.as_ref().map(|shown| shown.up);
         div()
             .flex()
-            .gap(u(3.))
-            .p(u(6.))
+            .gap(u(4.))
+            .p(u(8.))
             .border_t_1()
-            .border_color(crate::glass::rim(palette))
+            .border_color(palette.divider)
             .children(Page::ALL.map(|page| {
                 let active = up == Some(Up::Sheet(page));
                 div()
@@ -436,12 +442,12 @@ impl Chats {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(u(3.))
-                    .py(u(6.))
+                    .gap(u(3.5))
+                    .py(u(6.5))
                     .rounded(u(9.))
                     .border_1()
                     .border_color(if active {
-                        crate::glass::rim_strong(palette)
+                        palette.outline
                     } else {
                         gpui_kit::transparent_black()
                     })
@@ -450,7 +456,7 @@ impl Chats {
                     .hover(|button| button.bg(palette.hover).text_color(palette.text))
                     .when(active, |button| {
                         button
-                            .bg(crate::glass::surface_fill(palette))
+                            .bg(palette.surface_raised)
                             .text_color(palette.text)
                             .shadow_2xs()
                     })

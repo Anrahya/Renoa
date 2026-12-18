@@ -224,6 +224,7 @@ impl Chats {
             task_id,
             text: prompt,
             context,
+            attachments: Vec::new(),
             steer: true,
             sent: None,
         });
@@ -234,6 +235,7 @@ impl Chats {
 
     /// Opens the Library view and refreshes the board index.
     pub(super) fn go_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_attach_menu(cx);
         self.cancel_dictation(cx);
         self.dictation.notice = None;
         self.sheet = None;
@@ -294,11 +296,10 @@ impl Chats {
             .rounded(u(10.))
             .cursor_pointer()
             .when(active, |row| {
-                row.bg(glass::surface_fill(palette))
+                row.bg(palette.surface_raised)
                     .border_1()
-                    .border_color(glass::rim_strong(palette))
-                    .shadow_xs()
-                    .child(glass::top_specular(10., palette))
+                    .border_color(palette.outline)
+                    .shadow_2xs()
             })
             .when(!active, |row| row.hover(|row| row.bg(palette.hover)))
             .on_click(cx.listener(|this, _, window, cx| this.go_library(window, cx)))

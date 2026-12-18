@@ -7,7 +7,7 @@ use gpui_kit::{
     Animation, AnimationExt as _, Context, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, SpringAnimation, SpringConfig,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, assets::IconName,
-    div, ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _,
+    div, ease_out_quint, prelude::FluentBuilder as _,
 };
 use renoa_rcp_wire::{TargetSummary, TaskId};
 
@@ -15,7 +15,6 @@ use super::Chats;
 use crate::{
     chat::{Transcript, app_chat_task_id},
     face::{self, Face, Look, Mood, blink},
-    glass,
     link::host_agent,
     theme::Palette,
 };
@@ -24,8 +23,8 @@ use crate::theme::u;
 
 mod chrome;
 
-/// The slim width of the sidebar.
-const WIDTH: f32 = 206.;
+/// The breathable editorial width of the sidebar.
+const WIDTH: f32 = 224.;
 
 /// Single-line agent row height (icon + name).
 const ROW: f32 = 38.;
@@ -181,11 +180,6 @@ impl Chats {
                         }),
                 )
             });
-        let sidebar_bg = linear_gradient(
-            180.,
-            linear_color_stop(palette.sidebar, 0.),
-            linear_color_stop(palette.background, 1.),
-        );
         let panel = div()
             .w(u(WIDTH))
             .h_full()
@@ -195,9 +189,9 @@ impl Chats {
             .flex_col()
             // Room for the sidebar button, beside macOS's traffic lights.
             .pt(u(42.))
-            .bg(sidebar_bg)
+            .bg(palette.sidebar)
             .border_r_1()
-            .border_color(glass::rim(palette))
+            .border_color(palette.divider)
             .when(self.sidebar_open, |panel| {
                 panel.child(
                     div()
@@ -220,18 +214,18 @@ impl Chats {
                         .test_support(),
                 )
             })
-            .child(div().px(u(8.)).child(self.jump_button(palette, cx)))
+            .child(div().px(u(10.)).child(self.jump_button(palette, cx)))
             .child(div().pt(u(2.)).child(self.home_row(palette, cx)))
             .child(div().pt(u(2.)).child(self.library_row(palette, cx)))
             .child(
                 div()
                     .px(u(16.))
-                    .pt(u(12.))
-                    .pb(u(4.))
-                    .text_size(u(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.secondary.opacity(0.8))
-                    .child("AGENTS"),
+                    .pt(u(14.))
+                    .pb(u(5.))
+                    .text_size(u(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.secondary)
+                    .child("Agents"),
             )
             .child(list)
             .when(!self.linked, |panel| {
@@ -324,7 +318,7 @@ impl Chats {
     }
 }
 
-/// The open chat's Liquid Glass highlight pill, behind the row at `index`.
+/// The open chat's Warm Editorial active pill, springing behind the row at `index`.
 fn highlight(index: usize, has_pin_gap: bool, palette: Palette) -> impl IntoElement {
     let gap = if index > 0 && has_pin_gap {
         PIN_GAP
@@ -332,13 +326,16 @@ fn highlight(index: usize, has_pin_gap: bool, palette: Palette) -> impl IntoElem
         0.
     };
     let top = u(f32::from(u16::try_from(index).unwrap_or(u16::MAX)) * ROW + gap);
-    glass::panel(div(), 10., palette)
+    div()
         .absolute()
         .left_0()
         .right_0()
         .h(u(ROW))
-        .border_color(glass::rim_strong(palette))
-        .shadow_xs()
+        .rounded(u(10.))
+        .bg(palette.surface_raised)
+        .border_1()
+        .border_color(palette.outline)
+        .shadow_2xs()
         .with_spring(
             "highlight",
             SpringAnimation::new(SPRING).to(top),

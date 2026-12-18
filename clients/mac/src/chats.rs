@@ -7,7 +7,8 @@ use std::{
 
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    IntoElement, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Task, Window,
     component::{
         input::{InputEvent, TextareaState},
         message_scroller::MessageScrollerState,
@@ -22,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     cache::ChatCache,
-    chat::{Line, Transcript, WorkStep, app_chat_task_id},
+    chat::{Transcript, app_chat_task_id},
     face::Look,
     home::Home,
     library::Library,
@@ -31,25 +32,6 @@ use crate::{
 };
 
 use crate::theme::u;
-
-/// What a row of the conversation shows.
-struct Row {
-    /// `None` past the last line: the agent at work.
-    line: Option<Line>,
-    before: Option<Line>,
-    /// Whether it is coming in.
-    live: bool,
-    /// What the agent is doing while working (`None` when `line.is_some()` or unknown).
-    doing: Option<String>,
-    /// In-flight tool/note steps shown live while working.
-    live_steps: Vec<WorkStep>,
-    /// Ephemeral live reply text currently streaming while working.
-    streaming_text: Option<String>,
-    /// Shared-file links in this row whose one-time link request failed.
-    failed_shares: BTreeSet<Uuid>,
-    /// Whether this row's compact pill (exchange, work trace, or system run) is expanded.
-    expanded: bool,
-}
 
 /// Renoa no longer knows this Mac.
 pub struct SignedOut;
@@ -125,8 +107,12 @@ pub struct Chats {
     setup_links: connect::SetupLinks,
     /// Toggleable right-side interactive Companion / Live Stage panel.
     companion: companion::Companion,
+    /// Free-roaming Living Renoa Presence floating across Home and Chat.
+    presence: presence::Presence,
     /// Active live microphone dictation state for the open composer.
     dictation: dictate::DictateState,
+    /// Per-chat staged files/folders and upload progress for chat attachments.
+    attachments: attach::AttachState,
     /// Optional device-local snapshot cache for instant startup and delta sync.
     cache: Option<ChatCache>,
 }
@@ -266,10 +252,13 @@ impl Chats {
             recent: recent::Recent::default(),
             setup_links: connect::SetupLinks::default(),
             companion: companion::Companion::default(),
+            presence: presence::Presence::default(),
             dictation: dictate::DictateState::default(),
+            attachments: attach::AttachState::default(),
             cache,
         };
         chats.hydrate_from_cache(window, cx);
+        chats.ensure_presence_ticker(window, cx);
         chats
     }
 
@@ -330,6 +319,7 @@ impl Chats {
         }
         self.cancel_dictation(cx);
         self.dictation.notice = None;
+        self.close_attach_menu(cx);
         self.hydrate_task_from_cache(task_id);
         let after = self.transcripts.get(&task_id).and_then(Transcript::through);
         let _ = self.commands.send(Command::Follow {
@@ -363,52 +353,6 @@ impl Chats {
             .update(cx, |scroller, cx| scroller.reset(rows, cx));
         cx.notify();
     }
-
-    /// The rows the conversation shows: its lines, then a working row while
-    /// the agent answers.
-    fn rows(&self) -> usize {
-        self.transcript().map_or(0, |transcript| {
-            transcript.lines().len() + usize::from(transcript.working())
-        })
-    }
-
-    /// What row `index` shows: a line, with the one before it; past the
-    /// last line, the agent at work.
-    fn row(&self, index: usize) -> Row {
-        let transcript = self.transcript();
-        let lines = transcript.map_or(&[][..], Transcript::lines);
-        let line = lines.get(index).cloned();
-        let (doing, live_steps, streaming_text) = if line.is_none() {
-            (
-                transcript.and_then(|t| t.doing().map(str::to_owned)),
-                transcript.map_or_else(Vec::new, Transcript::live_steps),
-                transcript.and_then(|t| t.streaming_text().map(str::to_owned)),
-            )
-        } else {
-            (None, Vec::new(), None)
-        };
-        let failed_shares = self
-            .chosen_task()
-            .and_then(|task_id| self.failed_shares.get(&(task_id, index)))
-            .cloned()
-            .unwrap_or_default();
-        let expanded = self
-            .chosen_task()
-            .is_some_and(|task_id| self.expanded_exchanges.contains(&(task_id, index)));
-        Row {
-            line,
-            before: index
-                .checked_sub(1)
-                .and_then(|before| lines.get(before))
-                .cloned(),
-            live: transcript.is_some_and(|transcript| transcript.coming_in(index)),
-            doing,
-            live_steps,
-            streaming_text,
-            failed_shares,
-            expanded,
-        }
-    }
 }
 
 impl Render for Chats {
@@ -435,16 +379,30 @@ impl Render for Chats {
             .child(main_content)
             .when(!self.sidebar_open, |pane| {
                 pane.child(self.reopen_sidebar(palette, cx))
-            });
+            })
+            .children(self.presence_layer(palette, window, cx));
         let overlay = self.overlay(palette, cx);
         let companion = self.companion_pane(palette, cx);
         let root = div()
             .size_full()
             .relative()
             .flex()
-            .on_mouse_move(cx.listener(|this, event, _, _| {
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_attach_menu(cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event, window, cx| {
                 this.companion.on_mouse_move(event);
-            }));
+                this.on_presence_mouse_move(event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.on_presence_mouse_up(cx);
+                }),
+            );
         self.answer_keys(root, cx)
             .capture_key_down(keys)
             .bg(palette.background)
@@ -468,6 +426,7 @@ fn joined(first: String, then: &str) -> String {
     }
 }
 
+mod attach;
 mod companion;
 mod composer;
 mod connect;
@@ -477,6 +436,7 @@ mod jump;
 pub(crate) mod keys;
 mod library;
 mod overlay;
+mod presence;
 mod recent;
 mod switcher;
 // The screens render with the Mac's text system.

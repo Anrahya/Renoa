@@ -5,13 +5,11 @@
 mod credentials;
 
 use std::{
-    collections::HashSet,
     fmt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use renoa_local::{LocalHost, MAX_AGENT_PAGE};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -31,9 +29,6 @@ const TOKEN_LIFETIME_SECS: u64 = 3600;
 const REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 const TOKEN_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
-const MAX_VOCABULARY_TERMS: usize = 100;
-const MAX_TERM_CHARS: usize = 64;
-const BASE_VOCABULARY: &[&str] = &["Renoa", "Vertex", "OpenRouter", "MiniMax"];
 
 pub(crate) struct DictationControl {
     credential_path: PathBuf,
@@ -70,6 +65,7 @@ struct TokenExchangeResponse {
 struct MintedToken {
     project_id: String,
     access_token: String,
+    expires_at_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -79,7 +75,7 @@ struct DictationTokenReply {
     location: &'static str,
     model: &'static str,
     ws_url: &'static str,
-    vocabulary: Vec<String>,
+    expires_at_ms: u64,
 }
 
 #[derive(Debug)]
@@ -138,6 +134,7 @@ impl DictationControl {
             return Ok(MintedToken {
                 project_id: cached.project_id.clone(),
                 access_token: cached.access_token.clone(),
+                expires_at_ms: cached.expires_at_ms,
             });
         }
 
@@ -194,6 +191,7 @@ impl DictationControl {
         Ok(MintedToken {
             project_id,
             access_token: parsed.access_token,
+            expires_at_ms,
         })
     }
 }
@@ -226,22 +224,20 @@ async fn read_bounded(
     Ok(body)
 }
 
-pub(super) async fn token(control: &DictationControl, host: &LocalHost) -> Reply {
+pub(super) async fn token(control: &DictationControl) -> Reply {
     match control.mint().await {
         Ok(MintedToken {
             project_id,
             access_token,
-        }) => {
-            let vocabulary = build_vocabulary(host).await;
-            Reply::json(&DictationTokenReply {
-                access_token,
-                project_id,
-                location: VERTEX_LOCATION,
-                model: VERTEX_MODEL,
-                ws_url: VERTEX_WS_URL,
-                vocabulary,
-            })
-        }
+            expires_at_ms,
+        }) => Reply::json(&DictationTokenReply {
+            access_token,
+            project_id,
+            location: VERTEX_LOCATION,
+            model: VERTEX_MODEL,
+            ws_url: VERTEX_WS_URL,
+            expires_at_ms,
+        }),
         Err(TokenError::Missing) => Reply::failure(
             NOT_FOUND,
             "dictation_unconfigured",
@@ -255,44 +251,6 @@ pub(super) async fn token(control: &DictationControl, host: &LocalHost) -> Reply
                 "Could not start dictation right now. Retry in a moment.",
             )
         }
-    }
-}
-
-async fn build_vocabulary(host: &LocalHost) -> Vec<String> {
-    let mut terms = Vec::new();
-    let mut seen = HashSet::new();
-    for term in BASE_VOCABULARY {
-        push_term(&mut terms, &mut seen, term);
-    }
-    let mut cursor = None;
-    while terms.len() < MAX_VOCABULARY_TERMS {
-        let Ok(page) = host.list_agent_definitions(cursor, MAX_AGENT_PAGE).await else {
-            break;
-        };
-        for agent in page.agents {
-            push_term(&mut terms, &mut seen, &agent.name);
-        }
-        let Some(next) = page.next_cursor else {
-            break;
-        };
-        cursor = Some(next);
-    }
-    terms
-}
-
-fn push_term(terms: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {
-    if terms.len() >= MAX_VOCABULARY_TERMS {
-        return;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > MAX_TERM_CHARS
-        || trimmed.chars().any(char::is_control)
-    {
-        return;
-    }
-    if seen.insert(trimmed.to_ascii_lowercase()) {
-        terms.push(trimmed.to_owned());
     }
 }
 

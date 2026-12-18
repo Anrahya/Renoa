@@ -50,7 +50,10 @@ impl Chats {
             match update {
                 Update::Linked(linked) => {
                     self.linked = linked;
-                    if !linked {
+                    if linked {
+                        self.prewarm_dictation(window, cx);
+                    } else {
+                        self.dictation.clear_token_cache();
                         self.stopping.clear();
                         for transcript in self.transcripts.values_mut() {
                             transcript.clear_live();
@@ -144,6 +147,8 @@ impl Chats {
                     changed = true;
                 }
                 Update::SignedOut => {
+                    self.dictation.clear_token_cache();
+                    self.attachments.clear_all();
                     self.cache = None;
                     cx.emit(SignedOut);
                     return;

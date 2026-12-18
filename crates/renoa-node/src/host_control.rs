@@ -308,7 +308,7 @@ impl HostControl {
             }
             Operation::ProfileRead => profile::read(host, principal).await,
             Operation::MemoryRead => memory::read(host, principal).await,
-            Operation::DictationToken => dictation::token(&self.dictation, host).await,
+            Operation::DictationToken => dictation::token(&self.dictation).await,
             Operation::ProfileReplace => {
                 let edit = decode(
                     body,

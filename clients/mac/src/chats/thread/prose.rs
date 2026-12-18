@@ -1,10 +1,14 @@
 //! Message rows inside a conversation: selectable owner cards, editorial
 //! Markdown replies, and the working beat.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Entity, InteractiveElement as _, IntoElement,
+    Animation, AnimationExt as _, AnyElement, Entity, Image, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StyleRefinement, Styled as _, TestSupportExt as _,
     component::{
         Theme,
@@ -25,7 +29,7 @@ use super::{
 };
 use crate::{
     chat::{Line, Speaker, WorkStep},
-    chats::Chats,
+    chats::{Chats, attach},
     theme::{Palette, u},
 };
 
@@ -33,26 +37,45 @@ use crate::{
 const RISE: Duration = Duration::from_millis(360);
 const SETTLE: Duration = Duration::from_millis(420);
 
-/// The owner's message: a clean, selectable card aligned to the right.
-pub(super) fn owner(index: usize, line: &Line, live: bool, palette: Palette) -> AnyElement {
-    let bubble = div()
-        .max_w(relative(0.76))
-        .px(u(14.))
-        .py(u(10.))
-        .rounded(u(16.))
-        .bg(palette.chat_user)
-        .border_1()
-        .border_color(palette.outline)
-        .shadow_2xs()
-        .text_size(u(14.5))
-        .line_height(u(21.5))
-        .text_color(palette.text)
-        .child(
-            TextView::markdown(("owner", index), escape_markdown(&line.text))
-                .selectable(true)
-                .style(TextViewStyle::default().paragraph_gap(rems(6. / 16.))),
-        );
-    let placed = div().w_full().flex().justify_end().child(bubble);
+/// The owner's message: optional sent attachments above a clean, selectable
+/// warm card aligned to the right.
+pub(super) fn owner(
+    index: usize,
+    line: &Line,
+    previews: &HashMap<Uuid, Arc<Image>>,
+    live: bool,
+    palette: Palette,
+) -> AnyElement {
+    let files = (!line.attachments.is_empty())
+        .then(|| attach::sent_attachments(index, &line.attachments, previews, palette));
+    let bubble = (!line.text.is_empty()).then(|| {
+        div()
+            .max_w(relative(0.76))
+            .px(u(15.))
+            .py(u(10.5))
+            .rounded(u(18.))
+            .rounded_br(u(6.))
+            .bg(palette.chat_user)
+            .border_1()
+            .border_color(palette.outline)
+            .shadow_2xs()
+            .text_size(u(14.5))
+            .line_height(u(22.))
+            .text_color(palette.text)
+            .child(
+                TextView::markdown(("owner", index), escape_markdown(&line.text))
+                    .selectable(true)
+                    .style(TextViewStyle::default().paragraph_gap(rems(6. / 16.))),
+            )
+    });
+    let placed = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(u(6.))
+        .children(files)
+        .children(bubble);
     if !live {
         return placed.into_any_element();
     }
@@ -112,17 +135,18 @@ pub(super) fn agent_line(
     let footer = show_footer.then(|| {
         div()
             .w_full()
+            .pt(u(2.))
             .flex()
             .items_center()
-            .gap(u(8.))
+            .gap(u(10.))
             .when_some(reply_stamp, |row, stamp| {
                 row.child(
                     div()
                         .id(("agent-stamp", index))
                         .test_support()
-                        .text_size(u(11.))
+                        .text_size(u(11.5))
                         .line_height(u(15.))
-                        .text_color(palette.secondary.opacity(0.75))
+                        .text_color(palette.secondary.opacity(0.8))
                         .child(stamp),
                 )
             })
@@ -131,7 +155,7 @@ pub(super) fn agent_line(
                     div()
                         .id(("copy-reply", index))
                         .test_support()
-                        .text_color(palette.secondary.opacity(0.75))
+                        .text_color(palette.secondary.opacity(0.8))
                         .child(
                             Clipboard::new(("copy-reply-btn", index))
                                 .value(SharedString::from(line.text.clone()))
@@ -197,8 +221,8 @@ fn render_agent_body(
             .test_support()
             .w_full()
             .min_w_0()
-            .text_size(u(14.5))
-            .line_height(u(22.5))
+            .text_size(u(15.))
+            .line_height(u(24.))
             .text_color(palette.text_soft)
             .child(render_markdown_segment(index, 0, markdown, chats, palette))
             .into_any_element()
@@ -240,9 +264,9 @@ fn render_agent_body(
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(u(10.))
-            .text_size(u(14.5))
-            .line_height(u(22.5))
+            .gap(u(12.))
+            .text_size(u(15.))
+            .line_height(u(24.))
             .text_color(palette.text_soft)
             .children(children)
             .into_any_element()
@@ -263,21 +287,21 @@ fn render_markdown_segment(
         .border_1()
         .border_color(palette.outline)
         .rounded(u(5.))
-        .px(u(4.))
-        .py(u(0.5))
+        .px(u(5.))
+        .py(u(1.))
         .text_color(palette.text);
     let list_style = StyleRefinement::default().text_color(palette.secondary);
     let blockquote_style = StyleRefinement::default()
-        .border_color(palette.outline_strong)
+        .border_color(palette.clay.opacity(0.55))
         .text_color(palette.secondary);
     let mut block_style = StyleRefinement::default()
-        .pt(u(34.))
-        .rounded(u(10.))
+        .pt(u(36.))
+        .rounded(u(12.))
         .border_1()
         .border_color(code_block_border);
     block_style.background = Some(code_block_bg.into());
     let style = TextViewStyle::default()
-        .paragraph_gap(rems(10. / 16.))
+        .paragraph_gap(rems(11. / 16.))
         .code_block(block_style);
 
     let view_id = row_index.wrapping_mul(1024).wrapping_add(seg_index);
@@ -326,8 +350,9 @@ fn render_markdown_segment(
         .into_any_element()
 }
 
-/// The agent at work: Liquid Glass live activity pill with GPU `ShimmerText`,
-/// overlapping tool medallions, and streaming draft reply once tokens arrive.
+/// The agent at work: renders any in-flight intermediate reply like a real
+/// editorial Renoa response above a borderless GPU-shimmering live activity
+/// strip, then replaces it seamlessly once the final response streams or lands.
 pub(super) fn working(
     index: usize,
     agent: &Agent,
@@ -345,17 +370,42 @@ pub(super) fn working(
             .map(|s| s.label.as_str())
     });
     let label = working_label(active_label);
+    let has_tools = live_steps.iter().any(WorkStep::is_tool);
+    let latest_note = live_steps
+        .iter()
+        .rev()
+        .find(|s| s.is_note() && !s.label.trim().is_empty())
+        .map(|s| s.label.as_str());
+    let note_count = live_steps.iter().filter(|s| s.is_note()).count();
     div()
         .w_full()
         .pt(u(14.))
         .flex()
         .flex_col()
-        .gap(u(8.))
+        .gap(u(10.))
         .when(streaming_text.is_none(), |col| {
-            col.child(trace::live_progress(agent, label, live_steps, palette))
+            col.when_some(latest_note, |col, note| {
+                col.child(
+                    div()
+                        .id(("live-note", index))
+                        .test_support()
+                        .w_full()
+                        .relative()
+                        .child(streaming_reply(index, note, chats.clone(), palette))
+                        .with_animation(
+                            (
+                                "live-note-arrive",
+                                index.wrapping_mul(64).wrapping_add(note_count),
+                            ),
+                            Animation::new(SETTLE).with_easing(ease_out_quint()),
+                            |placed, t| placed.top(u(6. * (1. - t))).opacity(t),
+                        ),
+                )
+            })
+            .child(trace::live_progress(agent, label, live_steps, palette))
         })
         .when_some(streaming_text, |col, text| {
-            col.when(!live_steps.is_empty(), |col| {
+            col.when(has_tools, |col| {
                 col.child(trace::provenance_thread(index, live_steps, palette))
             })
             .child(streaming_reply(index, text, chats, palette))

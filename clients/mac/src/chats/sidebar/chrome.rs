@@ -63,20 +63,25 @@ impl Chats {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        glass::panel(div(), 9., palette)
+        div()
             .id("jump")
-            .mb(u(6.))
-            .h(u(30.))
-            .px(u(9.))
+            .mb(u(8.))
+            .h(u(32.))
+            .px(u(10.))
+            .rounded(u(10.))
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.outline)
+            .shadow_2xs()
             .flex()
             .items_center()
-            .gap(u(7.))
-            .text_size(u(12.))
+            .gap(u(8.))
+            .text_size(u(12.5))
             .text_color(palette.secondary)
             .cursor_pointer()
             .hover(|button| {
                 button
-                    .border_color(glass::rim_strong(palette))
+                    .border_color(palette.outline_strong)
                     .text_color(palette.text)
             })
             .on_click(cx.listener(|this, _, window, cx| this.open_jump(window, cx)))
@@ -84,13 +89,13 @@ impl Chats {
             .child(div().flex_1().child("Search"))
             .child(
                 div()
-                    .px(u(5.))
-                    .py(u(1.))
+                    .px(u(5.5))
+                    .py(u(1.5))
                     .rounded(u(5.))
-                    .bg(palette.chat_agent)
+                    .bg(palette.group)
                     .border_1()
-                    .border_color(glass::rim(palette))
-                    .text_size(u(9.5))
+                    .border_color(palette.outline)
+                    .text_size(u(10.))
                     .child(keys::shown("⌘K")),
             )
     }

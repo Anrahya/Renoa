@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use renoa_protocol::{Author, CommandId, CommandInput, TargetRef};
+use renoa_protocol::{Attachment, Author, CommandId, CommandInput, TargetRef};
 use renoa_rcp_client::{ClientError, Connection, StopOutcome};
 use renoa_rcp_wire::{ErrorCode, NodeId, TaskId};
 use tokio::{
@@ -114,6 +114,7 @@ pub(super) struct Outgoing {
     pub(super) command_id: CommandId,
     pub(super) text: String,
     pub(super) context: Option<String>,
+    pub(super) attachments: Vec<Attachment>,
     pub(super) steer: bool,
     pub(super) sent: Option<oneshot::Sender<bool>>,
 }
@@ -226,7 +227,7 @@ pub(super) async fn flush(
             author: Author::Principal,
             quiet: false,
             steer: next.steer,
-            attachments: Vec::new(),
+            attachments: next.attachments.clone(),
         };
         let submitted = within(connection.submit(next.task_id, next.command_id, input)).await;
         let took = settled(connection, submitted).await?;

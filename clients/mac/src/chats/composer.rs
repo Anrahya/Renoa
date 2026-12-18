@@ -1,18 +1,22 @@
-//! The chat composer: message input, send button, and stop control for an active turn.
+//! The chat composer: message input, attachments, voice, send, and stop controls.
+
+mod buttons;
 
 use gpui_kit::{
-    ClickEvent, Context, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathBuilder, PathStyle, StatefulInteractiveElement as _, StrokeOptions,
-    Styled as _, TestSupportExt as _, Window, canvas, component::input::Textarea, div, point,
+    Context, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    TestSupportExt as _, Window, canvas, component::input::Textarea, div,
     prelude::FluentBuilder as _,
 };
-use lyon_tessellation::{LineCap, LineJoin};
 use renoa_protocol::CommandId;
 use renoa_rcp_wire::TaskId;
 use tokio::sync::oneshot;
 
+pub(super) use buttons::send_arrow;
+use buttons::{mic_button, send_button, stop_button};
+
 use super::{
     Chats,
+    attach::{attach_button, attach_menu, staged_tray},
     dictate::{DictatePhase, paint_dictation_halo, paint_dictation_sheen},
 };
 use crate::{
@@ -30,7 +34,16 @@ impl Chats {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let sendable = self.linked && !self.composer.read(cx).value().trim().is_empty();
+        let task_id = self.chosen_task();
+        let staged = task_id.map_or(&[][..], |id| self.attachments.staged(id));
+        let has_staged = !staged.is_empty();
+        let uploading = task_id.is_some_and(|id| self.attachments.uploading(id).is_some());
+        let attach_menu_open = self.attachments.menu_open();
+        let attachable = task_id.is_some() && !uploading;
+        let sendable = self.linked
+            && !uploading
+            && (!self.composer.read(cx).value().trim().is_empty() || has_staged);
+        let chats_for_paste = cx.entity().downgrade();
         let running = if working {
             self.transcript().and_then(Transcript::running_command)
         } else {
@@ -70,17 +83,19 @@ impl Chats {
                     .inset(u(-3.)),
                 )
             })
+            .when(attach_menu_open, |wrapper| {
+                wrapper.child(attach_menu(palette, cx))
+            })
             .child(
                 div()
                     .w_full()
                     .relative()
                     .flex()
-                    .items_end()
-                    .gap(u(10.))
-                    .pl(u(18.))
-                    .pr(u(7.))
-                    .py(u(7.))
-                    .rounded(u(23.))
+                    .flex_col()
+                    .gap(u(4.))
+                    .px(u(8.))
+                    .py(u(8.))
+                    .rounded(u(24.))
                     .overflow_hidden()
                     .bg(glass::surface_fill(palette))
                     .border_1()
@@ -89,11 +104,11 @@ impl Chats {
                     } else if dictate_active {
                         palette.clay.opacity(0.35)
                     } else if focused {
-                        glass::rim_strong(palette)
+                        palette.outline_strong
                     } else {
-                        glass::rim(palette)
+                        palette.outline
                     })
-                    .shadow_lg()
+                    .shadow_md()
                     .child(glass::top_specular(22., palette))
                     .when(dictate_active, |bar| {
                         bar.child(
@@ -114,45 +129,74 @@ impl Chats {
                             .inset_0(),
                         )
                     })
+                    .when(has_staged, |bar| {
+                        bar.child(
+                            div()
+                                .px(u(6.))
+                                .pt(u(2.))
+                                .child(staged_tray(staged, uploading, palette, cx)),
+                        )
+                    })
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h(u(32.))
+                            .w_full()
                             .flex()
-                            .items_center()
+                            .items_end()
+                            .gap(u(8.))
+                            .child(attach_button(attach_menu_open, attachable, palette, cx))
                             .child(
                                 div()
-                                    .id("composer")
-                                    .w_full()
-                                    .py(u(3.))
-                                    .test_support()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h(u(32.))
+                                    .flex()
+                                    .items_center()
                                     .child(
-                                        Textarea::new(&self.composer)
-                                            .aria_label("Message")
-                                            .appearance(false)
-                                            .bordered(false),
+                                        div()
+                                            .id("composer")
+                                            .w_full()
+                                            .py(u(3.))
+                                            .test_support()
+                                            .child(
+                                                Textarea::new(&self.composer)
+                                                    .aria_label("Message")
+                                                    .appearance(false)
+                                                    .bordered(false)
+                                                    .on_paste(move |item, window, cx| {
+                                                        chats_for_paste.upgrade().is_some_and(
+                                                            |chats| {
+                                                                chats.update(cx, |this, cx| {
+                                                                    this.handle_composer_paste(
+                                                                        item, window, cx,
+                                                                    )
+                                                                })
+                                                            },
+                                                        )
+                                                    }),
+                                            ),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(u(6.))
+                                    .child(mic_button(
+                                        dictate_phase,
+                                        dictate_elapsed,
+                                        dictate_level,
+                                        dictatable,
+                                        palette,
+                                        cx,
+                                    ))
+                                    .child(if running.is_some() {
+                                        stop_button(stoppable, stopping, palette, cx)
+                                            .into_any_element()
+                                    } else {
+                                        send_button(sendable, palette, cx).into_any_element()
+                                    }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(u(6.))
-                            .child(mic_button(
-                                dictate_phase,
-                                dictate_level,
-                                dictatable,
-                                palette,
-                                cx,
-                            ))
-                            .child(if running.is_some() {
-                                stop_button(stoppable, stopping, palette, cx).into_any_element()
-                            } else {
-                                send_button(sendable, palette, cx).into_any_element()
-                            }),
                     ),
             )
     }
@@ -164,16 +208,29 @@ impl Chats {
         let Some(task_id) = self.chosen_task() else {
             return;
         };
-        // Offline, the text stays in the composer until Renoa is back.
-        if text.is_empty() || !self.linked {
+        if self.attachments.uploading(task_id).is_some() {
             return;
         }
+        let has_staged = self.attachments.has_staged(task_id);
+        // Offline, text and attachments stay in the composer until Renoa is back.
+        if (text.is_empty() && !has_staged) || !self.linked {
+            return;
+        }
+        self.close_attach_menu(cx);
         self.cancel_dictation(cx);
         self.dictation.notice = None;
+        if has_staged {
+            let files = self.take_staged_attachments(task_id);
+            self.composer
+                .update(cx, |composer, cx| composer.set_value("", window, cx));
+            self.send_with_attachments(task_id, text, files, steer, window, cx);
+            return;
+        }
         let _ = self.commands.send(Command::Send {
             task_id,
             text,
             context: None,
+            attachments: Vec::new(),
             steer,
             sent: None,
         });
@@ -200,6 +257,7 @@ impl Chats {
             task_id,
             text,
             context: None,
+            attachments: Vec::new(),
             steer: true,
             sent: None,
         });
@@ -273,188 +331,4 @@ impl Chats {
         }
         cx.notify();
     }
-}
-
-/// The round stop button that replaces Send while a turn is running.
-fn stop_button(
-    stoppable: bool,
-    stopping: bool,
-    palette: Palette,
-    cx: &Context<Chats>,
-) -> impl IntoElement + use<> {
-    let (fill, glyph) = if stoppable {
-        (palette.danger.opacity(0.16), palette.danger)
-    } else if stopping {
-        (palette.chat_agent, palette.danger.opacity(0.45))
-    } else {
-        (palette.chat_agent, palette.secondary.opacity(0.6))
-    };
-    div()
-        .id("stop")
-        .size(u(32.))
-        .flex_none()
-        .rounded_full()
-        .bg(fill)
-        .when(stoppable, |button| {
-            button.border_1().border_color(palette.danger.opacity(0.38))
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(stoppable, |button| {
-            button
-                .cursor_pointer()
-                .hover(|button| button.bg(palette.danger.opacity(0.24)))
-                .on_click(cx.listener(|this: &mut Chats, _: &ClickEvent, _, cx| this.stop(cx)))
-        })
-        .test_support()
-        .child(div().size(u(10.)).rounded(u(2.5)).bg(glyph))
-}
-
-/// The round microphone button beside Send for live Vertex dictation (`⌘D` / `Ctrl+D`).
-fn mic_button(
-    phase: DictatePhase,
-    level: f32,
-    enabled: bool,
-    palette: Palette,
-    cx: &Context<Chats>,
-) -> impl IntoElement + use<> {
-    let active = phase != DictatePhase::Idle;
-    let listening = phase == DictatePhase::Listening;
-    let (fill, stroke) = if listening {
-        (palette.clay, palette.background)
-    } else if active {
-        (palette.clay.opacity(0.45), palette.background)
-    } else if enabled {
-        (palette.chat_agent, palette.text)
-    } else {
-        (palette.chat_agent, palette.secondary.opacity(0.6))
-    };
-    let ring_alpha = if listening {
-        0.22 + (level.clamp(0.0, 1.0) * 0.45)
-    } else {
-        0.0
-    };
-    div()
-        .id("dictate")
-        .size(u(32.))
-        .flex_none()
-        .rounded_full()
-        .bg(fill)
-        .when(listening, |button| {
-            button
-                .border_2()
-                .border_color(palette.clay.opacity(ring_alpha))
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(enabled || active, |button| {
-            button
-                .cursor_pointer()
-                .hover(|button| button.opacity(0.84))
-                .on_click(cx.listener(|this: &mut Chats, _: &ClickEvent, window, cx| {
-                    this.toggle_dictation(window, cx);
-                }))
-        })
-        .test_support()
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    let rem = window.rem_size();
-                    let at = |x: f32, y: f32| {
-                        point(
-                            bounds.origin.x + u(x).to_pixels(rem),
-                            bounds.origin.y + u(y).to_pixels(rem),
-                        )
-                    };
-                    let style = StrokeOptions {
-                        line_width: f32::from(u(1.65).to_pixels(rem)),
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Default::default()
-                    };
-                    // Microphone capsule (top rounded body)
-                    let mut mic = PathBuilder::fill().with_style(PathStyle::Stroke(style));
-                    mic.move_to(at(5.0, 3.8));
-                    mic.line_to(at(5.0, 7.2));
-                    mic.cubic_bezier_to(at(5.0, 8.6), at(9.0, 8.6), at(9.0, 7.2));
-                    mic.line_to(at(9.0, 3.8));
-                    mic.cubic_bezier_to(at(9.0, 2.2), at(5.0, 2.2), at(5.0, 3.8));
-                    // U-cradle
-                    mic.move_to(at(3.1, 6.8));
-                    mic.cubic_bezier_to(at(3.1, 10.6), at(10.9, 10.6), at(10.9, 6.8));
-                    // Stem and base
-                    mic.move_to(at(7.0, 10.1));
-                    mic.line_to(at(7.0, 12.2));
-                    mic.move_to(at(4.9, 12.2));
-                    mic.line_to(at(9.1, 12.2));
-                    if let Ok(path) = mic.build() {
-                        window.paint_path(path, stroke);
-                    }
-                },
-            )
-            .size(u(14.)),
-        )
-}
-
-/// The round send button: ink when there is something to send, muted when not.
-fn send_button(sendable: bool, palette: Palette, cx: &Context<Chats>) -> impl IntoElement + use<> {
-    let (fill, arrow) = if sendable {
-        (palette.text, palette.background)
-    } else {
-        (palette.chat_agent, palette.secondary.opacity(0.6))
-    };
-    div()
-        .id("send")
-        .size(u(32.))
-        .flex_none()
-        .rounded_full()
-        .bg(fill)
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(sendable, |button| {
-            button
-                .cursor_pointer()
-                .hover(|button| button.opacity(0.84))
-                .on_click(
-                    cx.listener(|this: &mut Chats, _, window, cx| this.send(true, window, cx)),
-                )
-        })
-        .test_support()
-        .child(send_arrow(arrow))
-}
-
-/// Crisp vector upward send arrow painted on the GPU.
-pub(super) fn send_arrow(arrow: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let rem = window.rem_size();
-            let at = |x: f32, y: f32| {
-                point(
-                    bounds.origin.x + u(x).to_pixels(rem),
-                    bounds.origin.y + u(y).to_pixels(rem),
-                )
-            };
-            let style = StrokeOptions {
-                line_width: f32::from(u(1.85).to_pixels(rem)),
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Default::default()
-            };
-            let mut up = PathBuilder::fill().with_style(PathStyle::Stroke(style));
-            up.move_to(at(7., 11.25));
-            up.line_to(at(7., 2.75));
-            up.move_to(at(3., 6.75));
-            up.line_to(at(7., 2.75));
-            up.line_to(at(11., 6.75));
-            if let Ok(path) = up.build() {
-                window.paint_path(path, arrow);
-            }
-        },
-    )
-    .size(u(14.))
 }

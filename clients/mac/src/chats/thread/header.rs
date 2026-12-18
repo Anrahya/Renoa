@@ -26,7 +26,11 @@ pub(super) fn header(
 ) -> impl IntoElement {
     let mut clear = palette.background;
     clear.a = 0.;
-    let active = matches!(mood, Mood::Working | Mood::Talking);
+    let status_label = match mood {
+        Mood::Talking => Some("Speaking"),
+        Mood::Working => Some("Working"),
+        _ => None,
+    };
     let panel_icon = if stage_open {
         IconName::PanelRight
     } else {
@@ -44,7 +48,7 @@ pub(super) fn header(
         .justify_center()
         .bg(linear_gradient(
             180.,
-            linear_color_stop(palette.background, 0.48),
+            linear_color_stop(palette.background, 0.56),
             linear_color_stop(clear, 1.),
         ))
         .child(
@@ -55,13 +59,13 @@ pub(super) fn header(
                 .child(
                     glass::panel(
                         div()
-                            .pl(u(5.))
-                            .pr(u(13.))
-                            .py(u(4.))
+                            .pl(u(6.))
+                            .pr(u(14.))
+                            .py(u(5.))
                             .shadow_sm()
                             .flex()
                             .items_center()
-                            .gap(u(8.)),
+                            .gap(u(9.)),
                         999.,
                         palette,
                     )
@@ -72,16 +76,35 @@ pub(super) fn header(
                             .on_click(about)
                     })
                     .test_support()
-                    .child(agent.face(palette, 26.).mood(mood).alive("header-face"))
+                    .child(agent.face(palette, 28.).mood(mood).alive("header-face"))
                     .child(
                         div()
-                            .text_size(u(13.))
+                            .text_size(u(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text)
                             .child(agent.name.clone()),
                     )
-                    .when(active, |pill| {
-                        pill.child(div().size(u(6.)).rounded_full().bg(palette.clay))
+                    .when_some(status_label, |pill, label| {
+                        pill.child(
+                            div()
+                                .px(u(7.))
+                                .py(u(2.))
+                                .rounded_full()
+                                .bg(palette.clay.opacity(0.14))
+                                .border_1()
+                                .border_color(palette.clay.opacity(0.28))
+                                .flex()
+                                .items_center()
+                                .gap(u(5.))
+                                .child(div().size(u(5.5)).rounded_full().bg(palette.clay))
+                                .child(
+                                    div()
+                                        .text_size(u(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.clay)
+                                        .child(label),
+                                ),
+                        )
                     }),
                 )
                 .when(!linked, |row| {
@@ -105,15 +128,26 @@ pub(super) fn header(
                 .id("companion-toggle")
                 .absolute()
                 .top(u(14.))
-                .right(u(14.))
-                .size(u(28.))
-                .rounded(u(8.))
+                .right(u(16.))
+                .size(u(32.))
+                .rounded(u(9.))
+                .border_1()
+                .border_color(if stage_open {
+                    palette.outline_strong
+                } else {
+                    palette.outline
+                })
+                .bg(if stage_open {
+                    palette.surface_raised
+                } else {
+                    palette.card
+                })
+                .shadow_2xs()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .when(stage_open, |btn| btn.bg(palette.hover))
-                .hover(|btn| btn.bg(palette.hover))
+                .hover(|btn| btn.border_color(palette.outline_strong))
                 .on_click(toggle_stage)
                 .test_support()
                 .child(icons::svg(

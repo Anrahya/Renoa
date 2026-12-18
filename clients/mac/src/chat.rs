@@ -7,8 +7,8 @@ use std::{
 };
 
 use renoa_protocol::{
-    AgentMessageKind, CommandId, CommandInput, ExecutionEventKind, ExecutionTerminal, LiveActivity,
-    normalize_activity,
+    AgentMessageKind, Attachment, CommandId, CommandInput, ExecutionEventKind, ExecutionTerminal,
+    LiveActivity, normalize_activity,
 };
 pub use renoa_rcp_wire::app_chat_task_id;
 use renoa_rcp_wire::{TaskEvent, TaskEventKind};
@@ -60,6 +60,9 @@ pub struct Line {
     /// When it was said, in Unix milliseconds. An owner's line has no time of
     /// its own: it takes the time the agent began answering it.
     pub at_ms: Option<i64>,
+    /// Files attached by the owner to this message, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     /// Chronological tool calls and folded interim notes from the turn that produced this line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<WorkStep>,
@@ -181,6 +184,7 @@ impl Transcript {
                     text,
                     quiet,
                     author,
+                    attachments,
                     ..
                 } = &command.input;
                 // Commands run one at a time in the order they arrive, so one
@@ -215,7 +219,7 @@ impl Transcript {
                     self.say(Speaker::SystemRun { title }, &body, false, None, true);
                 } else if !quiet && author.is_principal() {
                     // A quiet command is not the owner speaking.
-                    self.say(Speaker::Owner, text, false, None, true);
+                    self.say_owner(text, attachments.clone());
                 }
                 None
             }

@@ -8,6 +8,7 @@ pub mod look;
 pub mod pack;
 pub mod rig;
 mod shapes;
+pub mod stage;
 
 pub use look::Look;
 pub use rig::{Mood, Pose, Rig};

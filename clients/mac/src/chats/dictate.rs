@@ -1,29 +1,27 @@
-//! Composer dictation state: fetches a Host-minted Vertex token, streams live
-//! microphone audio, and writes verbatim transcripts into the composer.
+//! Composer dictation state: caches and pre-warms a Host-minted Vertex token,
+//! opens live microphone capture immediately, and writes `VERBATIM` transcripts
+//! into the composer.
 
 mod halo;
+mod token_cache;
 
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, Task, Window, component::input::Position};
-use renoa_rcp_wire::{HostMethod, TaskId};
-use tokio::sync::{mpsc, oneshot};
+use renoa_rcp_wire::TaskId;
+use tokio::sync::mpsc;
 
-pub(super) use halo::{paint_dictation_halo, paint_dictation_sheen};
-
-use super::{Chats, keys};
-use crate::{
-    dictation::{
-        self, DictationEvent, DictationHandle, DictationToken, EVENT_CHANNEL_CAPACITY,
-        append_committed, compose_text,
-    },
-    link::{
-        Command,
-        host::{Answer, HostCall},
-    },
+pub(super) use halo::{
+    paint_dictation_halo, paint_dictation_sheen, paint_voice_button_ripple, paint_voice_glyph,
 };
 
-const ANIM_FRAME: Duration = Duration::from_millis(33);
+use super::{Chats, keys};
+use crate::dictation::{
+    self, DictationEvent, DictationHandle, EVENT_CHANNEL_CAPACITY, append_committed, compose_text,
+};
+use token_cache::{TokenCache, await_token_or_fail, current_unix_ms, request_host_token};
+
+const ANIM_FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum DictatePhase {
@@ -56,6 +54,7 @@ pub(super) struct DictateState {
     pub(super) notice: Option<String>,
     generation: u64,
     session: Option<ActiveSession>,
+    pub(super) tokens: TokenCache,
 }
 
 impl DictateState {
@@ -66,6 +65,10 @@ impl DictateState {
 
     pub(super) const fn active(&self) -> bool {
         self.session.is_some()
+    }
+
+    pub(super) fn clear_token_cache(&mut self) {
+        self.tokens.clear();
     }
 
     pub(super) fn phase(&self) -> DictatePhase {
@@ -191,77 +194,118 @@ impl Chats {
             _anim: None,
         });
 
-        let (answered, rx) = oneshot::channel();
-        if self
-            .commands
-            .send(Command::Host(HostCall {
-                method: HostMethod::Post,
-                path: "/v1/host/dictation/token".to_owned(),
-                body: None,
-                answered,
-            }))
-            .is_err()
-        {
-            self.fail_dictation(generation, "Couldn't reach your Host for dictation.", cx);
-            return;
-        }
+        let cached = self.dictation.tokens.fresh(current_unix_ms());
+        let pending_rx = if cached.is_some() {
+            None
+        } else {
+            match request_host_token(self) {
+                Ok(rx) => Some(rx),
+                Err(message) => {
+                    self.fail_dictation(generation, message, cx);
+                    return;
+                }
+            }
+        };
 
         let worker = cx.spawn_in(window, async move |this, cx| {
-            let answer = rx.await.unwrap_or(Answer::Lost).read::<DictationToken>();
-            let token = match answer {
-                Answer::Said(token) => token,
-                Answer::Missing => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.fail_dictation(
-                            generation,
-                            "Dictation isn't configured on your Host yet.",
-                            cx,
-                        );
-                    });
+            let (mut token, mut used_cached) = if let Some(token) = cached {
+                (token, true)
+            } else {
+                let Some(rx) = pending_rx else { return };
+                let Some(token) = await_token_or_fail(rx, &this, cx, generation).await else {
                     return;
-                }
-                Answer::Conflict | Answer::Later | Answer::Lost => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.fail_dictation(generation, "Couldn't start dictation. Try again.", cx);
-                    });
-                    return;
-                }
+                };
+                (token, false)
             };
 
-            let (tx, mut events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-            let started = this.update(cx, |this, cx| {
-                let stale = this.dictation.generation != generation
-                    || this.chosen_task() != Some(task_id)
-                    || !this.on_chat()
-                    || this.sheet.is_some()
-                    || this.jumping.is_some();
-                if stale {
-                    if this.dictation.generation == generation {
-                        this.cancel_dictation(cx);
+            loop {
+                let (tx, mut events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+                let started = this.update(cx, |this, cx| {
+                    let stale = this.dictation.generation != generation
+                        || this.chosen_task() != Some(task_id)
+                        || !this.on_chat()
+                        || this.sheet.is_some()
+                        || this.jumping.is_some();
+                    if stale {
+                        if this.dictation.generation == generation {
+                            this.cancel_dictation(cx);
+                        }
+                        return false;
                     }
-                    return false;
-                }
-                let Some(session) = this.dictation.session.as_mut() else {
-                    return false;
-                };
-                if session.task_id != task_id {
-                    this.cancel_dictation(cx);
-                    return false;
-                }
-                session.handle = Some(dictation::start(token, tx));
-                true
-            });
-            if !matches!(started, Ok(true)) {
-                return;
-            }
-
-            while let Some(event) = events.recv().await {
-                let keep_going = this.update_in(cx, |this, window, cx| {
-                    this.apply_dictation_event(generation, task_id, event, window, cx)
+                    let Some(session) = this.dictation.session.as_mut() else {
+                        return false;
+                    };
+                    if session.task_id != task_id {
+                        this.cancel_dictation(cx);
+                        return false;
+                    }
+                    session.handle = Some(dictation::start(token, tx));
+                    true
                 });
-                if !matches!(keep_going, Ok(true)) {
+                if !matches!(started, Ok(true)) {
+                    return;
+                }
+
+                let mut retry_fresh = false;
+                while let Some(event) = events.recv().await {
+                    if let DictationEvent::AuthRejected(msg) = event {
+                        if used_cached {
+                            retry_fresh = true;
+                            break;
+                        }
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.dictation.clear_token_cache();
+                            this.apply_dictation_event(
+                                generation,
+                                task_id,
+                                DictationEvent::Error(msg),
+                                window,
+                                cx,
+                            )
+                        });
+                        continue;
+                    }
+                    let keep_going = this.update_in(cx, |this, window, cx| {
+                        this.apply_dictation_event(generation, task_id, event, window, cx)
+                    });
+                    if !matches!(keep_going, Ok(true)) {
+                        return;
+                    }
+                }
+
+                if !retry_fresh {
                     break;
                 }
+                let refresh_rx = this.update(cx, |this, cx| {
+                    this.dictation.clear_token_cache();
+                    if this.dictation.generation != generation {
+                        return None;
+                    }
+                    let session = this.dictation.session.as_mut()?;
+                    if session.phase == DictatePhase::Finalizing {
+                        this.cancel_dictation(cx);
+                        return None;
+                    }
+                    session.phase = DictatePhase::Connecting;
+                    session.handle = None;
+                    let rx = match request_host_token(this) {
+                        Ok(rx) => rx,
+                        Err(message) => {
+                            this.fail_dictation(generation, message, cx);
+                            return None;
+                        }
+                    };
+                    cx.notify();
+                    Some(rx)
+                });
+                let Ok(Some(rx)) = refresh_rx else {
+                    return;
+                };
+                let Some(fresh) = await_token_or_fail(rx, &this, cx, generation).await else {
+                    return;
+                };
+                token = fresh;
+                used_cached = false;
             }
 
             let _ = this.update(cx, |this, cx| {
@@ -282,9 +326,9 @@ impl Chats {
                     };
                     let target = session.level.clamp(0.0, 1.0);
                     let rate = if target > session.smooth_level {
-                        0.32
+                        0.42
                     } else {
-                        0.16
+                        0.14
                     };
                     session.smooth_level += (target - session.smooth_level) * rate;
                     cx.notify();
@@ -350,7 +394,7 @@ impl Chats {
                 }
                 self.sync_dictated_composer(window, cx);
             }
-            DictationEvent::Error(message) => {
+            DictationEvent::AuthRejected(message) | DictationEvent::Error(message) => {
                 self.dictation.notice = Some(message);
             }
             DictationEvent::Stopped => {
@@ -376,7 +420,12 @@ impl Chats {
         });
     }
 
-    fn fail_dictation(&mut self, generation: u64, message: &str, cx: &mut Context<Self>) {
+    pub(super) fn fail_dictation(
+        &mut self,
+        generation: u64,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
         if self.dictation.generation != generation {
             return;
         }

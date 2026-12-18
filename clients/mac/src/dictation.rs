@@ -1,15 +1,19 @@
 //! Live streaming dictation over Vertex AI (`gemini-3.5-transcribe-live`) in `VERBATIM` mode.
+//!
+//! Microphone capture opens immediately on start and buffers PCM chunks in a
+//! bounded queue while the Vertex WebSocket connects and completes setup in
+//! parallel, flushing every captured syllable as soon as `setupComplete` lands.
 
 pub(crate) mod audio;
 mod transcript;
+mod wire;
 
 pub(crate) use transcript::{append_committed, compose_text};
 
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
-use base64::{Engine as _, engine::general_purpose};
 use futures_util::{SinkExt as _, StreamExt as _};
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::Deserialize;
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -20,20 +24,31 @@ use tokio_tungstenite::{
     tungstenite::{
         Message,
         client::IntoClientRequest as _,
-        http::header::{AUTHORIZATION, HeaderName, HeaderValue},
-        protocol::frame::coding::CloseCode,
+        http::{
+            Request,
+            header::{AUTHORIZATION, HeaderName, HeaderValue},
+        },
     },
 };
 
-use audio::MicStream;
+use audio::{MicStream, PcmChunk};
+use wire::{
+    StreamStep, encode_audio_end, encode_audio_frame, encode_setup_message, parse_incoming,
+    wait_for_setup_complete,
+};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Cap on 100 ms PCM chunks buffered while Vertex connects (`100 * 100 ms = 10 s`, ~320 KiB).
+const MAX_PREBUFFER_CHUNKS: usize = 100;
 
 /// Bounded capacity for dictation UI events; loudness meter samples drop on backpressure.
 pub(crate) const EVENT_CHANNEL_CAPACITY: usize = 64;
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Short-lived Vertex AI dictation session parameters returned by `POST /v1/host/dictation/token`.
 #[derive(Clone, Deserialize)]
@@ -44,7 +59,7 @@ pub(crate) struct DictationToken {
     pub(crate) model: String,
     pub(crate) ws_url: String,
     #[serde(default)]
-    pub(crate) vocabulary: Vec<String>,
+    pub(crate) expires_at_ms: Option<u64>,
 }
 
 /// Progress and transcript updates pushed to the UI while dictating.
@@ -54,6 +69,9 @@ pub(crate) enum DictationEvent {
     Level(f32),
     Interim(String),
     Committed(String),
+    /// Emitted when Vertex rejects credentials during connect/setup so a cached
+    /// token can be invalidated and retried once with a freshly minted token.
+    AuthRejected(String),
     Error(String),
     Stopped,
 }
@@ -92,7 +110,11 @@ pub(crate) fn start(
     let (stop_tx, stop_rx) = oneshot::channel();
     let task = crate::link::runtime().spawn(async move {
         if let Err(error) = run_session(token, stop_rx, &events).await {
-            let _ = events.send(DictationEvent::Error(error)).await;
+            let event = match error {
+                SessionError::AuthRejected(msg) => DictationEvent::AuthRejected(msg),
+                SessionError::Failed(msg) => DictationEvent::Error(msg),
+            };
+            let _ = events.send(event).await;
         }
         let _ = events.send(DictationEvent::Stopped).await;
     });
@@ -102,90 +124,48 @@ pub(crate) fn start(
     }
 }
 
-#[derive(Serialize)]
-struct SetupEnvelope<'a> {
-    setup: SetupBody<'a>,
+pub(super) enum SessionError {
+    AuthRejected(String),
+    Failed(String),
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SetupBody<'a> {
-    model: String,
-    generation_config: GenerationConfig,
-    input_audio_transcription: AudioTranscriptionConfig<'a>,
+impl From<String> for SessionError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct GenerationConfig {
-    response_modalities: [&'static str; 1],
+enum AudioInput {
+    Mic(Box<MicStream>),
+    #[cfg(test)]
+    Channel(mpsc::Receiver<PcmChunk>),
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AudioTranscriptionConfig<'a> {
-    mode: &'static str,
-    language_codes: [&'static str; 0],
-    custom_vocabulary: &'a [String],
+impl AudioInput {
+    async fn next_chunk(&mut self) -> Result<Option<PcmChunk>, String> {
+        match self {
+            Self::Mic(mic) => mic.next_chunk().await,
+            #[cfg(test)]
+            Self::Channel(rx) => Ok(rx.recv().await),
+        }
+    }
+
+    async fn stop(self) {
+        match self {
+            Self::Mic(mic) => mic.stop().await,
+            #[cfg(test)]
+            Self::Channel(rx) => drop(rx),
+        }
+    }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AudioFrameEnvelope<'a> {
-    realtime_input: RealtimeAudio<'a>,
-}
-
-#[derive(Serialize)]
-struct RealtimeAudio<'a> {
-    audio: AudioPayload<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AudioPayload<'a> {
-    data: &'a str,
-    mime_type: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AudioEndEnvelope {
-    realtime_input: RealtimeAudioEnd,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RealtimeAudioEnd {
-    audio_stream_end: bool,
-}
-
-fn encode_setup_message(token: &DictationToken) -> Result<String, String> {
-    let envelope = SetupEnvelope {
-        setup: SetupBody {
-            model: format!(
-                "projects/{}/locations/{}/publishers/google/models/{}",
-                token.project_id, token.location, token.model
-            ),
-            generation_config: GenerationConfig {
-                response_modalities: ["TEXT"],
-            },
-            input_audio_transcription: AudioTranscriptionConfig {
-                mode: "VERBATIM",
-                language_codes: [],
-                custom_vocabulary: &token.vocabulary,
-            },
-        },
-    };
-    serde_json::to_string(&envelope)
-        .map_err(|error| format!("Failed to serialize dictation setup: {error}"))
-}
-
-async fn run_session(
-    token: DictationToken,
-    mut stop_rx: oneshot::Receiver<()>,
-    events: &mpsc::Sender<DictationEvent>,
-) -> Result<(), String> {
-    if !token.ws_url.starts_with("wss://") {
+fn build_ws_request(
+    token: &DictationToken,
+    allow_ws_loopback: bool,
+) -> Result<Request<()>, String> {
+    let scheme_ok = token.ws_url.starts_with("wss://")
+        || (allow_ws_loopback && token.ws_url.starts_with("ws://127.0.0.1:"));
+    if !scheme_ok {
         return Err("Dictation endpoint must use wss://".to_owned());
     }
     let mut request = token
@@ -193,92 +173,197 @@ async fn run_session(
         .as_str()
         .into_client_request()
         .map_err(|error| format!("Invalid Vertex WebSocket URL: {error}"))?;
-    let auth = HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.access_token))
         .map_err(|_| "Invalid Vertex access token header".to_owned())?;
+    auth.set_sensitive(true);
     let project = HeaderValue::from_str(&token.project_id)
         .map_err(|_| "Invalid Vertex project header".to_owned())?;
     request.headers_mut().insert(AUTHORIZATION, auth);
     request
         .headers_mut()
         .insert(HeaderName::from_static("x-goog-user-project"), project);
+    Ok(request)
+}
 
+async fn connect_and_setup(
+    request: Request<()>,
+    setup_json: String,
+) -> Result<WsStream, SessionError> {
     let (mut socket, _) = timeout(SETUP_TIMEOUT, connect_async(request))
         .await
-        .map_err(|_| "Timed out connecting to Vertex AI dictation.".to_owned())?
-        .map_err(|error| format!("Could not connect to Vertex AI dictation: {error}"))?;
+        .map_err(|_| {
+            SessionError::Failed("Timed out connecting to Vertex AI dictation.".to_owned())
+        })?
+        .map_err(|error| {
+            let msg = format!("Could not connect to Vertex AI dictation: {error}");
+            if matches!(
+                &error,
+                tokio_tungstenite::tungstenite::Error::Http(resp)
+                    if matches!(resp.status().as_u16(), 401 | 403)
+            ) {
+                SessionError::AuthRejected(msg)
+            } else {
+                SessionError::Failed(msg)
+            }
+        })?;
 
-    let setup_json = encode_setup_message(&token)?;
     timeout(SEND_TIMEOUT, socket.send(Message::Text(setup_json.into())))
         .await
-        .map_err(|_| "Timed out configuring Vertex AI dictation.".to_owned())?
-        .map_err(|error| format!("Failed to configure dictation session: {error}"))?;
+        .map_err(|_| SessionError::Failed("Timed out configuring Vertex AI dictation.".to_owned()))?
+        .map_err(|error| {
+            SessionError::Failed(format!("Failed to configure dictation session: {error}"))
+        })?;
 
     wait_for_setup_complete(&mut socket).await?;
+    Ok(socket)
+}
 
-    let mut mic = MicStream::start()?;
+async fn send_audio_chunk(socket: &mut WsStream, bytes: &[u8]) -> Result<(), String> {
+    let frame = encode_audio_frame(bytes)?;
+    timeout(SEND_TIMEOUT, socket.send(Message::Text(frame.into())))
+        .await
+        .map_err(|_| "Timed out sending audio to Vertex AI.".to_owned())?
+        .map_err(|error| format!("Dictation connection lost: {error}"))
+}
+
+async fn run_session(
+    token: DictationToken,
+    stop_rx: oneshot::Receiver<()>,
+    events: &mpsc::Sender<DictationEvent>,
+) -> Result<(), SessionError> {
+    let request = build_ws_request(&token, false)?;
+    let setup_json = encode_setup_message(&token)?;
+    let audio = AudioInput::Mic(Box::new(MicStream::start()?));
+    run_session_with_audio(request, setup_json, audio, stop_rx, events).await
+}
+
+async fn run_session_with_audio(
+    request: Request<()>,
+    setup_json: String,
+    audio: AudioInput,
+    mut stop_rx: oneshot::Receiver<()>,
+    events: &mpsc::Sender<DictationEvent>,
+) -> Result<(), SessionError> {
+    // Enter Listening immediately as soon as mic capture starts so the user can
+    // speak on millisecond 0 while Vertex completes TLS + setup in parallel.
     if events.send(DictationEvent::Listening).await.is_err() {
-        mic.stop().await;
+        audio.stop().await;
         return Ok(());
     }
 
-    let mut saw_audio = false;
-    loop {
+    let mut prebuffer: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
+    let mut connect = Box::pin(connect_and_setup(request, setup_json));
+    let mut audio_opt = Some(audio);
+    let mut socket = loop {
+        let Some(mic) = audio_opt.as_mut() else {
+            break connect.await?;
+        };
         tokio::select! {
             biased;
             _ = &mut stop_rx => {
-                mic.stop().await;
-                break;
+                if let Some(mic) = audio_opt.take() {
+                    mic.stop().await;
+                }
+                if prebuffer.is_empty() {
+                    return Ok(());
+                }
+                break connect.await?;
             }
-            chunk = mic.next_chunk() => {
-                match chunk? {
-                    Some(pcm) => {
-                        saw_audio = true;
-                        let _ = events.try_send(DictationEvent::Level(pcm.level));
-                        let encoded = general_purpose::STANDARD.encode(&pcm.bytes);
-                        let frame = serde_json::to_string(&AudioFrameEnvelope {
-                            realtime_input: RealtimeAudio {
-                                audio: AudioPayload {
-                                    data: &encoded,
-                                    mime_type: "audio/pcm;rate=16000",
-                                },
-                            },
-                        })
-                        .map_err(|error| format!("Failed to encode audio frame: {error}"))?;
-                        timeout(SEND_TIMEOUT, socket.send(Message::Text(frame.into())))
-                            .await
-                            .map_err(|_| "Timed out sending audio to Vertex AI.".to_owned())?
-                            .map_err(|error| format!("Dictation connection lost: {error}"))?;
-                    }
-                    None => {
-                        mic.stop().await;
-                        break;
+            connected = &mut connect => {
+                match connected {
+                    Ok(socket) => break socket,
+                    Err(error) => {
+                        if let Some(mic) = audio_opt.take() {
+                            mic.stop().await;
+                        }
+                        return Err(error);
                     }
                 }
             }
-            incoming = socket.next() => {
-                if matches!(parse_incoming(incoming, events).await?, StreamStep::Closed) {
+            chunk = mic.next_chunk() => {
+                match chunk {
+                    Ok(Some(pcm)) => {
+                        let _ = events.try_send(DictationEvent::Level(pcm.level));
+                        if prebuffer.len() >= MAX_PREBUFFER_CHUNKS {
+                            prebuffer.pop_front();
+                        }
+                        prebuffer.push_back(pcm.bytes);
+                    }
+                    Ok(None) => {
+                        if let Some(mic) = audio_opt.take() {
+                            mic.stop().await;
+                        }
+                        if prebuffer.is_empty() {
+                            return Ok(());
+                        }
+                        break connect.await?;
+                    }
+                    Err(error) => {
+                        if let Some(mic) = audio_opt.take() {
+                            mic.stop().await;
+                        }
+                        return Err(SessionError::Failed(error));
+                    }
+                }
+            }
+        }
+    };
+
+    let mut saw_audio = false;
+    while let Some(bytes) = prebuffer.pop_front() {
+        saw_audio = true;
+        if let Err(error) = send_audio_chunk(&mut socket, &bytes).await {
+            if let Some(mic) = audio_opt.take() {
+                mic.stop().await;
+            }
+            return Err(SessionError::Failed(error));
+        }
+    }
+
+    if let Some(mut mic) = audio_opt.take() {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => {
                     mic.stop().await;
-                    return Ok(());
+                    break;
+                }
+                chunk = mic.next_chunk() => {
+                    match chunk? {
+                        Some(pcm) => {
+                            saw_audio = true;
+                            let _ = events.try_send(DictationEvent::Level(pcm.level));
+                            send_audio_chunk(&mut socket, &pcm.bytes).await?;
+                        }
+                        None => {
+                            mic.stop().await;
+                            break;
+                        }
+                    }
+                }
+                incoming = socket.next() => {
+                    if matches!(parse_incoming(incoming, events).await?, StreamStep::Closed) {
+                        mic.stop().await;
+                        return Ok(());
+                    }
                 }
             }
         }
     }
 
     if saw_audio {
-        if let Ok(end) = serde_json::to_string(&AudioEndEnvelope {
-            realtime_input: RealtimeAudioEnd {
-                audio_stream_end: true,
-            },
-        }) {
+        if let Ok(end) = encode_audio_end() {
             let _ = timeout(SEND_TIMEOUT, socket.send(Message::Text(end.into()))).await;
         }
         let deadline = Instant::now() + FINALIZE_TIMEOUT;
-        while let Ok(incoming) = timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            socket.next(),
-        )
-        .await
-        {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Ok(incoming) = timeout(remaining, socket.next()).await else {
+                break;
+            };
             if !matches!(
                 parse_incoming(incoming, events).await?,
                 StreamStep::Continue
@@ -289,136 +374,6 @@ async fn run_session(
     }
     let _ = timeout(CLOSE_TIMEOUT, socket.close(None)).await;
     Ok(())
-}
-
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SetupReply {
-    setup_complete: Option<IgnoredAny>,
-}
-
-async fn wait_for_setup_complete(socket: &mut WsStream) -> Result<(), String> {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("Timed out waiting for Vertex AI dictation setup.".to_owned());
-        }
-        match timeout(remaining, socket.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                let parsed: SetupReply = serde_json::from_str(&text)
-                    .map_err(|error| format!("Invalid Vertex setup reply: {error}"))?;
-                if parsed.setup_complete.is_some() {
-                    return Ok(());
-                }
-            }
-            Ok(Some(Ok(Message::Binary(bytes)))) => {
-                let parsed: SetupReply = serde_json::from_slice(&bytes)
-                    .map_err(|error| format!("Invalid Vertex setup reply: {error}"))?;
-                if parsed.setup_complete.is_some() {
-                    return Ok(());
-                }
-            }
-            Ok(Some(Ok(Message::Ping(payload)))) => {
-                let _ = timeout(SEND_TIMEOUT, socket.send(Message::Pong(payload))).await;
-            }
-            Ok(Some(Ok(Message::Close(frame)))) => {
-                let reason = frame
-                    .map(|f| f.reason.to_string())
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or_else(|| "connection closed during setup".to_owned());
-                return Err(format!("Vertex AI rejected dictation setup: {reason}"));
-            }
-            Ok(Some(Ok(Message::Pong(_) | Message::Frame(_)))) => {}
-            Ok(Some(Err(error))) => return Err(format!("Vertex AI setup error: {error}")),
-            Ok(None) => return Err("Vertex AI closed dictation before setup completed.".to_owned()),
-            Err(_) => return Err("Timed out waiting for Vertex AI dictation setup.".to_owned()),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LiveReply {
-    server_content: Option<ServerContent>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ServerContent {
-    interim_input_transcription: Option<TranscriptionFragment>,
-    input_transcription: Option<TranscriptionFragment>,
-    #[serde(default)]
-    generation_complete: bool,
-    #[serde(default)]
-    turn_complete: bool,
-}
-
-#[derive(Deserialize)]
-struct TranscriptionFragment {
-    #[serde(default)]
-    text: String,
-}
-
-enum StreamStep {
-    Continue,
-    TurnDone,
-    Closed,
-}
-
-async fn parse_incoming(
-    incoming: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-    events: &mpsc::Sender<DictationEvent>,
-) -> Result<StreamStep, String> {
-    let reply = match incoming {
-        Some(Ok(Message::Text(text))) => serde_json::from_str::<LiveReply>(&text),
-        Some(Ok(Message::Binary(bytes))) => serde_json::from_slice::<LiveReply>(&bytes),
-        Some(Ok(Message::Close(Some(frame))))
-            if !matches!(frame.code, CloseCode::Normal | CloseCode::Away) =>
-        {
-            let reason = if frame.reason.is_empty() {
-                format!("status {}", u16::from(frame.code))
-            } else {
-                frame.reason.to_string()
-            };
-            return Err(format!("Vertex AI closed dictation: {reason}"));
-        }
-        Some(Ok(Message::Close(_))) | None => return Ok(StreamStep::Closed),
-        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
-            return Ok(StreamStep::Continue);
-        }
-        Some(Err(error)) => return Err(format!("Dictation stream error: {error}")),
-    };
-    let Ok(reply) = reply else {
-        return Ok(StreamStep::Continue);
-    };
-    let Some(content) = reply.server_content else {
-        return Ok(StreamStep::Continue);
-    };
-    if let Some(interim) = content.interim_input_transcription
-        && events
-            .send(DictationEvent::Interim(interim.text))
-            .await
-            .is_err()
-    {
-        return Ok(StreamStep::Closed);
-    }
-    if let Some(finalized) = content.input_transcription
-        && events
-            .send(DictationEvent::Committed(finalized.text))
-            .await
-            .is_err()
-    {
-        return Ok(StreamStep::Closed);
-    }
-    if content.generation_complete || content.turn_complete {
-        Ok(StreamStep::TurnDone)
-    } else {
-        Ok(StreamStep::Continue)
-    }
 }
 
 #[cfg(test)]

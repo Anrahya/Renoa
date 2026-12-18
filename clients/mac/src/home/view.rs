@@ -1,5 +1,6 @@
-//! How Home looks: the date and the day in a line, then what needs the
-//! owner, the notes left while they were away, and what runs next.
+//! Warm Editorial Home layout: morning brief, inline agent quick-jump strip,
+//! calm priority decisions, borderless editorial notes & schedule timeline,
+//! paired seamlessly with Renoa's Full-Body Living Stage when installed.
 
 use chrono::Local;
 use gpui_kit::{
@@ -10,81 +11,77 @@ use gpui_kit::{
 
 use super::{Home, HomeEvent, cards, feed::Item, feed::Kind};
 use crate::{
-    face::Face,
-    glass, icons,
-    sheets::{Loaded, Page, group, pill, schedule, section},
+    face::{Face, stage},
+    sheets::{Loaded, Page, pill, schedule},
     stamp,
-    theme::Palette,
+    theme::{Palette, u},
 };
 
-use crate::theme::u;
+/// Max width of Home's editorial content column.
+const SINGLE_COLUMN: f32 = 720.;
 
-/// The widest Home's column grows.
-const COLUMN: f32 = 720.;
+/// Extra right-hand open space when Renoa's floating presence shares the studio.
+const STAGE_LAYOUT: f32 = 960.;
 
 pub(super) fn render(home: &Home, palette: Palette, cx: &mut Context<Home>) -> impl IntoElement {
     let now = Local::now();
-    let column = div()
-        .w_full()
-        .max_w(u(COLUMN))
-        .px(u(32.))
-        .pt(u(40.))
-        .pb(u(28.))
+    let has_agents = !home.members.is_empty();
+    let has_stage = stage::stage_pack().is_some();
+
+    let brief_col = div()
+        .flex_1()
+        .min_w_0()
+        .max_w(u(SINGLE_COLUMN))
         .flex()
         .flex_col()
-        .gap(u(22.));
-    let has_agents = !home.members.is_empty();
-    let has_apps = !home.apps.is_empty();
-    let column = match &home.feed {
+        .gap(u(22.))
+        .child(cards::top_meta(&now, home, palette, cx));
+
+    let brief_col = match &home.feed {
         Loaded::Ready(held) => {
             let asks = held.asks();
             let notes = held.notes();
             let quiet = asks.is_empty() && notes.is_empty();
-            column
+            brief_col
                 .child(cards::hero(&now, &held.today, palette))
-                .when_some(home.refused.clone(), |column, refused| {
-                    column.child(
+                .when(has_agents, |col| {
+                    col.child(cards::agents(home, palette, cx))
+                })
+                .when_some(home.refused.clone(), |col, refused| {
+                    col.child(
                         div()
                             .text_size(u(12.))
                             .text_color(palette.attention)
                             .child(refused),
                     )
                 })
-                .when(!asks.is_empty(), |column| {
-                    column.child(needs_you(home, &asks, palette, cx))
+                .when(!asks.is_empty(), |col| {
+                    col.child(needs_you(home, &asks, palette, cx))
                 })
-                .when(has_agents, |column| {
-                    column.child(cards::agents(home, palette, cx))
+                .when(!notes.is_empty(), |col| {
+                    col.child(away(home, &notes, palette, cx))
                 })
-                .when(has_apps, |column| {
-                    column.child(cards::connected_apps(home, palette, cx))
-                })
-                .when(!notes.is_empty(), |column| {
-                    column.child(away(home, &notes, palette, cx))
-                })
-                .when(quiet && !has_agents && !has_apps, |column| {
-                    column.child(
+                .when(quiet && !has_agents, |col| {
+                    col.child(
                         div()
+                            .text_size(u(13.))
                             .text_color(palette.secondary)
                             .child("Nothing new. Your agents leave notes and questions here."),
                     )
                 })
-                .when(quiet && (has_agents || has_apps), |column| {
-                    column.child(
+                .when(quiet && has_agents && home.coming.is_empty(), |col| {
+                    col.child(
                         div()
-                            .text_size(u(12.))
+                            .text_size(u(12.5))
                             .text_color(palette.secondary)
                             .child("All caught up — no pending notes or questions."),
                     )
                 })
         }
-        Loaded::Waiting => column
+        Loaded::Waiting => brief_col
             .child(cards::hero(&now, "", palette))
-            .when(has_agents, |column| {
-                column.child(cards::agents(home, palette, cx))
-            })
-            .when(has_apps, |column| {
-                column.child(cards::connected_apps(home, palette, cx))
+            .when(has_agents, |col| {
+                col.child(cards::agents(home, palette, cx))
             })
             .child(
                 div()
@@ -92,16 +89,17 @@ pub(super) fn render(home: &Home, palette: Palette, cx: &mut Context<Home>) -> i
                     .text_color(palette.secondary)
                     .child("Reading your day…"),
             ),
-        Loaded::Unread => column
+        Loaded::Unread => brief_col
             .child(cards::hero(&now, "", palette))
-            .when(has_agents, |column| {
-                column.child(cards::agents(home, palette, cx))
+            .when(has_agents, |col| {
+                col.child(cards::agents(home, palette, cx))
             })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(u(10.))
+                    .text_size(u(13.))
                     .text_color(palette.secondary)
                     .child("Renoa couldn't be reached just now.")
                     .child(
@@ -110,20 +108,36 @@ pub(super) fn render(home: &Home, palette: Palette, cx: &mut Context<Home>) -> i
                     ),
             ),
     };
-    let column = column.when(!home.coming.is_empty(), |column| {
-        column.child(coming(home, palette, cx))
+
+    let brief_col = brief_col.when(!home.coming.is_empty(), |col| {
+        col.child(coming(home, palette, cx))
     });
+
+    let max_width = if has_stage {
+        STAGE_LAYOUT
+    } else {
+        SINGLE_COLUMN
+    };
+    let shell = div()
+        .w_full()
+        .max_w(u(max_width))
+        .px(u(34.))
+        .pt(u(32.))
+        .pb(u(28.))
+        .when(has_stage, |el| el.pr(u(240.)))
+        .flex()
+        .items_start()
+        .child(brief_col);
+
     div()
         .id("home")
         .size_full()
         .overflow_y_scroll()
         .flex()
         .justify_center()
-        .child(column)
+        .child(shell)
 }
 
-/// A small face for an item's agent: its own, or a plain one for an agent
-/// this Mac does not list.
 fn face(home: &Home, item: &Item, palette: Palette, size: f32) -> Face {
     let member = home.member(item.agent.id);
     Face::new(
@@ -134,6 +148,8 @@ fn face(home: &Home, item: &Item, palette: Palette, size: f32) -> Face {
     )
 }
 
+/// Calm, clean priority decision cards — warm hairline accent instead of a loud
+/// glowing banner.
 fn needs_you(
     home: &Home,
     asks: &[&Item],
@@ -162,7 +178,7 @@ fn needs_you(
                 if ask.choices.is_some() {
                     "Open chat"
                 } else {
-                    "Answer in the chat"
+                    "Answer in chat"
                 },
                 ask.choices.is_none(),
                 palette,
@@ -171,18 +187,17 @@ fn needs_you(
             .into_any_element()
         });
         div()
-            .relative()
-            .overflow_hidden()
-            .p(u(15.))
-            .rounded(u(18.))
-            .bg(glass::tinted_fill(palette.attention, palette))
+            .w_full()
+            .px(u(15.))
+            .py(u(13.))
+            .rounded(u(14.))
+            .bg(palette.card)
             .border_1()
-            .border_color(palette.attention_border)
-            .shadow_md()
+            .border_color(palette.clay.opacity(0.32))
+            .shadow_xs()
             .flex()
             .flex_col()
             .gap(u(10.))
-            .child(glass::top_specular(18., palette))
             .child(
                 div()
                     .flex()
@@ -192,12 +207,14 @@ fn needs_you(
                     .child(
                         div()
                             .flex_1()
+                            .text_size(u(13.))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text)
                             .child(format!("{} asks", ask.agent.name)),
                     )
                     .child(
                         div()
-                            .text_size(u(11.))
+                            .text_size(u(11.5))
                             .text_color(palette.secondary)
                             .child(stamp::short(ask.at_ms, &now)),
                     ),
@@ -205,7 +222,7 @@ fn needs_you(
             .child(
                 div()
                     .text_size(u(13.5))
-                    .line_height(u(20.))
+                    .line_height(u(20.5))
                     .text_color(palette.text_soft)
                     .child(ask.body.clone()),
             )
@@ -214,7 +231,6 @@ fn needs_you(
                     .flex()
                     .flex_wrap()
                     .gap(u(8.))
-                    // Answering needs the agent's chat on this Mac.
                     .when(chat.is_some(), |row| row.children(answers))
                     .children(open)
                     .when(chat.is_none(), |row| {
@@ -228,30 +244,10 @@ fn needs_you(
             )
             .into_any_element()
     });
-    div()
-        .flex()
-        .flex_col()
-        .gap(u(8.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(u(6.))
-                .text_size(u(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.attention)
-                .child(icons::svg(IconName::Sparkles, 12., palette.attention))
-                .child("NEEDS YOU"),
-        )
-        .child(
-            div()
-                .grid()
-                .grid_cols(if asks.len() == 1 { 1 } else { 2 })
-                .gap(u(12.))
-                .children(cards),
-        )
+    div().flex().flex_col().gap(u(10.)).children(cards)
 }
 
+/// Borderless hairline-separated editorial activity notes.
 fn away(
     home: &Home,
     notes: &[&Item],
@@ -259,126 +255,146 @@ fn away(
     cx: &mut Context<Home>,
 ) -> impl IntoElement {
     let now = Local::now();
-    let rows = notes.iter().map(|note| {
-        let id = note.id;
-        let problem = note.kind == Kind::Problem;
-        div()
-            .flex()
-            .items_start()
-            .gap(u(12.))
-            .px(u(14.))
-            .py(u(11.))
-            .hover(|row| row.bg(palette.hover))
-            .child(face(home, note, palette, 24.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(u(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(u(8.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(note.agent.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(u(11.))
-                                    .text_color(palette.secondary)
-                                    .child(stamp::short(note.at_ms, &now)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .line_height(u(19.))
-                            .when(problem, |words| words.text_color(palette.danger))
-                            .child(note.words().to_owned()),
-                    ),
-            )
-            .when(note.can_retry(), |row| {
-                row.child(
-                    pill(
-                        SharedString::from(format!("again-{id}")),
-                        "Run again",
-                        false,
-                        palette,
-                    )
-                    .on_click(cx.listener(move |home, _, _, cx| home.run_again(id, cx))),
+    let rows: Vec<AnyElement> = notes
+        .iter()
+        .map(|note| {
+            let id = note.id;
+            let problem = note.kind == Kind::Problem;
+            div()
+                .flex()
+                .items_start()
+                .gap(u(11.))
+                .px(u(6.))
+                .py(u(10.))
+                .rounded(u(10.))
+                .hover(|row| row.bg(palette.hover))
+                .child(face(home, note, palette, 22.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(u(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(u(8.))
+                                .child(
+                                    div()
+                                        .text_size(u(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.text)
+                                        .child(note.agent.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(u(11.5))
+                                        .text_color(palette.secondary)
+                                        .child(stamp::short(note.at_ms, &now)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(u(13.5))
+                                .line_height(u(20.))
+                                .text_color(if problem {
+                                    palette.danger
+                                } else {
+                                    palette.text_soft
+                                })
+                                .child(note.words().to_owned()),
+                        ),
                 )
-            })
-            .child(
-                div()
-                    .id(SharedString::from(format!("dismiss-{id}")))
-                    .size(u(26.))
-                    .flex_none()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(palette.secondary)
-                    .cursor_pointer()
-                    .hover(|close| close.bg(palette.chat_agent).text_color(palette.text))
-                    .on_click(cx.listener(move |home, _, _, cx| home.dismiss(id, cx)))
-                    .child(IconName::Close),
-            )
-            .into_any_element()
-    });
-    let rows: Vec<AnyElement> = rows.collect();
+                .when(note.can_retry(), |row| {
+                    row.child(
+                        pill(
+                            SharedString::from(format!("again-{id}")),
+                            "Run again",
+                            false,
+                            palette,
+                        )
+                        .on_click(cx.listener(move |home, _, _, cx| home.run_again(id, cx))),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("dismiss-{id}")))
+                        .size(u(24.))
+                        .flex_none()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(palette.secondary)
+                        .cursor_pointer()
+                        .hover(|close| close.bg(palette.chat_agent).text_color(palette.text))
+                        .on_click(cx.listener(move |home, _, _, cx| home.dismiss(id, cx)))
+                        .child(IconName::Close),
+                )
+                .into_any_element()
+        })
+        .collect();
+
     div()
         .flex()
         .flex_col()
         .gap(u(6.))
-        .child(section("While you were away", palette))
-        .child(group(rows, palette))
+        .child(
+            div()
+                .text_size(u(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.secondary)
+                .child("Recent notes"),
+        )
+        .child(hairline_list(rows, palette))
 }
 
+/// Quiet minimal schedule list with tabular right-aligned timing and subtle
+/// `All →` link.
 fn coming(home: &Home, palette: Palette, cx: &mut Context<Home>) -> impl IntoElement {
     let now = Local::now();
-    let rows = home.coming.iter().map(|routine| {
-        let member = home.member(routine.agent_id);
-        let words = schedule::words(&routine.schedule, &Local, home.here_zone.as_deref());
-        let next = routine.next(&now);
-        div()
-            .flex()
-            .items_center()
-            .gap(u(12.))
-            .px(u(12.))
-            .py(u(9.))
-            .child(Face::new(
-                member.and_then(|member| member.look),
-                member.is_some_and(|member| member.primary),
-                palette,
-                u(20.),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(u(1.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(routine.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(u(12.))
-                            .text_color(palette.secondary)
-                            .truncate()
-                            .child(format!("{words} · {next}")),
-                    ),
-            )
-            .into_any_element()
-    });
-    let rows: Vec<AnyElement> = rows.collect();
+    let rows: Vec<AnyElement> = home
+        .coming
+        .iter()
+        .map(|routine| {
+            let member = home.member(routine.agent_id);
+            let words = schedule::words(&routine.schedule, &Local, home.here_zone.as_deref());
+            let next = routine.next(&now);
+            div()
+                .flex()
+                .items_center()
+                .gap(u(10.))
+                .px(u(4.))
+                .py(u(9.))
+                .child(Face::new(
+                    member.and_then(|member| member.look),
+                    member.is_some_and(|member| member.primary),
+                    palette,
+                    u(19.),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(u(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text)
+                        .child(routine.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(u(12.))
+                        .text_color(palette.secondary)
+                        .child(format!("{words} · {next}")),
+                )
+                .into_any_element()
+        })
+        .collect();
+
     div()
         .flex()
         .flex_col()
@@ -387,12 +403,47 @@ fn coming(home: &Home, palette: Palette, cx: &mut Context<Home>) -> impl IntoEle
             div()
                 .flex()
                 .items_center()
-                .child(div().flex_1().child(section("Coming up", palette)))
+                .justify_between()
                 .child(
-                    pill("all-routines", "All routines", false, palette).on_click(
-                        cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Sheet(Page::Routines))),
-                    ),
+                    div()
+                        .text_size(u(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.secondary)
+                        .child("Up next"),
+                )
+                .child(
+                    div()
+                        .id("all-routines")
+                        .px(u(8.))
+                        .py(u(2.5))
+                        .rounded_full()
+                        .text_size(u(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.secondary)
+                        .cursor_pointer()
+                        .hover(|btn| btn.bg(palette.hover).text_color(palette.text))
+                        .on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(HomeEvent::Sheet(Page::Routines))),
+                        )
+                        .child("All routines"),
                 ),
         )
-        .child(group(rows, palette))
+        .child(hairline_list(rows, palette))
+}
+
+/// Editorial list separated by thin warm hairlines instead of a heavy boxed card.
+fn hairline_list(rows: Vec<AnyElement>, palette: Palette) -> impl IntoElement {
+    let mut list = div()
+        .w_full()
+        .border_t_1()
+        .border_color(palette.divider)
+        .flex()
+        .flex_col();
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            list = list.child(div().w_full().h(u(1.)).bg(palette.divider.opacity(0.65)));
+        }
+        list = list.child(row);
+    }
+    list
 }

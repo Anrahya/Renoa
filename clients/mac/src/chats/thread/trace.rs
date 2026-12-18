@@ -1,6 +1,6 @@
-//! Quiet visual provenance lines (real service brand icons + muted summary
-//! once a reply lands), borderless GPU-shimmering live progress with real-time
-//! intermediate notes, and Liquid Glass scheduled-run chips.
+//! Whisper-quiet visual provenance captions (real service brand icons +
+//! monochrome tool glyphs), borderless GPU-shimmering live activity rows, and
+//! minimal editorial hairline dividers for scheduled routines.
 
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, ClickEvent, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, assets::IconName,
-    component::shimmer::ShimmerText, div, ease_out_quint, prelude::FluentBuilder as _, relative,
+    component::shimmer::ShimmerText, div, ease_out_quint, prelude::FluentBuilder as _,
 };
 
 use super::Agent;
@@ -16,15 +16,16 @@ use crate::{
     chat::{WorkStep, trace_summary_label, unique_tool_medallions},
     chats::Chats,
     face::Mood,
-    glass, icons,
+    icons,
     theme::{Palette, u},
 };
 
-const SETTLE: Duration = Duration::from_millis(360);
+const SETTLE: Duration = Duration::from_millis(300);
+const REVEAL: Duration = Duration::from_millis(180);
+const PREVIEW_MAX_CHARS: usize = 240;
 
-/// Whisper-quiet single-line provenance caption above a settled agent reply:
-/// crisp real service icons + concise summary. Intermediate progress notes
-/// disappear once the final answer lands so they never compete with the reply.
+/// Borderless, whisper-quiet provenance caption above a settled agent reply:
+/// real brand marks (or subtle monochrome glyphs) + concise summary.
 pub(super) fn provenance_thread(index: usize, steps: &[WorkStep], palette: Palette) -> AnyElement {
     let medallions = unique_tool_medallions(steps);
     let summary = trace_summary_label(steps);
@@ -39,7 +40,7 @@ pub(super) fn provenance_thread(index: usize, steps: &[WorkStep], palette: Palet
         .flex()
         .items_center()
         .gap(u(6.))
-        .child(icon_row(&medallions, 14., palette))
+        .child(icon_row(&medallions, 13.5, palette))
         .child(
             div()
                 .min_w_0()
@@ -49,16 +50,16 @@ pub(super) fn provenance_thread(index: usize, steps: &[WorkStep], palette: Palet
                 .text_color(if any_failed {
                     palette.danger
                 } else {
-                    palette.secondary.opacity(0.84)
+                    palette.secondary.opacity(0.8)
                 })
                 .child(SharedString::from(summary)),
         )
         .into_any_element()
 }
 
-/// Clean, borderless live progress row while the agent is working: shows any
-/// in-flight progress note cleanly in muted prose above a smooth GPU-shimmering
-/// status line with real service brand icons (no heavy boxed capsule).
+/// Clean, borderless live activity strip shown while the agent is actively
+/// thinking or calling tools (sitting directly below any live intermediate
+/// response so the user sees both what Renoa said and what she is doing next).
 pub(super) fn live_progress(
     agent: &Agent,
     active_label: String,
@@ -66,13 +67,8 @@ pub(super) fn live_progress(
     palette: Palette,
 ) -> impl IntoElement {
     let medallions = unique_tool_medallions(steps);
-    let latest_note = steps
-        .iter()
-        .rev()
-        .find(|s| s.is_note())
-        .map(|s| s.label.clone());
 
-    let status_row = div()
+    div()
         .id("live-trace")
         .test_support()
         .w_full()
@@ -81,17 +77,17 @@ pub(super) fn live_progress(
         .py(u(2.))
         .flex()
         .items_center()
-        .gap(u(7.))
+        .gap(u(8.))
         .when(medallions.is_empty(), |row| {
             row.child(
                 agent
-                    .face(palette, 18.)
+                    .face(palette, 19.)
                     .mood(Mood::Working)
                     .alive("working-face"),
             )
         })
         .when(!medallions.is_empty(), |row| {
-            row.child(icon_row(&medallions, 15., palette))
+            row.child(icon_row(&medallions, 14.5, palette))
         })
         .child(
             div()
@@ -103,32 +99,15 @@ pub(super) fn live_progress(
                 .child(
                     ShimmerText::new(SharedString::from(active_label))
                         .id("live-shimmer")
-                        .duration(Duration::from_millis(1800))
+                        .duration(Duration::from_millis(1650))
                         .highlight_color(palette.text),
                 ),
-        );
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(u(5.))
-        .when_some(latest_note, |col, note| {
-            col.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(u(13.))
-                    .line_height(u(19.))
-                    .text_color(palette.secondary)
-                    .child(SharedString::from(note)),
-            )
-        })
-        .child(status_row)
+        )
 }
 
-/// Compact Liquid-Glass chip for Host-scheduled routines and internal follow-ups (#307).
+/// Minimal editorial timeline divider for Host-scheduled routines and internal
+/// follow-ups: a quiet centered hairline with no heavy card or noisy icon,
+/// revealing only a concise whisper preview if tapped.
 pub(super) fn system_run(
     index: usize,
     title: &str,
@@ -138,72 +117,99 @@ pub(super) fn system_run(
     chats: Entity<Chats>,
     palette: Palette,
 ) -> AnyElement {
-    let has_body = !body.trim().is_empty();
-    let chevron = if expanded { "⌄" } else { "›" };
+    let preview = compact_preview(body, PREVIEW_MAX_CHARS);
+    let has_body = !preview.is_empty();
+    let display_title = title.strip_prefix("Scheduled · ").unwrap_or(title);
     let toggle_chats = chats.clone();
 
-    let chip = glass::panel(
-        div()
-            .max_w_full()
-            .px(u(10.))
-            .py(u(4.5))
-            .flex()
-            .items_center()
-            .gap(u(6.))
-            .text_size(u(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.secondary),
-        999.,
-        palette,
-    )
-    .id(("system-run", index))
-    .test_support()
-    .child(icons::svg(IconName::Clock, 12., palette.ochre))
-    .child(
-        div()
-            .min_w_0()
-            .truncate()
-            .child(SharedString::from(title.to_owned())),
-    )
-    .when(has_body, |chip| {
-        chip.cursor_pointer()
-            .hover(|style| style.border_color(glass::rim_strong(palette)))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(u(11.5))
-                    .text_color(palette.secondary)
-                    .child(chevron),
-            )
-            .on_click(move |_: &ClickEvent, _, cx| {
-                toggle_chats.update(cx, |chats, cx| chats.toggle_exchange(index, cx));
-            })
-    });
+    let label = div()
+        .id(("system-run", index))
+        .test_support()
+        .max_w(u(440.))
+        .px(u(10.))
+        .py(u(3.5))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .gap(u(6.))
+        .text_size(u(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if expanded {
+            palette.text_soft
+        } else {
+            palette.secondary
+        })
+        .when(expanded, |pill| pill.bg(palette.hover))
+        .when(has_body, |pill| {
+            pill.cursor_pointer()
+                .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    toggle_chats.update(cx, |chats, cx| chats.toggle_exchange(index, cx));
+                })
+        })
+        .child(
+            div()
+                .size(u(4.5))
+                .flex_none()
+                .rounded_full()
+                .bg(palette.secondary.opacity(0.5)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(SharedString::from(display_title.to_owned())),
+        )
+        .when(has_body, |pill| {
+            pill.child(div().flex_none().child(icons::svg(
+                if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                11.5,
+                palette.secondary.opacity(0.65),
+            )))
+        });
+
+    let divider_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(u(10.))
+        .py(u(2.))
+        .child(div().flex_1().h(u(1.)).bg(palette.divider.opacity(0.75)))
+        .child(label)
+        .child(div().flex_1().h(u(1.)).bg(palette.divider.opacity(0.75)));
 
     let column = div()
         .w_full()
         .flex()
         .flex_col()
-        .items_start()
+        .items_center()
         .gap(u(6.))
-        .child(chip)
+        .child(divider_row)
         .when(expanded && has_body, |col| {
             col.child(
-                glass::panel(
-                    div()
-                        .max_w(relative(0.86))
-                        .w_full()
-                        .px(u(13.))
-                        .py(u(9.))
-                        .text_size(u(12.5))
-                        .line_height(u(18.5))
-                        .text_color(palette.secondary),
-                    12.,
-                    palette,
-                )
-                .id(("system-run-body", index))
-                .test_support()
-                .child(SharedString::from(body.to_owned())),
+                div()
+                    .id(("system-run-body", index))
+                    .test_support()
+                    .max_w(u(460.))
+                    .px(u(13.))
+                    .py(u(8.))
+                    .rounded(u(10.))
+                    .bg(palette.group)
+                    .text_center()
+                    .text_size(u(12.))
+                    .line_height(u(18.))
+                    .text_color(palette.secondary)
+                    .child(SharedString::from(preview))
+                    .relative()
+                    .with_animation(
+                        ("sys-expand", index),
+                        Animation::new(REVEAL).with_easing(ease_out_quint()),
+                        |panel, t| panel.top(u(-3. * (1. - t))).opacity(t),
+                    ),
             )
         });
 
@@ -215,7 +221,7 @@ pub(super) fn system_run(
         .with_animation(
             ("sys-arrive", index),
             Animation::new(SETTLE).with_easing(ease_out_quint()),
-            |placed, t| placed.top(u(6. * (1. - t))).opacity(t),
+            |placed, t| placed.top(u(5. * (1. - t))).opacity(t),
         )
         .into_any_element()
 }
@@ -226,4 +232,54 @@ fn icon_row(medallions: &[(String, bool)], size: f32, palette: Palette) -> impl 
             .iter()
             .map(|(key, failed)| icons::step_icon(key, *failed, size, palette)),
     )
+}
+
+/// Collapses raw automation instructions into a quiet, concise preview so
+/// peeking at a scheduled trigger never floods the chat with prompt boilerplate.
+fn compact_preview(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() && !ch.is_whitespace() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                if count + 1 > max_chars {
+                    out.push('…');
+                    return out;
+                }
+                out.push(' ');
+                count += 1;
+            }
+            prev_space = true;
+            continue;
+        }
+        prev_space = false;
+        if count >= max_chars {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_preview;
+
+    #[test]
+    fn compact_preview_collapses_whitespace_and_truncates_long_prompts() {
+        assert_eq!(
+            compact_preview("  Check\n\nGroww   quotes. ", 64),
+            "Check Groww quotes."
+        );
+        let long = "a".repeat(300);
+        let preview = compact_preview(&long, 20);
+        assert_eq!(preview.chars().count(), 21);
+        assert!(preview.ends_with('…'));
+    }
 }

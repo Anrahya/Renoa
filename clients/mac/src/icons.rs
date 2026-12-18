@@ -238,8 +238,8 @@ pub fn service_visual(key: &str, palette: Palette) -> ServiceVisual {
         ],
     ) {
         return ServiceVisual {
-            icon: IconName::Clock,
-            tint: palette.ochre,
+            icon: IconName::Sparkles,
+            tint: palette.secondary,
         };
     }
     if contains_any(&lower, &["notify", "alert", "bell", "remind"]) {
@@ -288,20 +288,25 @@ pub fn service_badge(key: &str, size: f32, palette: Palette) -> Div {
 }
 
 /// Clean inline 15px service/tool icon for chat work steps: renders the real
-/// brand mark directly (or a quiet Lucide glyph with no muddy circle border).
+/// brand mark directly, or a quiet monochrome glyph so generic built-in tools
+/// never clutter the thread with loud multi-colored wireframe icons.
 pub fn step_icon(key: &str, failed: bool, size: f32, palette: Palette) -> Div {
     if !failed && let Some(brand) = brands::resolve(key) {
         return brands::inline(brand, size);
     }
     let visual = service_visual(key, palette);
-    let tint = if failed { palette.danger } else { visual.tint };
+    let tint = if failed {
+        palette.danger
+    } else {
+        palette.secondary.opacity(0.85)
+    };
     div()
         .size(u(size))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .child(svg(visual.icon, size * 0.88, tint))
+        .child(svg(visual.icon, size * 0.86, tint))
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {

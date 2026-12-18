@@ -2,20 +2,24 @@
 //! and back to a chat, and what it asks of the chats.
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    AppContext as _, ClickEvent, Context, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
     assets::IconName,
+    canvas,
     component::input::{InputEvent, Textarea, TextareaState},
     div,
     prelude::FluentBuilder as _,
 };
 
-use super::{Chats, composer::send_arrow};
+use super::{
+    Chats,
+    composer::send_arrow,
+    dictate::{DictatePhase, paint_voice_glyph},
+};
 use crate::{
     chat::app_chat_task_id,
-    face::Face,
-    glass,
+    face::{Face, stage},
     home::{Home, HomeEvent},
     icons,
     link::Command,
@@ -74,35 +78,46 @@ impl Chats {
             } else {
                 (palette.chat_agent, palette.secondary.opacity(0.6))
             };
+            let bar_width = if stage::stage_pack().is_some() {
+                960.
+            } else {
+                720.
+            };
+            let dictatable = self.linked;
+            let (voice_fill, voice_glyph) = if dictatable {
+                (palette.chat_agent, palette.text)
+            } else {
+                (palette.chat_agent, palette.secondary.opacity(0.55))
+            };
             div()
                 .w_full()
                 .flex()
                 .justify_center()
-                .px(u(32.))
+                .px(u(34.))
                 .pt(u(8.))
                 .pb(u(20.))
                 .child(
                     div()
                         .w_full()
-                        .max_w(u(720.))
+                        .max_w(u(bar_width))
                         .relative()
                         .overflow_hidden()
                         .flex()
                         .items_end()
                         .gap(u(10.))
                         .pl(u(12.))
-                        .pr(u(7.))
-                        .py(u(7.))
-                        .rounded(u(23.))
-                        .bg(glass::surface_fill(palette))
+                        .pr(u(8.))
+                        .py(u(8.))
+                        .rounded(u(24.))
+                        .bg(crate::glass::surface_fill(palette))
                         .border_1()
                         .border_color(if focused {
-                            glass::rim_strong(palette)
+                            palette.outline_strong
                         } else {
-                            glass::rim(palette)
+                            palette.outline
                         })
-                        .shadow_lg()
-                        .child(glass::top_specular(22., palette))
+                        .shadow_md()
+                        .child(crate::glass::top_specular(22., palette))
                         .child(div().pb(u(4.)).flex_none().child(Face::new(
                             look,
                             is_primary,
@@ -132,24 +147,70 @@ impl Chats {
                         )
                         .child(
                             div()
-                                .id("home-send")
-                                .size(u(32.))
                                 .flex_none()
-                                .rounded_full()
-                                .bg(fill)
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .when(sendable, |button| {
-                                    button
-                                        .cursor_pointer()
-                                        .hover(|button| button.opacity(0.84))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.send_from_home(window, cx);
-                                        }))
-                                })
-                                .test_support()
-                                .child(send_arrow(arrow)),
+                                .gap(u(6.))
+                                .child(
+                                    div()
+                                        .id("home-dictate")
+                                        .size(u(32.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(voice_fill)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(dictatable, |button| {
+                                            button
+                                                .cursor_pointer()
+                                                .hover(|button| button.opacity(0.84))
+                                                .on_click(cx.listener(
+                                                    |this, _: &ClickEvent, window, cx| {
+                                                        this.open_agent(0, window, cx);
+                                                        this.toggle_dictation(window, cx);
+                                                    },
+                                                ))
+                                        })
+                                        .test_support()
+                                        .child(
+                                            canvas(
+                                                |_, _, _| (),
+                                                move |bounds, (), window, _| {
+                                                    paint_voice_glyph(
+                                                        bounds,
+                                                        DictatePhase::Idle,
+                                                        0.,
+                                                        0.,
+                                                        voice_glyph,
+                                                        window,
+                                                    );
+                                                },
+                                            )
+                                            .size(u(16.)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("home-send")
+                                        .size(u(32.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(fill)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(sendable, |button| {
+                                            button
+                                                .cursor_pointer()
+                                                .hover(|button| button.opacity(0.84))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send_from_home(window, cx);
+                                                }))
+                                        })
+                                        .test_support()
+                                        .child(send_arrow(arrow)),
+                                ),
                         ),
                 )
         });
@@ -182,6 +243,7 @@ impl Chats {
             task_id,
             text,
             context: None,
+            attachments: Vec::new(),
             steer: true,
             sent: None,
         });
@@ -192,6 +254,7 @@ impl Chats {
 
     /// Shows Home, read afresh.
     pub(super) fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_attach_menu(cx);
         self.cancel_dictation(cx);
         self.dictation.notice = None;
         self.sheet = None;
@@ -220,6 +283,7 @@ impl Chats {
             .map(|agent| app_chat_task_id(agent.node_id, agent.target.as_str()))
             .collect();
         self.recent.keep(|task| listed.contains(&task));
+        self.attachments.retain_tasks(|task| listed.contains(task));
     }
 
     /// Opens the chat with the agent at `index`, leaving Home, ready to type,
@@ -300,11 +364,10 @@ impl Chats {
             .rounded(u(10.))
             .cursor_pointer()
             .when(self.on_home, |row| {
-                row.bg(glass::surface_fill(palette))
+                row.bg(palette.surface_raised)
                     .border_1()
-                    .border_color(glass::rim_strong(palette))
-                    .shadow_xs()
-                    .child(glass::top_specular(10., palette))
+                    .border_color(palette.outline)
+                    .shadow_2xs()
             })
             .when(!self.on_home, |row| row.hover(|row| row.bg(palette.hover)))
             .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx)))

@@ -253,12 +253,19 @@ async fn a_message_cut_off_by_a_broken_connection_is_sent_again_under_the_same_i
         matches!(frame, ClientMessage::Attach { .. })
     })
     .await;
+    let attachment = renoa_protocol::Attachment::new(
+        uuid::Uuid::new_v4(),
+        "menu.png".to_owned(),
+        "image/png".to_owned(),
+    )
+    .expect("valid attachment");
     running
         .commands
         .send(Command::Send {
             task_id: running.task_id,
             text: "Make it vegetarian".to_owned(),
             context: None,
+            attachments: vec![attachment.clone()],
             steer: true,
             sent: None,
         })
@@ -291,6 +298,11 @@ async fn a_message_cut_off_by_a_broken_connection_is_sent_again_under_the_same_i
         sent[0].3
     );
     assert_eq!(sent[0].3.text(), "Make it vegetarian");
+    assert_eq!(
+        sent[0].3.attachments(),
+        std::slice::from_ref(&attachment),
+        "attachments must ride on CommandInput::Text and survive retries intact"
+    );
     assert_eq!(sent[0].3, sent[1].3);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(hear(&heard, 2, is_submit).await.len(), 2, "sent no more");
@@ -322,6 +334,7 @@ async fn a_refused_message_comes_back_and_the_connection_stays() {
             task_id: running.task_id,
             text: "Hello".to_owned(),
             context: None,
+            attachments: Vec::new(),
             steer: false,
             sent: None,
         })
@@ -382,6 +395,7 @@ async fn a_long_replay_does_not_hold_up_the_reply_it_came_with() {
             task_id: running.task_id,
             text: "Hello".to_owned(),
             context: None,
+            attachments: Vec::new(),
             steer: false,
             sent: None,
         })
@@ -594,6 +608,7 @@ async fn a_host_that_never_answers_holds_up_no_message() {
             task_id: running.task_id,
             text: "Still there?".to_owned(),
             context: None,
+            attachments: Vec::new(),
             steer: false,
             sent: None,
         })
@@ -691,6 +706,7 @@ async fn a_sender_that_asks_hears_whether_its_message_was_taken_and_the_chat_doe
                 task_id: running.task_id,
                 text: text.to_owned(),
                 context: None,
+                attachments: Vec::new(),
                 steer: false,
                 sent: Some(sent),
             })
@@ -1365,6 +1381,7 @@ async fn replay_after_attached_arrives_as_one_batch_then_live_events_stream() {
             task_id: running.task_id,
             text: "Ping".to_owned(),
             context: None,
+            attachments: Vec::new(),
             steer: false,
             sent: None,
         })
@@ -1549,6 +1566,7 @@ async fn reconnect_with_no_new_events_delivers_subsequent_live_events() {
             task_id: running.task_id,
             text: "After reconnect".to_owned(),
             context: None,
+            attachments: Vec::new(),
             steer: false,
             sent: None,
         })
