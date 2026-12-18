@@ -14,23 +14,49 @@ export interface BridgeConfig {
   readonly sessionId?: string;
 }
 
+export interface RawBridgeFields {
+  readonly action: string | undefined;
+  readonly provider: string | undefined;
+  readonly authStorePath: string | undefined;
+  readonly modelId?: string | undefined;
+  readonly modelSpec?: string | undefined;
+  readonly reasoningLevel?: string | undefined;
+  readonly maxOutputTokens?: string | number | undefined;
+  readonly sessionId?: string | undefined;
+}
+
 export function loadBridgeConfig(environment: NodeJS.ProcessEnv): BridgeConfig {
-  const action = requiredAction(environment.RENOA_MODEL_ACTION);
-  const provider = requiredProvider(environment.RENOA_MODEL_PROVIDER);
-  const allowLoopback = environment.RENOA_MODEL_ALLOW_LOOPBACK === "1";
+  return parseBridgeConfig(
+    {
+      action: environment.RENOA_MODEL_ACTION,
+      provider: environment.RENOA_MODEL_PROVIDER,
+      authStorePath: environment.RENOA_MODEL_AUTH_STORE,
+      modelId: environment.RENOA_MODEL,
+      modelSpec: environment.RENOA_MODEL_SPEC,
+      reasoningLevel: environment.RENOA_MODEL_REASONING,
+      maxOutputTokens: environment.RENOA_MODEL_MAX_OUTPUT_TOKENS,
+      sessionId: environment.RENOA_MODEL_SESSION_ID,
+    },
+    environment.RENOA_MODEL_ALLOW_LOOPBACK === "1",
+  );
+}
+
+export function parseBridgeConfig(fields: RawBridgeFields, allowLoopback: boolean): BridgeConfig {
+  const action = requiredAction(fields.action);
+  const provider = requiredProvider(fields.provider);
   const base = {
     action,
     provider,
-    authStorePath: absolute(environment, "RENOA_MODEL_AUTH_STORE"),
+    authStorePath: absolute(fields.authStorePath, "RENOA_MODEL_AUTH_STORE"),
     allowLoopback,
   };
   if (action === "catalog") {
     return base;
   }
-  const modelId = required(environment, "RENOA_MODEL");
-  const modelSpec = optionalJson(environment.RENOA_MODEL_SPEC, "RENOA_MODEL_SPEC");
-  const reasoningLevel = optionalReasoning(environment.RENOA_MODEL_REASONING);
-  const sessionId = optionalSessionId(environment.RENOA_MODEL_SESSION_ID);
+  const modelId = required(fields.modelId, "RENOA_MODEL");
+  const modelSpec = optionalJson(fields.modelSpec, "RENOA_MODEL_SPEC");
+  const reasoningLevel = optionalReasoning(fields.reasoningLevel);
+  const sessionId = optionalSessionId(fields.sessionId);
   return {
     ...base,
     modelId,
@@ -38,10 +64,7 @@ export function loadBridgeConfig(environment: NodeJS.ProcessEnv): BridgeConfig {
     ...(reasoningLevel === undefined ? {} : { reasoningLevel }),
     ...(action === "stream"
       ? {
-          maxOutputTokens: positiveInteger(
-            environment.RENOA_MODEL_MAX_OUTPUT_TOKENS,
-            "RENOA_MODEL_MAX_OUTPUT_TOKENS",
-          ),
+          maxOutputTokens: positiveInteger(fields.maxOutputTokens, "RENOA_MODEL_MAX_OUTPUT_TOKENS"),
           ...(sessionId === undefined ? {} : { sessionId }),
         }
       : {}),
@@ -56,7 +79,7 @@ function optionalSessionId(value: string | undefined): string | undefined {
 }
 
 export function loadAuthStorePath(environment: NodeJS.ProcessEnv): string {
-  return absolute(environment, "RENOA_MODEL_AUTH_STORE");
+  return absolute(environment.RENOA_MODEL_AUTH_STORE, "RENOA_MODEL_AUTH_STORE");
 }
 
 function requiredAction(value: string | undefined): BridgeConfig["action"] {
@@ -94,24 +117,23 @@ function optionalReasoning(value: string | undefined): ReasoningLevel | undefine
   throw new Error("RENOA_MODEL_REASONING is invalid");
 }
 
-function positiveInteger(value: string | undefined, name: string): number {
-  const parsed = Number(value);
+function positiveInteger(value: string | number | undefined, name: string): number {
+  const parsed = typeof value === "number" ? value : Number(value);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(`${name} must be a positive safe integer`);
   }
   return parsed;
 }
 
-function absolute(environment: NodeJS.ProcessEnv, name: string): string {
-  const value = required(environment, name);
-  if (!isAbsolute(value)) {
+function absolute(value: string | undefined, name: string): string {
+  const resolved = required(value, name);
+  if (!isAbsolute(resolved)) {
     throw new Error(`${name} must be absolute`);
   }
-  return value;
+  return resolved;
 }
 
-function required(environment: NodeJS.ProcessEnv, name: string): string {
-  const value = environment[name];
+function required(value: string | undefined, name: string): string {
   if (value === undefined || value === "") {
     throw new Error(`${name} is required`);
   }

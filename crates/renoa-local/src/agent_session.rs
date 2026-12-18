@@ -12,7 +12,7 @@ use crate::{
     LocalHistoryEntry, LocalHostError, LocalSession, LocalWorkspace, ModelChoice, ModelProvider,
     ReasoningLevel,
     host::{
-        HostConfig, RuntimeRequest, discover_models_for, initial_reasoning, require_model,
+        HostConfig, RuntimeRequest, initial_reasoning, refresh_models_for, require_model,
         resolve_runtime, selected_model_by_selection_id,
     },
     selection::{RuntimeSelection, append_selection},
@@ -172,7 +172,7 @@ impl AgentSession {
             (state.provider, state.model.clone(), state.reasoning)
         };
         let definition = self.definition().await?;
-        let models = discover_models_for(&self.host, definition.provider_restriction()).await?;
+        let models = refresh_models_for(&self.host, definition.provider_restriction()).await?;
         let model = require_model(&models, provider, &model_id, "active")?;
         if !model.reasoning_levels().contains(&reasoning) {
             return Err(LocalHostError::Configuration(format!(
@@ -294,7 +294,7 @@ impl AgentSession {
             return Ok(());
         }
         let definition = self.definition().await?;
-        let models = discover_models_for(&self.host, definition.provider_restriction()).await?;
+        let models = refresh_models_for(&self.host, definition.provider_restriction()).await?;
         let model = if let Some(model) = selected_model_by_selection_id(&models, model_id) {
             model.clone()
         } else {

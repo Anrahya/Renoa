@@ -16,6 +16,7 @@ export async function runBridgeAction(
       response: {
         models: await loadCatalog(config.provider, config.authStorePath, {
           openCode: { signal },
+          openRouter: { signal },
         }),
       },
     });

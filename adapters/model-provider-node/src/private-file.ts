@@ -7,7 +7,9 @@ export function securePrivateFile(path: string): void {
     if (!metadata.isFile()) {
       throw new Error(`private file path is not a regular file: ${path}`);
     }
-    chmodSync(path, 0o600);
+    if ((metadata.mode & 0o777) !== 0o600) {
+      chmodSync(path, 0o600);
+    }
     return;
   } catch (error) {
     if (!isMissing(error)) {
@@ -25,7 +27,9 @@ export function securePrivateFile(path: string): void {
     if (!metadata.isFile()) {
       throw new Error(`private file path is not a regular file: ${path}`);
     }
-    chmodSync(path, 0o600);
+    if ((metadata.mode & 0o777) !== 0o600) {
+      chmodSync(path, 0o600);
+    }
   }
 }
 

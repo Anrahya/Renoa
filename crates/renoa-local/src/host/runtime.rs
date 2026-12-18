@@ -84,7 +84,8 @@ pub(crate) async fn resolve_runtime(
     .with_discovered_model(model)
     .with_session(session_id)
     .with_reasoning(reasoning)
-    .with_tool_access(tools);
+    .with_tool_access(tools)
+    .with_model_runtime(Arc::clone(&host.model_runtime));
     if let Some(code_mode) = code_mode {
         config = config.with_code_mode(code_mode);
     }

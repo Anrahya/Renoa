@@ -3,7 +3,9 @@ use std::{collections::HashSet, num::NonZeroU64, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::model_bridge::{ModelBridgeConfig, ModelBridgeError, decode_response, run_bridge};
+use crate::model_bridge::{
+    ControlAction, ModelBridgeConfig, ModelBridgeError, decode_response, run_bridge,
+};
 
 /// A model provider supported by Renoa's native process adapter.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq, Hash)]
@@ -205,17 +207,18 @@ pub async fn discover_models(
     credential_store: impl Into<PathBuf>,
 ) -> Result<Vec<ModelChoice>, ModelBridgeError> {
     let config = ModelBridgeConfig::for_provider(bridge, provider.as_str(), credential_store)?;
-    let encoded = run_bridge(
-        config,
-        "catalog",
-        None,
-        Vec::new(),
-        CancellationToken::new(),
-    )
-    .await
-    .map_err(ModelBridgeError::ModelResolution)?;
+    let encoded = run_bridge(&config, ControlAction::Catalog, CancellationToken::new())
+        .await
+        .map_err(ModelBridgeError::ModelResolution)?;
+    validate_catalog_response(provider, &encoded)
+}
+
+pub(crate) fn validate_catalog_response(
+    provider: ModelProvider,
+    encoded: &[u8],
+) -> Result<Vec<ModelChoice>, ModelBridgeError> {
     let catalog: BridgeModelCatalog =
-        decode_response(&encoded).map_err(ModelBridgeError::ModelResolution)?;
+        decode_response(encoded).map_err(ModelBridgeError::ModelResolution)?;
     validate_catalog(provider, catalog.models)
 }
 

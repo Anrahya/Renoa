@@ -44,7 +44,8 @@ use crate::{
 };
 
 pub(crate) use models::{
-    discover_models_for, initial_reasoning, require_model, selected_model_by_selection_id,
+    discover_models_for, initial_reasoning, refresh_models_for, require_model,
+    selected_model_by_selection_id,
 };
 pub use peers::{AgentPeers, PeerAgent, PeerError, PeerMessage};
 pub use reset::{HostResetReport, reset_host_data_root};
@@ -133,6 +134,7 @@ pub(crate) struct HostConfig {
     pub(crate) initial_model: String,
     pub(crate) initial_reasoning: Option<ReasoningLevel>,
     pub(crate) credential_store: PathBuf,
+    pub(crate) model_runtime: Arc<crate::model_cache::ModelRuntime>,
     pub(crate) mcp_catalog: McpCatalogStore,
     pub(crate) mcp_adapter: Option<PathBuf>,
     pub(crate) mcp_authorizations: McpAuthorizationResolver,
@@ -334,21 +336,7 @@ impl LocalHost {
             code_mode,
             site_origin,
         } = initialization;
-        if providers.is_empty() {
-            return Err(LocalHostError::Configuration(
-                "at least one model provider must be enabled".to_owned(),
-            ));
-        }
-        if providers.iter().copied().collect::<HashSet<_>>().len() != providers.len() {
-            return Err(LocalHostError::Configuration(
-                "enabled model providers must be unique".to_owned(),
-            ));
-        }
-        if !providers.contains(&initial_provider) {
-            return Err(LocalHostError::Configuration(format!(
-                "default {initial_provider} provider is not enabled"
-            )));
-        }
+        validate_providers(&providers, initial_provider)?;
         let home = crate::RenoaHome::at(data_directory)
             .map_err(|error| LocalHostError::Configuration(error.to_string()))?;
         home.initialize()?;
@@ -396,6 +384,7 @@ impl LocalHost {
             skill_store.clone(),
         )?
         .with_shared_registry(shared_plugin_registry);
+        let model_runtime = Arc::new(crate::model_cache::ModelRuntime::new(&bridge));
         Ok(Self {
             config: Arc::new(HostConfig {
                 database: host_database,
@@ -407,6 +396,7 @@ impl LocalHost {
                 initial_model,
                 initial_reasoning,
                 credential_store,
+                model_runtime,
                 mcp_catalog,
                 mcp_adapter,
                 mcp_authorizations,
@@ -419,6 +409,28 @@ impl LocalHost {
             }),
         })
     }
+}
+
+fn validate_providers(
+    providers: &[ModelProvider],
+    initial_provider: ModelProvider,
+) -> Result<(), LocalHostError> {
+    if providers.is_empty() {
+        return Err(LocalHostError::Configuration(
+            "at least one model provider must be enabled".to_owned(),
+        ));
+    }
+    if providers.iter().copied().collect::<HashSet<_>>().len() != providers.len() {
+        return Err(LocalHostError::Configuration(
+            "enabled model providers must be unique".to_owned(),
+        ));
+    }
+    if !providers.contains(&initial_provider) {
+        return Err(LocalHostError::Configuration(format!(
+            "default {initial_provider} provider is not enabled"
+        )));
+    }
+    Ok(())
 }
 
 /// Creates or adopts `<data root>/sessions` and returns its canonical path.
