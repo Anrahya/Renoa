@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use uuid::Uuid;
 
 use super::{FeedError, Urgency, item};
@@ -40,9 +40,8 @@ pub(in crate::host) fn add_wakes(tx: &Transaction<'_>) -> Result<(), HostCatalog
     Ok(())
 }
 
-pub(super) fn owed(database: &Path) -> Result<Vec<FeedWake>, FeedError> {
-    let db = catalog::open_verified(database)?;
-    let mut statement = db.prepare(&format!(
+pub(super) fn owed_on(db: &Connection) -> Result<Vec<FeedWake>, FeedError> {
+    let mut statement = db.prepare_cached(&format!(
         "SELECT id, urgency FROM host_feed_items
          WHERE urgency IN ({waking}) AND wake_sent_at_ms IS NULL AND done_at_ms IS NULL
          ORDER BY sequence LIMIT ?1",

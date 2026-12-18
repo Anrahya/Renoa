@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use renoa_kernel::AgentId;
 use uuid::Uuid;
@@ -52,19 +52,9 @@ impl LocalHost {
     /// # Errors
     /// Returns catalog storage or identity corruption errors.
     pub async fn host_id(&self) -> Result<Uuid, LocalHostError> {
-        let database = self.config.database.clone();
-        tokio::task::spawn_blocking(move || {
-            let connection = catalog::open_verified(&database)?;
-            let value: String = connection
-                .query_row(
-                    "SELECT host_id FROM host_identity WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(catalog::HostCatalogError::from)?;
-            parse_uuid(&value)
-        })
-        .await?
+        let config = Arc::clone(&self.config);
+        tokio::task::spawn_blocking(move || Ok(config.catalog_reader.host_id(&config.database)?))
+            .await?
     }
 
     /// Lists canonical agent definitions in identity order.
@@ -94,10 +84,11 @@ impl LocalHost {
     /// # Errors
     /// Returns catalog storage or corruption errors.
     pub async fn main_agent(&self) -> Result<Option<AgentId>, LocalHostError> {
-        let database = self.config.database.clone();
+        let config = Arc::clone(&self.config);
         tokio::task::spawn_blocking(move || {
-            let connection = catalog::open_verified(&database)?;
-            Ok(super::definition::main_agent(&connection)?)
+            config.catalog_reader.query(&config.database, |connection| {
+                Ok::<_, LocalHostError>(super::definition::main_agent(connection)?)
+            })
         })
         .await?
     }
@@ -149,7 +140,7 @@ impl LocalHost {
     ) -> Result<Option<u8>, LocalHostError> {
         let database = self.config.database.clone();
         tokio::task::spawn_blocking(move || {
-            if !has_agent(&catalog::open_verified(&database)?, agent)? {
+            if !has_agent(&catalog::open_read_only(&database)?, agent)? {
                 return Ok(None);
             }
             let updated = settings::update_heartbeat_hours(
@@ -162,12 +153,6 @@ impl LocalHost {
         })
         .await?
     }
-}
-
-fn parse_uuid(value: &str) -> Result<Uuid, LocalHostError> {
-    Uuid::parse_str(value).map_err(|error| {
-        catalog::HostCatalogError::Invalid(format!("invalid stored identity: {error}")).into()
-    })
 }
 
 fn has_agent(db: &rusqlite::Connection, agent: AgentId) -> Result<bool, PluginError> {

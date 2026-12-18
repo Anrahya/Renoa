@@ -580,6 +580,7 @@ fn schema_49_gives_a_schema_48_catalog_its_wake_record_and_owes_its_waking_items
     drop(db);
     catalog::initialize(&database).expect("upgrade schema 48");
     catalog::initialize(&database).expect("reopen the upgraded catalog");
-    let owed = super::wakes::owed(&database).expect("owed");
+    let connection = catalog::open_read_only(&database).expect("open catalog");
+    let owed = super::wakes::owed_on(&connection).expect("owed");
     assert_eq!(owed, [FeedWake { id, rings: false }]);
 }

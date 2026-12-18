@@ -239,6 +239,7 @@ fn version_two_any_tool_selection_migrates_to_the_full_connection_attachment() {
              PRAGMA user_version = 2;"
         ))
         .expect("downgrade fixture to schema v2");
+    drop(connection);
 
     let migrated = cut_over(directory.path());
     assert_eq!(
@@ -301,6 +302,7 @@ fn version_three_catalog_adds_current_skill_state_without_changing_mcp_state() {
              PRAGMA user_version = 3;",
         )
         .expect("downgrade fixture to schema v3");
+    drop(connection);
 
     let migrated = cut_over(directory.path());
     assert_eq!(
@@ -384,6 +386,7 @@ fn version_five_catalog_adds_package_and_credential_state_without_losing_mcp() {
              PRAGMA user_version = 5;",
         )
         .expect("downgrade fixture to schema v5");
+    drop(connection);
 
     let migrated = cut_over(directory.path());
     assert!(

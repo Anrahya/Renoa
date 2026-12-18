@@ -126,6 +126,7 @@ impl<'a> LocalHostAdapters<'a> {
 
 pub(crate) struct HostConfig {
     pub(crate) database: PathBuf,
+    pub(crate) catalog_reader: catalog::CachedReader,
     pub(crate) home: crate::RenoaHome,
     pub(crate) sessions: PathBuf,
     pub(crate) bridge: PathBuf,
@@ -388,6 +389,7 @@ impl LocalHost {
         Ok(Self {
             config: Arc::new(HostConfig {
                 database: host_database,
+                catalog_reader: catalog::CachedReader::default(),
                 home,
                 sessions,
                 bridge,

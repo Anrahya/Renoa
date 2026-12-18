@@ -6,7 +6,7 @@ use super::{
     AppError, AppState, Apps, LiveApp, health,
     launch::{apps_dir_for_database, format_reason_with_logs, log_file_path, now_ms},
     model::MAX_RUNNING_APPS,
-    store::{AppRecord, list_all_records, read_record, set_state_failed, set_state_stopped},
+    store::{AppRecord, list_all_records},
     supervisor::{self, UnitStatus},
     unit_names,
 };
@@ -23,16 +23,16 @@ impl Apps {
         let mut stopped = Vec::new();
         let mut first_err: Option<AppError> = None;
 
-        for rec in list_all_records(&self.database)? {
+        for rec in self.run_store(list_all_records).await? {
             if rec.app.state != AppState::Running
-                || rec.app.last_active_ms > cutoff
+                || self.effective_last_active(&rec) > cutoff
                 || self.active_stream_count(&rec.app.name) > 0
             {
                 continue;
             }
             let mutex = self.lock_for(&rec.app.name);
             let _guard = mutex.lock().await;
-            let fresh = match read_record(&self.database, &rec.app.name) {
+            let fresh = match self.read_record(&rec.app.name).await {
                 Ok(Some(fresh)) => fresh,
                 Ok(None) => continue,
                 Err(err) => {
@@ -43,7 +43,7 @@ impl Apps {
                 }
             };
             if fresh.app.state == AppState::Running
-                && fresh.app.last_active_ms <= now_ms()? - idle_ms
+                && self.effective_last_active(&fresh) <= now_ms()? - idle_ms
                 && self.active_stream_count(&fresh.app.name) == 0
             {
                 match self.stop_locked(&fresh).await {
@@ -68,7 +68,9 @@ impl Apps {
         &self,
         excluding: Option<&str>,
     ) -> Result<(), AppError> {
-        let mut candidates: Vec<AppRecord> = list_all_records(&self.database)?
+        let mut candidates: Vec<AppRecord> = self
+            .run_store(list_all_records)
+            .await?
             .into_iter()
             .filter(|rec| {
                 rec.app.state == AppState::Running && excluding != Some(rec.app.name.as_str())
@@ -77,7 +79,7 @@ impl Apps {
         if candidates.len() < MAX_RUNNING_APPS {
             return Ok(());
         }
-        candidates.sort_by_key(|rec| rec.app.last_active_ms);
+        candidates.sort_by_key(|rec| self.effective_last_active(rec));
         let mut remaining = candidates.len() + 1 - MAX_RUNNING_APPS;
 
         for cand in candidates {
@@ -91,7 +93,7 @@ impl Apps {
             let Ok(_guard) = mutex.try_lock() else {
                 continue;
             };
-            let Some(fresh) = read_record(&self.database, &cand.app.name)? else {
+            let Some(fresh) = self.read_record(&cand.app.name).await? else {
                 remaining = remaining.saturating_sub(1);
                 continue;
             };
@@ -125,30 +127,33 @@ impl Apps {
     /// # Errors
     /// Returns [`AppError`] when the catalog cannot be read or, after trying
     /// every orphan, the first one that could not be removed.
-    pub fn sweep_orphan_dirs(&self) -> Result<usize, AppError> {
-        let known: HashSet<String> = list_all_records(&self.database)?
-            .into_iter()
-            .map(|rec| rec.app_id)
-            .collect();
-        let Ok(entries) = fs::read_dir(apps_dir_for_database(&self.database)) else {
-            return Ok(0);
-        };
-        let mut removed = 0;
-        let mut first_err = None;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(|id| known.contains(id)) {
-                continue;
-            }
-            // One directory an app made unremovable must not shield the rest.
-            match fs::remove_dir_all(entry.path()) {
-                Ok(()) => removed += 1,
-                Err(err) => {
-                    first_err.get_or_insert(err);
+    pub async fn sweep_orphan_dirs(&self) -> Result<usize, AppError> {
+        self.run_store(|database| {
+            let known: HashSet<String> = list_all_records(database)?
+                .into_iter()
+                .map(|rec| rec.app_id)
+                .collect();
+            let Ok(entries) = fs::read_dir(apps_dir_for_database(database)) else {
+                return Ok(0);
+            };
+            let mut removed = 0;
+            let mut first_err = None;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|id| known.contains(id)) {
+                    continue;
+                }
+                // One directory an app made unremovable must not shield the rest.
+                match fs::remove_dir_all(entry.path()) {
+                    Ok(()) => removed += 1,
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                    }
                 }
             }
-        }
-        first_err.map_or(Ok(removed), |err| Err(err.into()))
+            first_err.map_or(Ok(removed), |err| Err(err.into()))
+        })
+        .await
     }
 
     /// Reconciles `host_apps` with `systemd --user` when `renoa-node` starts.
@@ -159,7 +164,9 @@ impl Apps {
     /// Returns [`AppError`] on catalog read or transient `systemd --user` unavailability.
     pub async fn reconcile_on_startup(&self) -> Result<(), AppError> {
         let mut first_supervisor_err: Option<AppError> = None;
-        let names: Vec<String> = list_all_records(&self.database)?
+        let names: Vec<String> = self
+            .run_store(list_all_records)
+            .await?
             .into_iter()
             .map(|rec| rec.app.name)
             .collect();
@@ -167,7 +174,7 @@ impl Apps {
         for name in names {
             let mutex = self.lock_for(&name);
             let _guard = mutex.lock().await;
-            let Some(rec) = read_record(&self.database, &name)? else {
+            let Some(rec) = self.read_record(&name).await? else {
                 continue;
             };
             let unit = unit_names::unit_name(&self.database, &name);
@@ -179,7 +186,7 @@ impl Apps {
                     )));
                 }
                 (AppState::Running, Ok(UnitStatus::Failed { detail })) => {
-                    let _ = set_state_failed(&self.database, &name, &detail, now_ms()?);
+                    let _ = self.set_state_failed_async(&name, &detail, now_ms()?).await;
                 }
                 (AppState::Running, Ok(UnitStatus::Inactive)) => {
                     let _ = self.launch_existing(&rec).await;
@@ -204,7 +211,7 @@ impl Apps {
                     };
                     let mutex = self.lock_for(owner.name);
                     let _guard = mutex.lock().await;
-                    if owner.staging || read_record(&self.database, owner.name)?.is_none() {
+                    if owner.staging || self.read_record(owner.name).await?.is_none() {
                         let _ = supervisor::stop_unit(&unit).await;
                     }
                 }
@@ -228,7 +235,8 @@ impl Apps {
             Ok(UnitStatus::Failed { detail }) => {
                 let reason =
                     format_reason_with_logs(&detail, &log_file_path(&self.database, &rec.app_id));
-                set_state_failed(&self.database, &rec.app.name, &reason, now_ms()?)?;
+                self.set_state_failed_async(&rec.app.name, &reason, now_ms()?)
+                    .await?;
                 Ok(LiveApp {
                     state: AppState::Failed,
                     failure_reason: Some(reason),
@@ -236,14 +244,18 @@ impl Apps {
                 })
             }
             Ok(UnitStatus::Inactive) => {
-                set_state_stopped(&self.database, &rec.app.name, now_ms()?)?;
+                self.set_state_stopped_async(&rec.app.name, now_ms()?)
+                    .await?;
                 Ok(LiveApp {
                     state: AppState::Stopped,
                     failure_reason: None,
                     ..rec.app.clone()
                 })
             }
-            Ok(UnitStatus::Active { .. } | UnitStatus::Activating) => Ok(rec.app.clone()),
+            Ok(UnitStatus::Active { .. } | UnitStatus::Activating) => Ok(LiveApp {
+                last_active_ms: self.effective_last_active(rec),
+                ..rec.app.clone()
+            }),
             Err(err) => Err(AppError::SupervisorUnavailable(format!(
                 "cannot query unit status for `{}`: {err}",
                 rec.app.name
@@ -259,7 +271,9 @@ impl Apps {
             Ok(UnitStatus::Failed { detail }) => {
                 let _ = supervisor::stop_unit(&unit).await;
                 if let Ok(now) = now_ms() {
-                    let _ = set_state_failed(&self.database, &rec.app.name, &detail, now);
+                    let _ = self
+                        .set_state_failed_async(&rec.app.name, &detail, now)
+                        .await;
                 }
                 return Err(detail);
             }
@@ -273,7 +287,9 @@ impl Apps {
                 let reason = violation.message();
                 let _ = supervisor::stop_unit(&unit).await;
                 if let Ok(now) = now_ms() {
-                    let _ = set_state_failed(&self.database, &rec.app.name, &reason, now);
+                    let _ = self
+                        .set_state_failed_async(&rec.app.name, &reason, now)
+                        .await;
                 }
                 Err(reason)
             }

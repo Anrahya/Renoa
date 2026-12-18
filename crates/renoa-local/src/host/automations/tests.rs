@@ -24,7 +24,8 @@ fn next_run(
         .and_then(Path::parent)
         .expect("the catalog is in the data directory's state/");
     let context = crate::plugins::host::triggers::TriggerContext::new(data_directory.to_path_buf());
-    runs::next(database, &context, now_ms, plugin_running)
+    let reader = crate::host::catalog::CachedReader::default();
+    runs::next(database, &reader, &context, now_ms, plugin_running)
 }
 
 /// An executed run's successful outcome with no failed tool calls.

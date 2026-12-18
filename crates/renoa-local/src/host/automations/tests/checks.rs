@@ -56,6 +56,15 @@ fn create_checked_in_store(
     .expect("create checked automation in store")
 }
 
+fn next_due_check(
+    db_path: &std::path::Path,
+    now_ms: i64,
+    in_flight: &[Uuid],
+) -> Result<Option<check::DueCheck>, AutomationError> {
+    let connection = crate::host::catalog::open_read_only(db_path)?;
+    check::store::next_due_check_on(&connection, now_ms, in_flight)
+}
+
 #[tokio::test]
 async fn checked_automation_rejected_without_code_mode_leaving_no_residue() {
     let (_dir, host, _, agent) = fixture().await;
@@ -128,7 +137,7 @@ async fn sleep_persists_state_with_zero_runs_and_skips_unconditional_queue() {
             .is_none()
     );
 
-    let due = check::store::next_due_check(&host.config.database, due_ms, &[])
+    let due = next_due_check(&host.config.database, due_ms, &[])
         .expect("next_due_check")
         .expect("due check");
     assert_eq!(due.automation_id, record.id);
@@ -137,7 +146,7 @@ async fn sleep_persists_state_with_zero_runs_and_skips_unconditional_queue() {
 
     // Passing automation_id in in_flight excludes it from concurrent pickup.
     assert!(
-        check::store::next_due_check(&host.config.database, due_ms, &[record.id])
+        next_due_check(&host.config.database, due_ms, &[record.id])
             .expect("in_flight exclusion")
             .is_none()
     );
@@ -170,7 +179,7 @@ async fn sleep_persists_state_with_zero_runs_and_skips_unconditional_queue() {
     assert_eq!(run_count, 0);
 
     // Next minute tick receives persisted state and last_checked_ms.
-    let next_due = check::store::next_due_check(&host.config.database, due_ms + 60_000, &[])
+    let next_due = next_due_check(&host.config.database, due_ms + 60_000, &[])
         .expect("second due check")
         .expect("second tick due");
     assert_eq!(next_due.state, json!({"cursor": "m1"}));
@@ -188,7 +197,7 @@ async fn wake_commits_state_disarms_once_watch_frames_untrusted_context_and_repl
         0,
     );
     let due_ms = record.next_due_ms;
-    let due = check::store::next_due_check(&host.config.database, due_ms, &[])
+    let due = next_due_check(&host.config.database, due_ms, &[])
         .expect("next_due_check")
         .expect("due check");
 
@@ -251,7 +260,7 @@ async fn wake_commits_state_disarms_once_watch_frames_untrusted_context_and_repl
 }
 
 fn commit_due_outcome(db: &std::path::Path, now: i64, outcome: CheckOutcome) -> CheckCommit {
-    let due = check::store::next_due_check(db, now, &[])
+    let due = next_due_check(db, now, &[])
         .expect("due check query")
         .expect("expected due check");
     check::store::commit_check(
@@ -379,7 +388,7 @@ async fn three_consecutive_failures_pause_watch_and_re_enable_resets_counter() {
     .expect("re-enable");
     assert!(re_enabled.spec.enabled);
     assert_eq!(open_problem_action(&host.config.database, record.id), None);
-    let next_due = check::store::next_due_check(&host.config.database, re_enabled.next_due_ms, &[])
+    let next_due = next_due_check(&host.config.database, re_enabled.next_due_ms, &[])
         .expect("re-enabled due")
         .expect("due after re-enable");
     assert_eq!(next_due.state, json!({"keep": true}));
@@ -401,7 +410,7 @@ async fn stale_check_commit_discarded_when_edited_in_flight_and_delete_purges_ch
         checked_spec(agent, secret_script, false),
         0,
     );
-    let due = check::store::next_due_check(&host.config.database, record.next_due_ms, &[])
+    let due = next_due_check(&host.config.database, record.next_due_ms, &[])
         .expect("due")
         .expect("due check");
 
@@ -986,7 +995,7 @@ async fn duplicate_commit_cas_clock_skew_and_corrupt_schedule_isolation() {
         checked_spec(agent, "False", false),
         0,
     );
-    let due = check::store::next_due_check(&host.config.database, first.next_due_ms, &[])
+    let due = next_due_check(&host.config.database, first.next_due_ms, &[])
         .expect("due")
         .expect("due check");
 
@@ -1032,7 +1041,7 @@ async fn duplicate_commit_cas_clock_skew_and_corrupt_schedule_isolation() {
             [first.id.to_string()],
         )
         .expect("corrupt schedule");
-    let picked = check::store::next_due_check(&host.config.database, healthy.next_due_ms, &[])
+    let picked = next_due_check(&host.config.database, healthy.next_due_ms, &[])
         .expect("next due")
         .expect("healthy watch picked");
     assert_eq!(picked.automation_id, healthy.id);
@@ -1391,7 +1400,7 @@ async fn alternating_checked_wakes_do_not_starve_ordinary_schedules() {
 
     // Watch B sleeps at 00:05 and wakes at 00:06 (360_000), creating a pending
     // checked wake newer than the ordinary schedule due at 00:05 (300_000).
-    let due_b = check::store::next_due_check(&host.config.database, 360_000, &[watch_a.id])
+    let due_b = next_due_check(&host.config.database, 360_000, &[watch_a.id])
         .expect("due b")
         .expect("watch b");
     assert_eq!(due_b.automation_id, watch_b.id);
@@ -1407,7 +1416,7 @@ async fn alternating_checked_wakes_do_not_starve_ordinary_schedules() {
         300_000,
     )
     .expect("sleep b");
-    let due_b_next = check::store::next_due_check(&host.config.database, 360_000, &[watch_a.id])
+    let due_b_next = next_due_check(&host.config.database, 360_000, &[watch_a.id])
         .expect("due b 00:06")
         .expect("watch b 00:06");
     assert_eq!(due_b_next.automation_id, watch_b.id);
@@ -1466,7 +1475,7 @@ async fn polling_window_records_evaluation_cutoff_and_never_advances_on_failure(
 
     // 1. Sleep evaluated at 10:00:00 (60_000) and committed at 10:00:03 (63_000)
     // must record last_checked_ms = 60_000 (not 63_000).
-    let due1 = check::store::next_due_check(&host.config.database, 60_000, &[])
+    let due1 = next_due_check(&host.config.database, 60_000, &[])
         .expect("due1")
         .expect("due1");
     check::store::commit_check(
@@ -1481,7 +1490,7 @@ async fn polling_window_records_evaluation_cutoff_and_never_advances_on_failure(
         63_000,
     )
     .expect("commit sleep");
-    let due2 = check::store::next_due_check(&host.config.database, 120_000, &[])
+    let due2 = next_due_check(&host.config.database, 120_000, &[])
         .expect("due2")
         .expect("due2");
     assert_eq!(due2.last_checked_ms, Some(60_000));
@@ -1501,7 +1510,7 @@ async fn polling_window_records_evaluation_cutoff_and_never_advances_on_failure(
         125_000,
     )
     .expect("commit failure");
-    let due3 = check::store::next_due_check(&host.config.database, 180_000, &[])
+    let due3 = next_due_check(&host.config.database, 180_000, &[])
         .expect("due3")
         .expect("due3");
     assert_eq!(

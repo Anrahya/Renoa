@@ -1211,8 +1211,8 @@ fn staging_units_name_their_owner_and_cannot_collide_with_an_app() {
     assert_eq!((owner.name, owner.staging), ("x-stage-1-2", false));
 }
 
-#[test]
-fn sweeping_orphan_dirs_keeps_only_catalogued_apps() {
+#[tokio::test]
+async fn sweeping_orphan_dirs_keeps_only_catalogued_apps() {
     let f = Fixture::new();
     let apps_root = f.home.apps();
     let kept_id = Uuid::new_v4().to_string();
@@ -1231,7 +1231,7 @@ fn sweeping_orphan_dirs_keeps_only_catalogued_apps() {
     fs::create_dir_all(apps_root.join(&kept_id).join("scratch")).expect("kept dir");
     fs::create_dir_all(apps_root.join(".stage-left-over/scratch")).expect("stage dir");
     fs::create_dir_all(apps_root.join("no-such-app")).expect("orphan dir");
-    assert_eq!(f.apps().sweep_orphan_dirs().expect("sweep"), 2);
+    assert_eq!(f.apps().sweep_orphan_dirs().await.expect("sweep"), 2);
     assert_eq!(f.state_app_dirs(), vec![apps_root.join(&kept_id)]);
 }
 
@@ -1292,4 +1292,155 @@ async fn inactive_unit_transitions_running_app_to_stopped_not_failed() {
         .expect("status after inactive unit");
     assert_eq!(status.state, AppState::Stopped);
     assert_eq!(status.failure_reason, None);
+}
+
+#[tokio::test]
+async fn stream_guard_drop_and_touch_do_not_block_tokio_worker_under_write_lock() {
+    let f = Fixture::new();
+    let old_ms = super::launch::now_ms().expect("now") - 60_000;
+    {
+        let conn = catalog::open_verified(&f.database).expect("open db");
+        conn.execute(
+            "INSERT INTO host_apps (
+                app_name, agent_id, principal_id, app_id, source_folder, command,
+                port, state, failure_reason, updated_at_ms, last_active_ms
+             ) VALUES ('demo', ?1, NULL, ?2, '/tmp/demo', 'python3 server.py',
+                21999, 'running', NULL, ?3, ?3)",
+            rusqlite::params![f.agent.to_string(), Uuid::new_v4().to_string(), old_ms],
+        )
+        .expect("seed running app");
+    }
+
+    let apps = f
+        .apps()
+        .with_timeouts(Duration::from_secs(10), Duration::from_secs(5));
+
+    // Hold a SQLite write transaction open on a separate OS thread until we
+    // release it (2s safety cap so any accidental synchronous write fails fast).
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let lock_db = f.database.clone();
+    let holder = std::thread::spawn(move || {
+        let mut conn = catalog::open_verified(&lock_db).expect("holder open");
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("holder immediate");
+        locked_tx.send(()).expect("signal lock");
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        tx.commit().expect("holder commit");
+    });
+    locked_rx.recv().expect("wait for write lock");
+
+    let started = Instant::now();
+    assert_eq!(
+        apps.running_port("demo").await.expect("running_port"),
+        Some(21999)
+    );
+    assert!(apps.exists("demo").await.expect("exists"));
+    let guard = apps.acquire_stream("demo");
+    drop(guard);
+    apps.touch("demo").expect("touch");
+    let hot_elapsed = started.elapsed();
+
+    // `stop_idle` must see the fresh in-memory timestamp from `drop(guard)` /
+    // `touch` immediately even while the write lock delays SQLite flushing.
+    let stopped = apps.stop_idle().await.expect("stop_idle");
+    assert!(
+        stopped.is_empty(),
+        "recently touched app must not be reaped while SQLite flush is debounced: {stopped:?}"
+    );
+
+    let _ = release_tx.send(());
+    holder.join().expect("join holder");
+
+    assert!(
+        hot_elapsed < Duration::from_secs(1),
+        "Apps hot path blocked behind SQLite write lock for {hot_elapsed:?}"
+    );
+
+    // Verify monotonic `update_last_active` never moves `last_active_ms` backwards.
+    let newer_ms = super::launch::now_ms().expect("now") + 500_000;
+    super::store::update_last_active(&f.database, "demo", newer_ms).expect("advance last_active");
+    super::store::update_last_active(&f.database, "demo", old_ms).expect("stale update ignored");
+    let stored_ms: i64 = catalog::open_read_only(&f.database)
+        .expect("read db")
+        .query_row(
+            "SELECT last_active_ms FROM host_apps WHERE app_name = 'demo'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("select last_active_ms");
+    assert_eq!(stored_ms, newer_ms);
+}
+
+#[tokio::test]
+async fn clear_activity_and_restart_preserve_single_in_flight_flush_bound() {
+    let f = Fixture::new();
+    let now = super::launch::now_ms().expect("now");
+    {
+        let conn = catalog::open_verified(&f.database).expect("open db");
+        conn.execute(
+            "INSERT INTO host_apps (
+                app_name, agent_id, principal_id, app_id, source_folder, command,
+                port, state, failure_reason, updated_at_ms, last_active_ms
+             ) VALUES ('aba', ?1, NULL, ?2, '/tmp/aba', 'python3 server.py',
+                21998, 'running', NULL, ?3, ?3)",
+            rusqlite::params![
+                f.agent.to_string(),
+                Uuid::new_v4().to_string(),
+                now - 60_000
+            ],
+        )
+        .expect("seed aba app");
+    }
+    let apps = f
+        .apps()
+        .with_timeouts(Duration::from_millis(200), Duration::from_secs(5));
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let lock_db = f.database.clone();
+    let holder = std::thread::spawn(move || {
+        let mut conn = catalog::open_verified(&lock_db).expect("holder open");
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("holder immediate");
+        locked_tx.send(()).expect("signal lock");
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        tx.commit().expect("holder commit");
+    });
+    locked_rx.recv().expect("wait for lock");
+
+    // Task #1 starts and blocks behind the SQLite write lock.
+    apps.touch("aba").expect("touch spawns task 1");
+    assert!(apps.shared.flush_in_flight("aba"));
+
+    // Stopping clears seen/flushed activity while preserving the in-flight token
+    // so a fast restart cannot launch a second concurrent flush task.
+    apps.clear_activity("aba");
+    assert_eq!(apps.shared.last_seen_ms("aba"), None);
+    assert!(apps.shared.flush_in_flight("aba"));
+
+    // Simulated restart + fresh activity beyond debounce must keep single-flight
+    // bound intact and preserve the restarted generation's timestamp.
+    let restarted_ms = now + 5_000;
+    apps.mark_persisted_activity("aba", restarted_ms);
+    apps.shared
+        .record_activity(&f.database, "aba", restarted_ms + 1_000, 50);
+    assert!(apps.shared.flush_in_flight("aba"));
+    assert_eq!(apps.shared.last_seen_ms("aba"), Some(restarted_ms + 1_000));
+
+    // Release the lock and let Task #1 drain; its old generation must clear
+    // `in_flight_token` without wiping the restarted lifecycle's seen timestamp.
+    let _ = release_tx.send(());
+    holder.join().expect("join holder");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while apps.shared.flush_in_flight("aba") && Instant::now() < deadline {
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !apps.shared.flush_in_flight("aba"),
+        "task 1 must clear its in-flight token once drained"
+    );
+    assert_eq!(apps.shared.last_seen_ms("aba"), Some(restarted_ms + 1_000));
 }

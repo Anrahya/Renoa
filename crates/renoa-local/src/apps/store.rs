@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, io, path::Path};
 
-use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::{AppError, AppState, LiveApp};
@@ -185,7 +185,8 @@ pub(super) fn update_last_active(
 ) -> Result<(), AppError> {
     let conn = catalog::open_verified(database)?;
     conn.execute(
-        "UPDATE host_apps SET last_active_ms = ?2 WHERE app_name = ?1 AND state = 'running'",
+        "UPDATE host_apps SET last_active_ms = MAX(last_active_ms, ?2)
+         WHERE app_name = ?1 AND state = 'running' AND last_active_ms < ?2",
         params![app_name, now_ms],
     )
     .map_err(HostCatalogError::from)?;
@@ -230,15 +231,17 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRecord> {
     })
 }
 
-pub(super) fn read_record(database: &Path, app_name: &str) -> Result<Option<AppRecord>, AppError> {
-    let conn = catalog::open_read_only(database)?;
-    conn.query_row(
+pub(super) fn read_record_on(
+    conn: &Connection,
+    app_name: &str,
+) -> Result<Option<AppRecord>, AppError> {
+    conn.prepare_cached(
         "SELECT app_name, agent_id, principal_id, app_id, source_folder, command,
                 port, state, failure_reason, updated_at_ms, last_active_ms
          FROM host_apps WHERE app_name = ?1",
-        [app_name],
-        row_to_record,
     )
+    .map_err(HostCatalogError::from)?
+    .query_row([app_name], row_to_record)
     .optional()
     .map_err(|e| AppError::from(HostCatalogError::from(e)))
 }
@@ -290,4 +293,56 @@ pub(super) fn list_all_records(database: &Path) -> Result<Vec<AppRecord>, AppErr
         .map_err(HostCatalogError::from)?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| AppError::from(HostCatalogError::from(e)))
+}
+
+impl super::Apps {
+    pub(super) async fn run_store<T, F>(&self, op: F) -> Result<T, AppError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Path) -> Result<T, AppError> + Send + 'static,
+    {
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || op(&database))
+            .await
+            .map_err(|err| {
+                AppError::Io(io::Error::other(format!("app catalog task failed: {err}")))
+            })?
+    }
+
+    pub(super) async fn read_record(&self, name: &str) -> Result<Option<AppRecord>, AppError> {
+        let database = self.database.clone();
+        let reader = std::sync::Arc::clone(&self.reader);
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || reader.query(&database, |db| read_record_on(db, &name)))
+            .await
+            .map_err(|err| {
+                AppError::Io(io::Error::other(format!("app catalog task failed: {err}")))
+            })?
+    }
+
+    pub(super) async fn set_state_stopped_async(
+        &self,
+        name: &str,
+        now: i64,
+    ) -> Result<(), AppError> {
+        let name_owned = name.to_owned();
+        self.run_store(move |db| set_state_stopped(db, &name_owned, now))
+            .await?;
+        self.clear_activity(name);
+        Ok(())
+    }
+
+    pub(super) async fn set_state_failed_async(
+        &self,
+        name: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), AppError> {
+        let name_owned = name.to_owned();
+        let reason_owned = reason.to_owned();
+        self.run_store(move |db| set_state_failed(db, &name_owned, &reason_owned, now))
+            .await?;
+        self.clear_activity(name);
+        Ok(())
+    }
 }

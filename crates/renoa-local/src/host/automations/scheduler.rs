@@ -62,6 +62,7 @@ impl PluginRun {
 /// the schedule to the next owner.
 pub struct AutomationScheduler {
     database: PathBuf,
+    reader: Arc<catalog::CachedReader>,
     triggers: Arc<TriggerContext>,
     _lease: ExecutionLease,
 }
@@ -82,6 +83,7 @@ impl LocalHost {
                 })?;
         Ok(AutomationScheduler {
             database: self.config.database.clone(),
+            reader: Arc::new(catalog::CachedReader::default()),
             triggers: Arc::new(TriggerContext::new(self.config.home.path().to_path_buf())),
             _lease: lease,
         })
@@ -107,26 +109,29 @@ impl AutomationScheduler {
         plugin_running: bool,
     ) -> Result<Option<ScheduledRun>, LocalHostError> {
         let database = self.database.clone();
+        let reader = Arc::clone(&self.reader);
         let context = Arc::clone(&self.triggers);
         tokio::task::spawn_blocking(move || {
-            let Some(run) = runs::next(&database, &context, now_ms, plugin_running)? else {
+            let Some(run) = runs::next(&database, &reader, &context, now_ms, plugin_running)?
+            else {
                 return Ok(None);
             };
-            let db = catalog::open_verified(&database)?;
-            let origin_session_id = store::origin(&db, run.automation_id)?;
-            // The plugin's error keeps its source, so a busy catalog shows.
-            let plugin = triggers::runner(&db, run.automation_id)?.map(HostPluginId::id);
-            let origin_required =
-                triggers::delivers(&db, run.automation_id).map_err(super::AutomationError::from)?;
-            let quiet =
-                triggers::quiet(&db, run.automation_id).map_err(super::AutomationError::from)?;
-            Ok::<_, LocalHostError>(Some(ScheduledRun {
-                run,
-                origin_session_id,
-                origin_required,
-                plugin,
-                quiet,
-            }))
+            reader.query(&database, |db| {
+                let origin_session_id = store::origin(db, run.automation_id)?;
+                // The plugin's error keeps its source, so a busy catalog shows.
+                let plugin = triggers::runner(db, run.automation_id)?.map(HostPluginId::id);
+                let origin_required = triggers::delivers(db, run.automation_id)
+                    .map_err(super::AutomationError::from)?;
+                let quiet =
+                    triggers::quiet(db, run.automation_id).map_err(super::AutomationError::from)?;
+                Ok::<_, LocalHostError>(Some(ScheduledRun {
+                    run,
+                    origin_session_id,
+                    origin_required,
+                    plugin,
+                    quiet,
+                }))
+            })
         })
         .await?
     }
@@ -195,8 +200,11 @@ impl AutomationScheduler {
         in_flight: Vec<Uuid>,
     ) -> Result<Option<DueCheck>, LocalHostError> {
         let database = self.database.clone();
+        let reader = Arc::clone(&self.reader);
         Ok(tokio::task::spawn_blocking(move || {
-            check::store::next_due_check(&database, now_ms, &in_flight)
+            reader.query(&database, |db| {
+                check::store::next_due_check_on(db, now_ms, &in_flight)
+            })
         })
         .await??)
     }

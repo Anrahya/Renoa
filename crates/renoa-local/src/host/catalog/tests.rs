@@ -1388,3 +1388,269 @@ fn schema_59_upgrades_and_cuts_over_to_schema_60_admitting_upstox_plugin() {
     )
     .expect("cutover schema 60 admits renoa.upstox");
 }
+
+#[test]
+fn initialize_enables_wal_leaves_no_residue_on_rejected_schema_and_catches_fk_corruption() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("host.sqlite3");
+    initialize(&database).expect("initialize catalog");
+
+    let mode: String = open_verified(&database)
+        .expect("open verified")
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .expect("read journal_mode");
+    assert!(
+        mode.eq_ignore_ascii_case("wal"),
+        "expected WAL mode, got {mode}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode_bits = std::fs::metadata(&database)
+            .expect("stat database")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode_bits, 0o600);
+    }
+
+    // Corrupt a foreign key while foreign_keys are disabled; startup
+    // `initialize` must still catch and reject it via `verify_full`.
+    {
+        let raw = rusqlite::Connection::open(&database).expect("open raw");
+        raw.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO host_agent_builtin_plugins(agent_id, plugin_id, enabled)
+             VALUES ('missing-agent-id', 'renoa.time', 1);",
+        )
+        .expect("insert orphan FK row");
+    }
+    let fk_err = initialize(&database).expect_err("startup initialize must reject FK corruption");
+    assert!(
+        matches!(fk_err, HostCatalogError::Invalid(ref msg) if msg.contains("foreign-key")),
+        "unexpected FK error: {fk_err:?}"
+    );
+
+    // Steady-state `open_verified` and `open_read_only` still reject schema drift.
+    let drifted = dir.path().join("drifted.sqlite3");
+    initialize(&drifted).expect("init drifted");
+    {
+        let raw = rusqlite::Connection::open(&drifted).expect("open drifted raw");
+        raw.pragma_update(None, "user_version", super::SCHEMA_VERSION + 1)
+            .expect("bump user_version");
+    }
+    assert!(matches!(
+        open_verified(&drifted),
+        Err(HostCatalogError::Invalid(_))
+    ));
+    assert!(matches!(
+        super::open_read_only(&drifted),
+        Err(HostCatalogError::Invalid(_))
+    ));
+
+    // A rejected old schema must remain untouched (no journal_mode mutation residue).
+    let old_path = dir.path().join("old.sqlite3");
+    {
+        let raw = rusqlite::Connection::open(&old_path).expect("create old db");
+        raw.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE host_metadata (singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL);
+             INSERT INTO host_metadata(singleton, schema_version) VALUES (1, 10);
+             PRAGMA user_version = 10;",
+        )
+        .expect("seed old schema");
+    }
+    assert!(initialize(&old_path).is_err());
+    let old_mode: String = rusqlite::Connection::open(&old_path)
+        .expect("reopen old db")
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .expect("read old journal_mode");
+    assert!(
+        old_mode.eq_ignore_ascii_case("delete"),
+        "rejected schema must not be mutated to WAL (got {old_mode})"
+    );
+}
+
+#[test]
+fn cutover_enables_wal_and_leaves_no_residue_on_rejected_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cutover_ok = dir.path().join("cutover-ok.sqlite3");
+    initialize(&cutover_ok).expect("init cutover-ok");
+    {
+        let raw = rusqlite::Connection::open(&cutover_ok).expect("open cutover-ok raw");
+        raw.execute_batch("PRAGMA journal_mode = DELETE;")
+            .expect("switch to delete");
+    }
+    cutover(&cutover_ok).expect("cutover ok");
+    let cutover_mode: String = open_verified(&cutover_ok)
+        .expect("open cutover-ok")
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .expect("read cutover journal_mode");
+    assert!(
+        cutover_mode.eq_ignore_ascii_case("wal"),
+        "expected cutover to enable WAL (got {cutover_mode})"
+    );
+
+    let cutover_bad = dir.path().join("cutover-bad.sqlite3");
+    {
+        let raw = rusqlite::Connection::open(&cutover_bad).expect("create cutover-bad");
+        raw.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA user_version = 0;")
+            .expect("seed bad schema");
+    }
+    assert!(cutover(&cutover_bad).is_err());
+    let cutover_bad_mode: String = rusqlite::Connection::open(&cutover_bad)
+        .expect("reopen cutover-bad")
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .expect("read cutover-bad journal_mode");
+    assert!(
+        cutover_bad_mode.eq_ignore_ascii_case("delete"),
+        "rejected cutover must not enable WAL (got {cutover_bad_mode})"
+    );
+}
+
+#[test]
+fn cached_reader_detects_in_place_host_id_update_file_replacement_and_deletion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("host.sqlite3");
+    initialize(&database).expect("initialize catalog");
+
+    let reader = super::CachedReader::default();
+    let initial = reader.host_id(&database).expect("first host_id");
+    assert_eq!(reader.host_id(&database).expect("cached host_id"), initial);
+
+    // Direct in-place UPDATE (as in host-replacement checks) must invalidate immediately.
+    let updated = uuid::Uuid::new_v4();
+    {
+        let writer = open_verified(&database).expect("open writer");
+        writer
+            .execute(
+                "UPDATE host_identity SET host_id = ?1 WHERE singleton = 1",
+                [updated.to_string()],
+            )
+            .expect("update host_id");
+    }
+    assert_eq!(
+        reader.host_id(&database).expect("refreshed host_id"),
+        updated
+    );
+
+    // An intervening `query()` after an external commit must not leave a stale
+    // `host_id` cached for the subsequent `host_id()` call.
+    let third = uuid::Uuid::new_v4();
+    {
+        let writer = open_verified(&database).expect("open writer 2");
+        writer
+            .execute(
+                "UPDATE host_identity SET host_id = ?1 WHERE singleton = 1",
+                [third.to_string()],
+            )
+            .expect("update host_id 2");
+    }
+    let count: i64 = reader
+        .query(&database, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM host_identity", [], |r| r.get(0))
+                .map_err(HostCatalogError::from)
+        })
+        .expect("intervening query");
+    assert_eq!(count, 1);
+    assert_eq!(
+        reader
+            .host_id(&database)
+            .expect("host_id after intervening query"),
+        third
+    );
+
+    // Replacing the catalog file at the same path (new inode) must reopen and
+    // observe the replacement Host identity.
+    let replacement = dir.path().join("replacement.sqlite3");
+    initialize(&replacement).expect("initialize replacement");
+    let replacement_id: String = open_verified(&replacement)
+        .expect("open replacement")
+        .query_row(
+            "SELECT host_id FROM host_identity WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read replacement id");
+    let replacement_uuid = uuid::Uuid::parse_str(&replacement_id).expect("parse replacement uuid");
+    // Remove the old database's WAL sidecars alongside replacing the main file;
+    // leaving an unrelated `-wal` beside a replaced WAL database causes SQLite
+    // to replay old frames onto the new file.
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = database.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(sidecar);
+    }
+    std::fs::rename(&replacement, &database).expect("replace catalog file");
+    assert_eq!(
+        reader.host_id(&database).expect("replaced host_id"),
+        replacement_uuid
+    );
+
+    // Deleting the catalog file must fail closed rather than returning a cached UUID.
+    std::fs::remove_file(&database).expect("remove catalog");
+    assert!(reader.host_id(&database).is_err());
+}
+
+#[test]
+fn cached_reader_recovers_from_panicking_or_non_autocommit_op_and_detects_schema_drift() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("host.sqlite3");
+    initialize(&database).expect("initialize catalog");
+
+    let reader = super::CachedReader::default();
+    let _ = reader.host_id(&database).expect("warm reader");
+
+    // 1. A closure leaving the connection inside an open transaction must be
+    // evicted instead of reused on the next call.
+    reader
+        .query(&database, |conn| {
+            conn.execute_batch("BEGIN").map_err(HostCatalogError::from)
+        })
+        .expect("begin inside op");
+    let autocommit_after = reader
+        .query(&database, |conn| {
+            Ok::<_, HostCatalogError>(conn.is_autocommit())
+        })
+        .expect("subsequent query after non-autocommit op");
+    assert!(autocommit_after);
+
+    // 2. A closure that starts a read transaction and panics must not poison
+    // the reader into reusing a stale WAL snapshot.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reader.query(&database, |conn| -> Result<(), HostCatalogError> {
+            let _ = conn.execute_batch("BEGIN");
+            panic!("simulated query panic");
+        });
+    }));
+    assert!(panicked.is_err());
+
+    let updated = uuid::Uuid::new_v4();
+    {
+        let writer = open_verified(&database).expect("open writer");
+        writer
+            .execute(
+                "UPDATE host_identity SET host_id = ?1 WHERE singleton = 1",
+                [updated.to_string()],
+            )
+            .expect("update host_id after panic");
+    }
+    assert_eq!(
+        reader.host_id(&database).expect("host_id after panic"),
+        updated
+    );
+
+    // 3. Schema drift committed by another connection must be rejected via
+    // `PRAGMA data_version` on the very next cached `query()`.
+    {
+        let raw = rusqlite::Connection::open(&database).expect("open raw");
+        raw.pragma_update(None, "user_version", super::SCHEMA_VERSION + 1)
+            .expect("bump user_version");
+    }
+    let drift_err = reader.query(&database, |conn| {
+        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map_err(HostCatalogError::from)
+    });
+    assert!(matches!(drift_err, Err(HostCatalogError::Invalid(_))));
+}

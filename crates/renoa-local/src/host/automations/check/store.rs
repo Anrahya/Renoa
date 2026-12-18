@@ -111,13 +111,12 @@ pub(in crate::host::automations) fn sync_on_save(
 
 /// Selects the oldest due checked automation that is not already in flight and
 /// has no pending run in `host_automation_runs`.
-pub(in crate::host::automations) fn next_due_check(
-    path: &Path,
+pub(in crate::host::automations) fn next_due_check_on(
+    db: &Connection,
     now_ms: i64,
     in_flight: &[Uuid],
 ) -> Result<Option<DueCheck>, AutomationError> {
-    let db = catalog::open_verified(path)?;
-    let mut statement = db.prepare(
+    let mut statement = db.prepare_cached(
         "SELECT a.id, a.agent_id, a.revision, a.next_due_ms,
                 c.script, c.disarm_on_trigger, c.state_json,
                 c.last_checked_ms, c.last_triggered_ms, a.schedule_json

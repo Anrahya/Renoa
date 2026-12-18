@@ -307,7 +307,7 @@ async fn without_a_site_gateway_app_manage_refuses_before_starting_anything() {
         );
     }
     assert!(fs::read_dir(f.home.apps()).map_or(true, |mut d| d.next().is_none()));
-    assert!(!Apps::open(&f.home).exists("demo").expect("exists"));
+    assert!(!Apps::open(&f.home).exists("demo").await.expect("exists"));
 }
 
 #[test]

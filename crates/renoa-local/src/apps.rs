@@ -1,5 +1,6 @@
 //! Supervised, `bubblewrap`-sandboxed live web apps served via the site gateway.
 
+mod activity;
 pub(crate) mod health;
 mod launch;
 mod model;
@@ -12,9 +13,8 @@ mod tests;
 mod unit_names;
 
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex as StdMutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -23,15 +23,17 @@ use renoa_kernel::AgentId;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
-use crate::sites::{resolve_source_folder, validate_site_name};
+use self::activity::{SharedAppState, debounce_window_ms, shared_for_database};
+use crate::{
+    host::catalog,
+    sites::{resolve_source_folder, validate_site_name},
+};
 use health::StartupError;
 use launch::{ensure_apps_root, log_file_path, now_ms};
-use store::{
-    AppRecord, ensure_reachable, list_records, read_record, set_state_failed, set_state_stopped,
-    update_last_active,
-};
+use store::{AppRecord, ensure_reachable, list_records, update_last_active};
 use supervisor::UnitStatus;
 
+pub use activity::AppStreamGuard;
 pub use model::{
     AppError, AppLogs, AppState, IDLE_TIMEOUT, IDLE_TIMEOUT_MINUTES, LiveApp, STARTUP_TIMEOUT,
 };
@@ -43,52 +45,14 @@ pub(crate) use supervisor::stop_units_sync;
 #[cfg(test)]
 pub(crate) use supervisor::{stop_unit_sync, unit_main_pid_sync};
 
-/// Keeps an app marked busy while an HTTP response or WebSocket stream is open
-/// so idle sweeping and capacity eviction do not interrupt active transfers.
-#[derive(Debug)]
-pub struct AppStreamGuard {
-    name: String,
-    database: PathBuf,
-    active_streams: Arc<StdMutex<HashMap<String, usize>>>,
-}
-
-impl Drop for AppStreamGuard {
-    fn drop(&mut self) {
-        {
-            let mut guard = self
-                .active_streams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(count) = guard.get_mut(&self.name) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    guard.remove(&self.name);
-                }
-            }
-        }
-        if let Ok(now) = now_ms() {
-            let _ = update_last_active(&self.database, &self.name, now);
-        }
-    }
-}
-
-type AppLocks = Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>;
-type StreamCounts = Arc<StdMutex<HashMap<String, usize>>>;
-
-/// Per-app locks and open-stream counts for each Host database. The agent
-/// tool, the control API, and the gateway each hold their own `Apps`; sharing
-/// this state makes them serialize on one app and see each other's streams.
-static SHARED_STATE: LazyLock<StdMutex<HashMap<PathBuf, (AppLocks, StreamCounts)>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
-
 /// Host-owned registry and supervisor bridge for live web apps.
 #[derive(Debug, Clone)]
 pub struct Apps {
     database: PathBuf,
     idle_timeout: Duration,
     startup_timeout: Duration,
-    locks: AppLocks,
-    active_streams: StreamCounts,
+    shared: Arc<SharedAppState>,
+    reader: Arc<catalog::CachedReader>,
 }
 
 struct StartSpec {
@@ -108,19 +72,13 @@ impl Apps {
 
     #[must_use]
     pub fn from_database(database: &Path) -> Self {
-        let key = std::fs::canonicalize(database).unwrap_or_else(|_| database.to_path_buf());
-        let (locks, active_streams) = SHARED_STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key)
-            .or_default()
-            .clone();
+        let shared = shared_for_database(database);
         Self {
             database: database.to_path_buf(),
             idle_timeout: IDLE_TIMEOUT,
             startup_timeout: STARTUP_TIMEOUT,
-            locks,
-            active_streams,
+            shared,
+            reader: Arc::new(catalog::CachedReader::default()),
         }
     }
 
@@ -137,43 +95,38 @@ impl Apps {
     }
 
     /// Acquires an active-stream guard for `name`, preventing idle/capacity eviction
-    /// while held and refreshing `last_active_ms` on drop.
+    /// while held and refreshing `last_active_ms` asynchronously on drop.
     #[must_use]
     pub fn acquire_stream(&self, name: &str) -> AppStreamGuard {
-        {
-            let mut guard = self
-                .active_streams
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = guard.entry(name.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-        AppStreamGuard {
-            name: name.to_owned(),
-            database: self.database.clone(),
-            active_streams: Arc::clone(&self.active_streams),
-        }
+        self.shared.acquire_stream(
+            self.database.clone(),
+            name,
+            debounce_window_ms(self.idle_timeout),
+        )
     }
 
     fn active_stream_count(&self, name: &str) -> usize {
-        self.active_streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name)
-            .copied()
-            .unwrap_or(0)
+        self.shared.active_stream_count(name)
+    }
+
+    fn effective_last_active(&self, rec: &AppRecord) -> i64 {
+        self.shared
+            .last_seen_ms(&rec.app.name)
+            .map_or(rec.app.last_active_ms, |seen| {
+                rec.app.last_active_ms.max(seen)
+            })
+    }
+
+    fn mark_persisted_activity(&self, name: &str, now: i64) {
+        self.shared.mark_persisted(name, now);
+    }
+
+    fn clear_activity(&self, name: &str) {
+        self.shared.clear_activity(name);
     }
 
     fn lock_for(&self, name: &str) -> Arc<AsyncMutex<()>> {
-        let mut map = self
-            .locks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.retain(|k, v| k == name || Arc::strong_count(v) > 1);
-        Arc::clone(
-            map.entry(name.to_owned())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+        self.shared.lock_for(name)
     }
 
     /// Validates, sandboxes, starts, and registers a live app. A failed
@@ -216,7 +169,7 @@ impl Apps {
         let mutex = self.lock_for(&spec.name);
         let _guard = mutex.lock().await;
 
-        let existing = read_record(&self.database, &spec.name)?;
+        let existing = self.read_record(&spec.name).await?;
         if let Some(rec) = &existing {
             ensure_reachable(rec, spec.principal)?;
             if let Some(reused) = self.try_reuse_running(&spec, rec).await? {
@@ -254,7 +207,10 @@ impl Apps {
         match self.verify_live_loopback_http(rec).await {
             Ok(true) => {
                 let now = now_ms()?;
-                update_last_active(&self.database, &spec.name, now)?;
+                let name = spec.name.clone();
+                self.run_store(move |db| update_last_active(db, &name, now))
+                    .await?;
+                self.mark_persisted_activity(&spec.name, now);
                 let mut app = rec.app.clone();
                 app.last_active_ms = now;
                 Ok(Some(app))
@@ -274,15 +230,17 @@ impl Apps {
         let mutex = self.lock_for(&name);
         let _guard = mutex.lock().await;
 
-        let rec = read_record(&self.database, &name)?.ok_or(AppError::NotFound)?;
+        let rec = self.read_record(&name).await?.ok_or(AppError::NotFound)?;
         ensure_reachable(&rec, principal)?;
         self.stop_locked(&rec).await
     }
 
     async fn stop_locked(&self, rec: &AppRecord) -> Result<LiveApp, AppError> {
         supervisor::stop_unit(&unit_names::unit_name(&self.database, &rec.app.name)).await?;
-        set_state_stopped(&self.database, &rec.app.name, now_ms()?)?;
-        read_record(&self.database, &rec.app.name)?
+        self.set_state_stopped_async(&rec.app.name, now_ms()?)
+            .await?;
+        self.read_record(&rec.app.name)
+            .await?
             .map(|r| r.app)
             .ok_or(AppError::NotFound)
     }
@@ -297,7 +255,7 @@ impl Apps {
         let mutex = self.lock_for(&name);
         let _guard = mutex.lock().await;
 
-        let rec = read_record(&self.database, &name)?.ok_or(AppError::NotFound)?;
+        let rec = self.read_record(&name).await?.ok_or(AppError::NotFound)?;
         ensure_reachable(&rec, principal)?;
         self.launch_existing(&rec).await
     }
@@ -316,7 +274,7 @@ impl Apps {
         let mutex = self.lock_for(&name);
         let _guard = mutex.lock().await;
 
-        let rec = read_record(&self.database, &name)?.ok_or(AppError::NotFound)?;
+        let rec = self.read_record(&name).await?.ok_or(AppError::NotFound)?;
         ensure_reachable(&rec, principal)?;
         self.sync_live_state(&rec).await
     }
@@ -326,12 +284,14 @@ impl Apps {
     /// # Errors
     /// Returns [`AppError`] on catalog or `systemd` failure.
     pub async fn list(&self, principal: Option<Uuid>) -> Result<Vec<LiveApp>, AppError> {
-        let records = list_records(&self.database, principal)?;
+        let records = self
+            .run_store(move |db| list_records(db, principal))
+            .await?;
         let mut out = Vec::with_capacity(records.len());
         for rec in records {
             let mutex = self.lock_for(&rec.app.name);
             let _guard = mutex.lock().await;
-            if let Some(current) = read_record(&self.database, &rec.app.name)? {
+            if let Some(current) = self.read_record(&rec.app.name).await? {
                 out.push(self.sync_live_state(&current).await?);
             }
         }
@@ -348,7 +308,7 @@ impl Apps {
         let mutex = self.lock_for(&name);
         let _guard = mutex.lock().await;
 
-        let rec = read_record(&self.database, &name)?.ok_or(AppError::NotFound)?;
+        let rec = self.read_record(&name).await?.ok_or(AppError::NotFound)?;
         ensure_reachable(&rec, principal)?;
         let app = self.sync_live_state(&rec).await?;
         let logs = supervisor::read_log_tail(&log_file_path(&self.database, &rec.app_id));
@@ -359,26 +319,34 @@ impl Apps {
     ///
     /// # Errors
     /// Returns [`AppError`] on catalog failure.
-    pub fn exists(&self, name: &str) -> Result<bool, AppError> {
+    pub async fn exists(&self, name: &str) -> Result<bool, AppError> {
         let Ok(name) = validate_site_name(name) else {
             return Ok(false);
         };
-        Ok(read_record(&self.database, &name)?.is_some())
+        Ok(self.read_record(&name).await?.is_some())
     }
 
     /// Fast-path lookup for the site gateway: returns the assigned loopback
     /// port if SQLite marks `name` `Running`, `None` if `Stopped`, or `Err` if
-    /// `Failed` or unknown. Avoids `systemctl`, `/proc`, and HTTP probes.
+    /// `Failed` or unknown. Avoids `systemctl`, `/proc`, and HTTP probes, and
+    /// debounces `last_active_ms` writes off the async worker thread.
     ///
     /// # Errors
     /// Returns [`AppError`] on invalid name, unknown app, failed app state, or
     /// catalog failure.
-    pub fn running_port(&self, name: &str) -> Result<Option<u16>, AppError> {
+    pub async fn running_port(&self, name: &str) -> Result<Option<u16>, AppError> {
         let name = validate_site_name(name)?;
-        let rec = read_record(&self.database, &name)?.ok_or(AppError::NotFound)?;
+        let rec = self.read_record(&name).await?.ok_or(AppError::NotFound)?;
         match rec.app.state {
             AppState::Running => {
-                let _ = update_last_active(&self.database, &name, now_ms()?);
+                if let Ok(now) = now_ms() {
+                    self.shared.record_activity(
+                        &self.database,
+                        &name,
+                        now,
+                        debounce_window_ms(self.idle_timeout),
+                    );
+                }
                 Ok(Some(rec.app.port))
             }
             AppState::Stopped => Ok(None),
@@ -397,18 +365,18 @@ impl Apps {
         let mutex = self.lock_for(&name);
         let _guard = mutex.lock().await;
 
-        let rec = read_record(&self.database, &name)?.ok_or(AppError::NotFound)?;
+        let rec = self.read_record(&name).await?.ok_or(AppError::NotFound)?;
         match rec.app.state {
             AppState::Failed => Err(self.failed_error(&rec)),
             AppState::Stopped => self.wake_existing(&rec).await,
             AppState::Running => {
                 let synced = self.sync_live_state(&rec).await?;
                 if synced.state == AppState::Failed {
-                    let latest = read_record(&self.database, &name)?.ok_or(AppError::NotFound)?;
+                    let latest = self.read_record(&name).await?.ok_or(AppError::NotFound)?;
                     return Err(self.failed_error(&latest));
                 }
                 if synced.state == AppState::Stopped {
-                    let latest = read_record(&self.database, &name)?.ok_or(AppError::NotFound)?;
+                    let latest = self.read_record(&name).await?.ok_or(AppError::NotFound)?;
                     return self.wake_existing(&latest).await;
                 }
                 let log_file = log_file_path(&self.database, &rec.app_id);
@@ -427,17 +395,15 @@ impl Apps {
                             let _ = supervisor::stop_unit(&unit).await;
                             return match err {
                                 StartupError::TimedOut(reason) => {
-                                    let _ =
-                                        set_state_stopped(&self.database, &rec.app.name, now_ms()?);
+                                    let _ = self
+                                        .set_state_stopped_async(&rec.app.name, now_ms()?)
+                                        .await;
                                     Err(AppError::StartupFailed { reason })
                                 }
                                 StartupError::Failed(reason) => {
-                                    let _ = set_state_failed(
-                                        &self.database,
-                                        &rec.app.name,
-                                        &reason,
-                                        now_ms()?,
-                                    );
+                                    let _ = self
+                                        .set_state_failed_async(&rec.app.name, &reason, now_ms()?)
+                                        .await;
                                     Err(AppError::Failed {
                                         name: rec.app.name.clone(),
                                         reason,
@@ -456,7 +422,10 @@ impl Apps {
                     }
                 }
                 let now = now_ms()?;
-                update_last_active(&self.database, &synced.name, now)?;
+                let synced_name = synced.name.clone();
+                self.run_store(move |db| update_last_active(db, &synced_name, now))
+                    .await?;
+                self.mark_persisted_activity(&synced.name, now);
                 let mut active = synced;
                 active.last_active_ms = now;
                 Ok(active)
@@ -464,15 +433,23 @@ impl Apps {
         }
     }
 
-    /// Updates `last_active_ms` for an active running app.
+    /// Records activity for an active running app without blocking the caller;
+    /// SQLite persistence is debounced in the background.
     ///
     /// # Errors
-    /// Returns [`AppError`] on catalog failure.
+    /// Returns [`AppError`] only if the system clock is unavailable.
     pub fn touch(&self, name: &str) -> Result<(), AppError> {
         let Ok(name) = validate_site_name(name) else {
             return Ok(());
         };
-        update_last_active(&self.database, &name, now_ms()?)
+        let now = now_ms()?;
+        self.shared.record_activity(
+            &self.database,
+            &name,
+            now,
+            debounce_window_ms(self.idle_timeout),
+        );
+        Ok(())
     }
 }
 
