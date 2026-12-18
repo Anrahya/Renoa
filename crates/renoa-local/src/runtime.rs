@@ -28,7 +28,8 @@ pub(crate) use compaction::{MIN_CONTEXT_SAFETY_TOKENS, compaction_settings};
 
 use crate::{
     AgentDefinitionError, BridgeModel, LocalWorkspace, ModelBridgeError, ModelChoice,
-    ReasoningLevel, skills::SkillRuntimeContext, speaker::ToolAccess,
+    ReasoningLevel, model_bridge::ModelBridgeConfig, model_cache::ModelRuntime,
+    skills::SkillRuntimeContext, speaker::ToolAccess,
 };
 
 const MODEL_ROUND_LIMIT: NonZeroU32 = NonZeroU32::new(100).unwrap();
@@ -50,6 +51,7 @@ pub struct LocalRuntimeConfig {
     session_id: Option<renoa_kernel::SessionId>,
     code_mode: Option<CodeModeBinding>,
     tool_access: ToolAccess,
+    model_runtime: Option<Arc<ModelRuntime>>,
 }
 
 impl LocalRuntimeConfig {
@@ -81,6 +83,7 @@ impl LocalRuntimeConfig {
             session_id: None,
             code_mode: None,
             tool_access: ToolAccess::Granted,
+            model_runtime: None,
         })
     }
 
@@ -119,6 +122,11 @@ impl LocalRuntimeConfig {
 
     pub(crate) fn with_code_mode(mut self, code_mode: CodeModeBinding) -> Self {
         self.code_mode = Some(code_mode);
+        self
+    }
+
+    pub(crate) fn with_model_runtime(mut self, model_runtime: Arc<ModelRuntime>) -> Self {
+        self.model_runtime = Some(model_runtime);
         self
     }
 
@@ -273,24 +281,24 @@ const MEMORY_JOB_MODEL_ROUNDS: NonZeroU32 = NonZeroU32::MIN;
 pub(crate) async fn build_memory_job_runtime(
     bridge: PathBuf,
     credential_store: PathBuf,
+    model_runtime: &ModelRuntime,
     model: &ModelChoice,
     reasoning: ReasoningLevel,
     session_id: renoa_kernel::SessionId,
     events: Arc<dyn renoa_agent::AgentEventSink>,
 ) -> Result<Runtime, LocalRuntimeError> {
     let provider = model.provider().as_str();
+    let bridge_config = ModelBridgeConfig::new(
+        bridge,
+        provider,
+        model.id(),
+        credential_store,
+        Some(model.encoded_spec()),
+        Some(reasoning),
+    )?;
     let loaded = Arc::new(
         cap_model_output(
-            BridgeModel::load_with_spec(
-                bridge,
-                provider,
-                model.id(),
-                credential_store,
-                Some(model.encoded_spec()),
-                Some(reasoning),
-                MAX_OUTPUT_TOKENS,
-            )
-            .await?,
+            Box::pin(model_runtime.load_model(bridge_config, MAX_OUTPUT_TOKENS)).await?,
         )
         .with_session(Some(session_id)),
     );
@@ -344,8 +352,19 @@ async fn resolve_model(config: LocalRuntimeConfig) -> Result<ResolvedModel, Mode
         instructions.push_str("\n\n");
         instructions.push_str(&context.instructions);
     }
-    let model = Arc::new(
-        cap_model_output(
+    let loaded = match config.model_runtime {
+        Some(model_runtime) => {
+            let bridge_config = ModelBridgeConfig::new(
+                config.bridge,
+                config.provider.as_str(),
+                config.model.as_str(),
+                config.credential_store,
+                config.model_spec,
+                config.reasoning,
+            )?;
+            Box::pin(model_runtime.load_model(bridge_config, MAX_OUTPUT_TOKENS)).await?
+        }
+        None => {
             BridgeModel::load_with_spec(
                 config.bridge,
                 config.provider.as_str(),
@@ -355,10 +374,10 @@ async fn resolve_model(config: LocalRuntimeConfig) -> Result<ResolvedModel, Mode
                 config.reasoning,
                 MAX_OUTPUT_TOKENS,
             )
-            .await?,
-        )
-        .with_session(config.session_id),
-    );
+            .await?
+        }
+    };
+    let model = Arc::new(cap_model_output(loaded).with_session(config.session_id));
     Ok(ResolvedModel {
         provider: config.provider,
         model_id: config.model,

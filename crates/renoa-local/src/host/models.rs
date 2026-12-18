@@ -1,14 +1,34 @@
-use super::{HostConfig, LocalHostError};
-use crate::selection::RuntimeSelection;
-use crate::{ModelChoice, ModelProvider, ReasoningLevel, discover_models};
+use futures_util::future::try_join_all;
 
-/// Discovers the models one agent may use.
+use super::{HostConfig, LocalHostError};
+use crate::model_cache::DiscoveryMode;
+use crate::selection::RuntimeSelection;
+use crate::{ModelChoice, ModelProvider, ReasoningLevel};
+
+/// Discovers the models one agent may use, reusing cached per-provider catalogs
+/// while on-disk credentials and adapter files are unchanged.
 ///
 /// The stored provider restriction, when present, narrows discovery to that
 /// provider and fails closed when the Host does not enable it.
 pub(crate) async fn discover_models_for(
     host: &HostConfig,
     restriction: Option<ModelProvider>,
+) -> Result<Vec<ModelChoice>, LocalHostError> {
+    discover_with_mode(host, restriction, DiscoveryMode::Cached).await
+}
+
+/// Forces a fresh parallel catalog discovery for one agent and updates the cache.
+pub(crate) async fn refresh_models_for(
+    host: &HostConfig,
+    restriction: Option<ModelProvider>,
+) -> Result<Vec<ModelChoice>, LocalHostError> {
+    discover_with_mode(host, restriction, DiscoveryMode::Refresh).await
+}
+
+async fn discover_with_mode(
+    host: &HostConfig,
+    restriction: Option<ModelProvider>,
+    mode: DiscoveryMode,
 ) -> Result<Vec<ModelChoice>, LocalHostError> {
     if let Some(provider) = restriction
         && !host.providers.contains(&provider)
@@ -18,20 +38,20 @@ pub(crate) async fn discover_models_for(
             provider.name()
         )));
     }
-    let mut models = Vec::new();
-    for provider in host
+    let providers: Vec<ModelProvider> = host
         .providers
         .iter()
-        .filter(|provider| restriction.is_none_or(|required| required == **provider))
-    {
-        models.extend(
-            discover_models(
-                host.bridge.clone(),
-                *provider,
-                host.credential_store.clone(),
-            )
-            .await?,
-        );
+        .copied()
+        .filter(|provider| restriction.is_none_or(|required| required == *provider))
+        .collect();
+    let per_provider = try_join_all(providers.into_iter().map(|provider| {
+        host.model_runtime
+            .discover_provider(&host.bridge, provider, &host.credential_store, mode)
+    }))
+    .await?;
+    let mut models = Vec::new();
+    for discovered in per_provider {
+        models.extend(discovered);
     }
     Ok(models)
 }

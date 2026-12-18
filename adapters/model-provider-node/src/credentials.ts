@@ -65,16 +65,23 @@ export class SqliteCredentialStore {
       );
     }
     try {
-      this.#database.exec(`
-        PRAGMA journal_mode = DELETE;
-        PRAGMA synchronous = FULL;
-        CREATE TABLE IF NOT EXISTS credentials (
-          provider_id TEXT PRIMARY KEY,
-          credential_type TEXT NOT NULL CHECK (credential_type IN ('api_key', 'oauth')),
-          credential_json TEXT NOT NULL
-        ) STRICT;
-        PRAGMA user_version = 1;
-      `);
+      this.#database.exec("PRAGMA synchronous = FULL;");
+      const journalMode = this.#database.prepare("PRAGMA journal_mode").get() as
+        | { readonly journal_mode?: string }
+        | undefined;
+      if (journalMode?.journal_mode?.toLowerCase() !== "delete") {
+        this.#database.exec("PRAGMA journal_mode = DELETE;");
+      }
+      if (schema.user_version < SCHEMA_VERSION) {
+        this.#database.exec(`
+          CREATE TABLE IF NOT EXISTS credentials (
+            provider_id TEXT PRIMARY KEY,
+            credential_type TEXT NOT NULL CHECK (credential_type IN ('api_key', 'oauth')),
+            credential_json TEXT NOT NULL
+          ) STRICT;
+          PRAGMA user_version = 1;
+        `);
+      }
     } catch (error) {
       this.#database.close();
       throw error;

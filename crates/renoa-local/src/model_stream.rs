@@ -1,33 +1,31 @@
+mod wire;
+
+#[cfg(test)]
+use std::time::Duration;
 use std::{
-    collections::BTreeMap,
     future::Future as _,
     num::NonZeroU32,
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
 };
 
 use futures_util::{Stream, StreamExt as _, stream};
-use renoa_agent::{
-    AssistantDelta, InferenceOutcome, ModelError, ModelErrorKind, ModelEvent, ModelEventStream,
-    ModelFailureDiagnostic, ModelRequest, ModelResponse,
-};
-use serde::Deserialize;
+use renoa_agent::{ModelError, ModelEvent, ModelEventStream, ModelRequest, ModelResponse};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::model_bridge::{
-    ModelBridgeConfig, OUTPUT_LIMIT, classified_error, decode_response, drain, join_output,
-    model_error, stop_bridge_child,
+use self::wire::{MODEL_TOTAL_DEADLINE, ReadExit, StreamDeadlines, StreamReadState};
+use crate::{
+    model_bridge::{
+        BridgeAction, ModelBridgeConfig, OUTPUT_LIMIT, drain, join_output, model_error,
+        stop_bridge_child,
+    },
+    model_worker::{ModelWorker, StreamWorkerFrame, WorkerStream},
+    process::child_pid_raw,
 };
-use crate::process::child_pid_raw;
-
-const FIRST_OUTPUT_DEADLINE: Duration = Duration::from_mins(30);
-const STREAM_IDLE_DEADLINE: Duration = Duration::from_mins(30);
-const MODEL_TOTAL_DEADLINE: Duration = Duration::from_mins(30);
 
 pub(crate) fn stream_model(
     config: ModelBridgeConfig,
@@ -109,19 +107,90 @@ async fn run_stream(
     cancellation: CancellationToken,
     sender: mpsc::Sender<Result<ModelEvent, ModelError>>,
 ) -> Result<(), ModelError> {
+    if let Some(worker) = config.worker() {
+        return run_worker_stream(
+            worker,
+            &config,
+            max_output_tokens,
+            &input,
+            &cancellation,
+            &sender,
+        )
+        .await;
+    }
+    run_oneshot_stream(config, max_output_tokens, input, cancellation, sender).await
+}
+
+async fn run_worker_stream(
+    worker: &ModelWorker,
+    config: &ModelBridgeConfig,
+    max_output_tokens: NonZeroU32,
+    input: &[u8],
+    cancellation: &CancellationToken,
+    sender: &mpsc::Sender<Result<ModelEvent, ModelError>>,
+) -> Result<(), ModelError> {
+    let mut stream = worker
+        .open_stream(config, max_output_tokens, input, cancellation)
+        .await?;
+    let total_deadline = tokio::time::Instant::now() + MODEL_TOTAL_DEADLINE;
+    let read = read_records_from(
+        RecordSource::<tokio::io::Empty>::Worker(&mut stream),
+        cancellation,
+        sender,
+        StreamDeadlines::production(total_deadline),
+    )
+    .await;
+    match read {
+        Ok(ReadExit::Finished(terminal)) => {
+            stream.finish();
+            publish_terminal(sender, *terminal).await;
+            Ok(())
+        }
+        Ok(ReadExit::Cancelled {
+            may_have_dispatched,
+        }) => {
+            stream.cancel_and_wait().await;
+            let error = ModelError::cancelled("model request was cancelled");
+            Err(if may_have_dispatched {
+                error.with_unknown_outcome()
+            } else {
+                error
+            })
+        }
+        Ok(ReadExit::ReceiverClosed) => {
+            stream.cancel_and_wait().await;
+            Ok(())
+        }
+        Err(error) => {
+            stream.cancel_and_wait().await;
+            Err(error)
+        }
+    }
+}
+
+async fn run_oneshot_stream(
+    config: ModelBridgeConfig,
+    max_output_tokens: NonZeroU32,
+    input: Vec<u8>,
+    cancellation: CancellationToken,
+    sender: mpsc::Sender<Result<ModelEvent, ModelError>>,
+) -> Result<(), ModelError> {
     let mut child = config
-        .command("stream", Some(max_output_tokens))
+        .command(BridgeAction::Stream, Some(max_output_tokens))
         .spawn()
         .map_err(|error| model_error("start model adapter", error))?;
     let pid = child_pid_raw(&child)
         .map_err(|error| ModelError::new(format!("model adapter ownership failed: {error}")))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ModelError::new("model adapter stdin is unavailable"))?;
+    let (Some(mut stdin), Some(stdout), Some(stderr_pipe)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = stop_bridge_child(&mut child, pid).await;
+        return Err(ModelError::new(
+            "model adapter standard I/O pipes are unavailable",
+        ));
+    };
     let writer = tokio::spawn(async move { stdin.write_all(&input).await });
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let stderr = drain(stderr_pipe);
     let total_deadline = tokio::time::Instant::now() + MODEL_TOTAL_DEADLINE;
     let read = read_records(
         stdout,
@@ -179,6 +248,38 @@ async fn publish_terminal(
     }
 }
 
+enum IncomingRecord {
+    RawLine(Vec<u8>),
+    ParsedValue {
+        bytes: usize,
+        value: serde_json::Value,
+    },
+}
+
+enum RecordSource<'a, R> {
+    OneShot(tokio::io::Lines<BufReader<tokio::io::Take<R>>>),
+    Worker(&'a mut WorkerStream),
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> RecordSource<'_, R> {
+    async fn next_record(&mut self) -> Result<Option<IncomingRecord>, ModelError> {
+        match self {
+            Self::OneShot(lines) => lines
+                .next_line()
+                .await
+                .map(|line| line.map(|text| IncomingRecord::RawLine(text.into_bytes())))
+                .map_err(|error| model_error("read model adapter stream", error)),
+            Self::Worker(stream) => match stream.next_frame().await {
+                Some(Ok(StreamWorkerFrame::Record { bytes, value })) => {
+                    Ok(Some(IncomingRecord::ParsedValue { bytes, value }))
+                }
+                Some(Ok(StreamWorkerFrame::End)) | None => Ok(None),
+                Some(Err(error)) => Err(error),
+            },
+        }
+    }
+}
+
 async fn read_records(
     stdout: impl tokio::io::AsyncRead + Unpin,
     cancellation: &CancellationToken,
@@ -186,7 +287,22 @@ async fn read_records(
     deadlines: StreamDeadlines,
 ) -> Result<ReadExit, ModelError> {
     let output_limit = u64::try_from(OUTPUT_LIMIT + 1).expect("16 MiB fits in u64");
-    let mut lines = BufReader::new(stdout.take(output_limit)).lines();
+    let lines = BufReader::new(stdout.take(output_limit)).lines();
+    read_records_from(
+        RecordSource::OneShot(lines),
+        cancellation,
+        sender,
+        deadlines,
+    )
+    .await
+}
+
+async fn read_records_from<R: tokio::io::AsyncRead + Unpin>(
+    mut source: RecordSource<'_, R>,
+    cancellation: &CancellationToken,
+    sender: &mpsc::Sender<Result<ModelEvent, ModelError>>,
+    deadlines: StreamDeadlines,
+) -> Result<ReadExit, ModelError> {
     let mut state = StreamReadState::new(deadlines);
     loop {
         let line = tokio::select! {
@@ -218,12 +334,27 @@ async fn read_records(
                     "model stream was idle for 30 minutes",
                 ));
             }
-            line = lines.next_line() => line.map_err(|error| model_error("read model adapter stream", error))?,
+            line = source.next_record() => match line {
+                Ok(line) => line,
+                Err(error) => {
+                    return Err(if state.may_have_dispatched() {
+                        error.with_unknown_outcome()
+                    } else {
+                        error
+                    });
+                }
+            },
         };
-        let Some(line) = line else {
+        let Some(record) = line else {
             break;
         };
-        if let Some(event) = state.accept_line(line.as_bytes())?
+        let event = match record {
+            IncomingRecord::RawLine(bytes) => state.accept_line(&bytes)?,
+            IncomingRecord::ParsedValue { bytes, value } => {
+                state.accept_parsed_value(bytes, value)?
+            }
+        };
+        if let Some(event) = event
             && let Some(exit) = forward_delta(sender, cancellation, event).await
         {
             return Ok(exit);
@@ -236,129 +367,6 @@ async fn read_records(
         }
     }
     state.finish()
-}
-
-#[derive(Clone, Copy)]
-struct StreamDeadlines {
-    first_output: tokio::time::Instant,
-    idle: Duration,
-    total: tokio::time::Instant,
-}
-
-impl StreamDeadlines {
-    fn production(total: tokio::time::Instant) -> Self {
-        Self {
-            first_output: tokio::time::Instant::now() + FIRST_OUTPUT_DEADLINE,
-            idle: STREAM_IDLE_DEADLINE,
-            total,
-        }
-    }
-}
-
-struct StreamReadState {
-    deadlines: StreamDeadlines,
-    idle_deadline: tokio::time::Instant,
-    received_bytes: usize,
-    first_output_seen: bool,
-    provider_traffic: bool,
-    terminal: Option<Box<Result<ModelResponse, ModelError>>>,
-}
-
-impl StreamReadState {
-    fn new(deadlines: StreamDeadlines) -> Self {
-        Self {
-            deadlines,
-            idle_deadline: tokio::time::Instant::now() + deadlines.idle,
-            received_bytes: 0,
-            first_output_seen: false,
-            provider_traffic: false,
-            terminal: None,
-        }
-    }
-
-    fn accept_line(&mut self, encoded: &[u8]) -> Result<Option<ModelEvent>, ModelError> {
-        self.received_bytes = self
-            .received_bytes
-            .checked_add(encoded.len())
-            .and_then(|bytes| bytes.checked_add(1))
-            .ok_or_else(|| ModelError::new("model adapter response size overflowed usize"))?;
-        if self.received_bytes > OUTPUT_LIMIT {
-            return Err(ModelError::new("model adapter response exceeded 16 MiB"));
-        }
-        if self.terminal.is_some() {
-            return Err(ModelError::new(
-                "model adapter emitted data after its terminal record",
-            ));
-        }
-        self.idle_deadline = tokio::time::Instant::now() + self.deadlines.idle;
-        Ok(match decode_record(encoded)? {
-            StreamRecord::ProviderRequest { bytes } => {
-                self.provider_traffic = true;
-                Some(ModelEvent::ProviderRequest { bytes })
-            }
-            StreamRecord::ProviderResponse { status, headers } => {
-                self.provider_traffic = true;
-                Some(ModelEvent::ProviderResponse { status, headers })
-            }
-            StreamRecord::RetryAttempt {
-                attempt,
-                next_attempt,
-                category,
-                delay_ms,
-                cause_code,
-            } => {
-                self.provider_traffic = true;
-                Some(ModelEvent::RetryAttempt {
-                    attempt,
-                    next_attempt,
-                    category,
-                    delay_ms,
-                    cause_code,
-                })
-            }
-            StreamRecord::ContentDelta {
-                content_index,
-                delta,
-            } => {
-                self.first_output_seen = true;
-                Some(ModelEvent::ContentDelta {
-                    content_index,
-                    delta: delta.into(),
-                })
-            }
-            StreamRecord::Completed { response } => {
-                self.first_output_seen = true;
-                self.terminal = Some(Box::new(Ok(response)));
-                None
-            }
-            StreamRecord::Error {
-                error,
-                error_kind,
-                inference_outcome,
-                diagnostic,
-            } => {
-                self.first_output_seen = true;
-                self.terminal = Some(Box::new(Err(classified_error(
-                    error,
-                    error_kind,
-                    inference_outcome,
-                    diagnostic,
-                ))));
-                None
-            }
-        })
-    }
-
-    const fn may_have_dispatched(&self) -> bool {
-        self.provider_traffic || self.first_output_seen
-    }
-
-    fn finish(self) -> Result<ReadExit, ModelError> {
-        let terminal = self.terminal.ok_or_else(|| {
-            ModelError::new("model adapter closed without a terminal stream record")
-        })?;
-        Ok(ReadExit::Finished(terminal))
-    }
 }
 
 async fn forward_delta(
@@ -382,97 +390,6 @@ async fn drain_after_stop(
 ) {
     let _ = writer.await;
     let _ = join_output(stderr, "stderr").await;
-}
-
-#[derive(Debug)]
-enum ReadExit {
-    Finished(Box<Result<ModelResponse, ModelError>>),
-    Cancelled { may_have_dispatched: bool },
-    ReceiverClosed,
-}
-
-fn decode_record(encoded: &[u8]) -> Result<StreamRecord, ModelError> {
-    let value: serde_json::Value = serde_json::from_slice(encoded)
-        .map_err(|error| model_error("decode model adapter stream record", error))?;
-    if value.get("event").is_some() {
-        serde_json::from_value(value)
-            .map_err(|error| model_error("decode model adapter stream record", error))
-    } else {
-        decode_response(encoded).map(|response| StreamRecord::Completed { response })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-enum StreamRecord {
-    ProviderRequest {
-        bytes: usize,
-    },
-    ProviderResponse {
-        status: u16,
-        headers: BTreeMap<String, String>,
-    },
-    RetryAttempt {
-        attempt: u32,
-        next_attempt: u32,
-        category: ModelErrorKind,
-        delay_ms: u64,
-        #[serde(default)]
-        cause_code: Option<String>,
-    },
-    ContentDelta {
-        content_index: usize,
-        delta: BridgeDelta,
-    },
-    Completed {
-        response: ModelResponse,
-    },
-    Error {
-        error: String,
-        #[serde(default)]
-        error_kind: Option<ModelErrorKind>,
-        #[serde(default)]
-        inference_outcome: Option<InferenceOutcome>,
-        #[serde(default)]
-        diagnostic: Option<ModelFailureDiagnostic>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum BridgeDelta {
-    Text {
-        text: String,
-    },
-    Reasoning {
-        text: String,
-        #[serde(default)]
-        summarized: bool,
-    },
-    ToolCallStart {
-        id: String,
-        name: String,
-    },
-    ToolCallArguments {
-        json_delta: String,
-    },
-}
-
-impl From<BridgeDelta> for AssistantDelta {
-    fn from(delta: BridgeDelta) -> Self {
-        match delta {
-            BridgeDelta::Text { text } => Self::Text { text },
-            BridgeDelta::Reasoning { text, summarized } => {
-                if summarized {
-                    Self::ReasoningSummary { text }
-                } else {
-                    Self::Reasoning { text }
-                }
-            }
-            BridgeDelta::ToolCallStart { id, name } => Self::ToolCallStart { id, name },
-            BridgeDelta::ToolCallArguments { json_delta } => Self::ToolCallArguments { json_delta },
-        }
-    }
 }
 
 #[cfg(test)]

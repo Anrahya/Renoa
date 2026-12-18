@@ -1,30 +1,30 @@
+mod process;
+
 use std::{
-    fmt::Write as _,
     io,
     num::{NonZeroU32, NonZeroU64},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
-use renoa_agent::{
-    InferenceOutcome, Model, ModelError, ModelErrorKind, ModelEventStream, ModelFailureDiagnostic,
-    ModelRequest,
-};
-use serde::{Deserialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
+use renoa_agent::{Model, ModelError, ModelEventStream, ModelRequest};
 use thiserror::Error;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    task::JoinHandle,
-};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::model_catalog::ReasoningLevel;
-use crate::process::{child_pid_raw, configure_process_group, stop_process_group_raw};
+use self::process::sha256_hex;
+pub(crate) use self::process::{
+    BridgeAction, BridgeDescription, CapturedOutput, ControlAction, classified_error,
+    decode_response, decode_response_value, describe_bridge, drain, join_output, model_error,
+    run_bridge, stop_bridge_child,
+};
+use crate::{
+    model_catalog::ReasoningLevel, model_worker::ModelWorker, process::configure_process_group,
+};
 
 pub(crate) const OUTPUT_LIMIT: usize = 16 * 1_024 * 1_024;
-const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -73,6 +73,7 @@ pub(crate) struct ModelBridgeConfig {
     model_spec: Option<String>,
     reasoning: Option<ReasoningLevel>,
     session_id: Option<renoa_kernel::SessionId>,
+    worker: Option<Arc<ModelWorker>>,
 }
 
 impl BridgeModel {
@@ -118,7 +119,7 @@ impl BridgeModel {
         reasoning: Option<ReasoningLevel>,
         max_output_tokens: NonZeroU32,
     ) -> Result<Self, ModelBridgeError> {
-        let mut config = ModelBridgeConfig::new(
+        let config = ModelBridgeConfig::new(
             bridge,
             provider,
             model,
@@ -126,9 +127,17 @@ impl BridgeModel {
             model_spec,
             reasoning,
         )?;
-        let description = describe_bridge(config.clone())
+        let description = Box::pin(describe_bridge(&config))
             .await
             .map_err(ModelBridgeError::ModelResolution)?;
+        Self::from_description(config, description, max_output_tokens)
+    }
+
+    pub(crate) fn from_description(
+        mut config: ModelBridgeConfig,
+        description: BridgeDescription,
+        max_output_tokens: NonZeroU32,
+    ) -> Result<Self, ModelBridgeError> {
         let context_window_tokens = NonZeroU64::new(description.context_window_tokens)
             .ok_or(ModelBridgeError::ZeroContextWindow)?;
         let provider_output_limit = NonZeroU64::new(description.max_output_tokens)
@@ -186,10 +195,14 @@ impl BridgeModel {
     pub const fn reasoning(&self) -> ReasoningLevel {
         self.reasoning
     }
+
+    pub(crate) const fn bridge_config(&self) -> &ModelBridgeConfig {
+        &self.config
+    }
 }
 
 impl ModelBridgeConfig {
-    fn new(
+    pub(crate) fn new(
         bridge: impl Into<PathBuf>,
         provider: impl Into<String>,
         model: impl Into<String>,
@@ -240,15 +253,57 @@ impl ModelBridgeConfig {
             model_spec: None,
             reasoning: None,
             session_id: None,
+            worker: None,
         })
     }
 
-    pub(crate) fn command(&self, action: &str, max_output_tokens: Option<NonZeroU32>) -> Command {
+    pub(crate) fn with_worker(mut self, worker: Option<Arc<ModelWorker>>) -> Self {
+        self.worker = worker;
+        self
+    }
+
+    pub(crate) fn bridge(&self) -> &Path {
+        &self.bridge
+    }
+
+    pub(crate) fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub(crate) fn credential_store(&self) -> &Path {
+        &self.credential_store
+    }
+
+    pub(crate) fn model_spec(&self) -> Option<&str> {
+        self.model_spec.as_deref()
+    }
+
+    pub(crate) const fn reasoning(&self) -> Option<ReasoningLevel> {
+        self.reasoning
+    }
+
+    pub(crate) const fn session_id(&self) -> Option<renoa_kernel::SessionId> {
+        self.session_id
+    }
+
+    pub(crate) fn worker(&self) -> Option<&Arc<ModelWorker>> {
+        self.worker.as_ref()
+    }
+
+    pub(crate) fn command(
+        &self,
+        action: BridgeAction,
+        max_output_tokens: Option<NonZeroU32>,
+    ) -> Command {
         let mut command = Command::new("node");
         command
             .arg("--dns-result-order=ipv4first")
             .arg(&self.bridge)
-            .env("RENOA_MODEL_ACTION", action)
+            .env("RENOA_MODEL_ACTION", action.as_str())
             .env("RENOA_MODEL_PROVIDER", &self.provider)
             .env("RENOA_MODEL_AUTH_STORE", &self.credential_store)
             .env_remove("RENOA_MODEL_SESSION_ID")
@@ -258,7 +313,7 @@ impl ModelBridgeConfig {
         if let Some(model) = &self.model {
             command.env("RENOA_MODEL", model);
         }
-        if action == "stream"
+        if action == BridgeAction::Stream
             && let Some(session_id) = self.session_id
         {
             command.env("RENOA_MODEL_SESSION_ID", session_id.to_string());
@@ -296,200 +351,4 @@ impl renoa_agent_loop::ContextSizer for BridgeModel {
     fn estimate_input_tokens(&self, request: &ModelRequest) -> u64 {
         crate::model_context::estimate_input_tokens(request)
     }
-}
-
-async fn describe_bridge(config: ModelBridgeConfig) -> Result<BridgeDescription, ModelError> {
-    let output = run_bridge(
-        config,
-        "describe",
-        None,
-        Vec::new(),
-        CancellationToken::new(),
-    )
-    .await?;
-    decode_response(&output)
-}
-
-pub(crate) async fn run_bridge(
-    config: ModelBridgeConfig,
-    action: &str,
-    max_output_tokens: Option<NonZeroU32>,
-    input: Vec<u8>,
-    cancellation: CancellationToken,
-) -> Result<Vec<u8>, ModelError> {
-    let mut child = config
-        .command(action, max_output_tokens)
-        .spawn()
-        .map_err(|error| model_error("start model adapter", error))?;
-    let pid = child_pid_raw(&child)
-        .map_err(|error| ModelError::new(format!("model adapter ownership failed: {error}")))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ModelError::new("model adapter stdin is unavailable"))?;
-    let writer = tokio::spawn(async move { stdin.write_all(&input).await });
-    let stdout = drain(child.stdout.take().expect("piped stdout"));
-    let stderr = drain(child.stderr.take().expect("piped stderr"));
-    let exit = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => {
-            stop_bridge_child(&mut child, pid).await?;
-            ProcessExit::Cancelled
-        }
-        status = child.wait() => ProcessExit::Finished(
-            status.map_err(|error| model_error("wait for model adapter", error))?
-        ),
-        () = tokio::time::sleep(CONTROL_ACTION_TIMEOUT) => {
-            stop_bridge_child(&mut child, pid).await?;
-            ProcessExit::TimedOut
-        }
-    };
-    if matches!(&exit, ProcessExit::Finished(_)) {
-        stop_bridge_child(&mut child, pid).await?;
-    }
-    let write_result = writer
-        .await
-        .map_err(|error| ModelError::new(format!("model request writer failed: {error}")))?;
-    let stdout = join_output(stdout, "stdout").await?;
-    let stderr = join_output(stderr, "stderr").await?;
-    let status = match exit {
-        ProcessExit::Finished(status) => status,
-        ProcessExit::Cancelled => return Err(ModelError::cancelled("model request was cancelled")),
-        ProcessExit::TimedOut => {
-            return Err(ModelError::timeout(
-                "model adapter control action exceeded its 30-second deadline",
-            ));
-        }
-    };
-    write_result.map_err(|error| model_error("write model request", error))?;
-    if !status.success() {
-        return Err(ModelError::new(format!(
-            "model adapter exited with {status}: {}",
-            String::from_utf8_lossy(&stderr.bytes)
-        )));
-    }
-    if stdout.truncated {
-        return Err(ModelError::new("model adapter response exceeded 16 MiB"));
-    }
-    Ok(stdout.bytes)
-}
-
-#[derive(Deserialize)]
-struct BridgeEnvelope<T> {
-    ok: bool,
-    response: Option<T>,
-    error: Option<String>,
-    #[serde(default)]
-    error_kind: Option<ModelErrorKind>,
-    #[serde(default)]
-    inference_outcome: Option<InferenceOutcome>,
-    #[serde(default)]
-    diagnostic: Option<ModelFailureDiagnostic>,
-}
-
-#[derive(Deserialize)]
-struct BridgeDescription {
-    context_window_tokens: u64,
-    max_output_tokens: u64,
-    model_binding_id: String,
-    model_spec: String,
-    reasoning_level: ReasoningLevel,
-}
-
-pub(crate) fn decode_response<T: DeserializeOwned>(encoded: &[u8]) -> Result<T, ModelError> {
-    let envelope: BridgeEnvelope<T> = serde_json::from_slice(encoded)
-        .map_err(|error| model_error("decode model adapter response", error))?;
-    if envelope.ok {
-        return match (envelope.response, envelope.error) {
-            (Some(response), None) => Ok(response),
-            _ => Err(ModelError::new(
-                "model adapter returned an invalid envelope",
-            )),
-        };
-    }
-    match envelope.error {
-        Some(error) => Err(classified_error(
-            error,
-            envelope.error_kind,
-            envelope.inference_outcome,
-            envelope.diagnostic,
-        )),
-        None => Err(ModelError::new(
-            "model adapter returned an invalid envelope",
-        )),
-    }
-}
-
-pub(crate) fn classified_error(
-    message: String,
-    kind: Option<ModelErrorKind>,
-    inference_outcome: Option<InferenceOutcome>,
-    diagnostic: Option<ModelFailureDiagnostic>,
-) -> ModelError {
-    let kind = kind.unwrap_or(ModelErrorKind::Unknown);
-    let inference_outcome = inference_outcome.unwrap_or(InferenceOutcome::Unknown);
-    ModelError::classified(kind, inference_outcome, message, diagnostic)
-}
-
-enum ProcessExit {
-    Cancelled,
-    TimedOut,
-    Finished(std::process::ExitStatus),
-}
-
-pub(crate) async fn stop_bridge_child(
-    child: &mut tokio::process::Child,
-    pid: u32,
-) -> Result<(), ModelError> {
-    stop_process_group_raw(child, pid)
-        .await
-        .map_err(|error| ModelError::new(format!("model adapter cleanup failed: {error}")))
-}
-
-pub(crate) struct CapturedOutput {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) truncated: bool,
-}
-
-pub(crate) fn drain(
-    mut reader: impl AsyncRead + Unpin + Send + 'static,
-) -> JoinHandle<io::Result<CapturedOutput>> {
-    tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 8_192];
-        let mut truncated = false;
-        loop {
-            let read = reader.read(&mut buffer).await?;
-            if read == 0 {
-                break;
-            }
-            let remaining = OUTPUT_LIMIT.saturating_sub(bytes.len());
-            let retained = read.min(remaining);
-            bytes.extend_from_slice(&buffer[..retained]);
-            truncated |= retained < read;
-        }
-        Ok(CapturedOutput { bytes, truncated })
-    })
-}
-
-pub(crate) async fn join_output(
-    output: JoinHandle<io::Result<CapturedOutput>>,
-    name: &str,
-) -> Result<CapturedOutput, ModelError> {
-    output
-        .await
-        .map_err(|error| ModelError::new(format!("model adapter {name} reader failed: {error}")))?
-        .map_err(|error| model_error(&format!("read model adapter {name}"), error))
-}
-
-pub(crate) fn model_error(action: &str, error: impl std::fmt::Display) -> ModelError {
-    ModelError::new(format!("cannot {action}: {error}"))
-}
-
-fn sha256_hex(value: &[u8]) -> String {
-    let mut encoded = String::with_capacity(64);
-    for byte in Sha256::digest(value) {
-        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    encoded
 }

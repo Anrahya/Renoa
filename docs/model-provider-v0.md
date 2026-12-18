@@ -30,10 +30,24 @@ speaks the same stdin/stdout protocol and environment contract.
 ## What stays outside it
 
 Provider, surface, and product policy. Session durability, tool execution,
-compaction, ACP, Waku, and RCP. The Rust host launches this process for
-`catalog`, `describe`, and `stream` only. A `catalog` call for a provider with no
-stored credential returns no models, so an enabled but unconnected provider
-never fails discovery for the others.
+compaction, ACP, Waku, and RCP. The Rust host launches this adapter for
+`catalog`, `describe`, and `stream` only. When the compiled `main.js` has a
+sibling `worker.js` entrypoint, the Host multiplexes concurrent `catalog`,
+`describe`, and `stream` requests over one lazily started, auto-restarting
+persistent worker process (`worker.js`), keeping V8 and provider HTTP/TLS
+pools warm; custom adapters without a sibling `worker.js` keep using one-shot
+invocations of the configured bridge script. A `catalog` call for a provider
+with no stored credential returns no models, so an enabled but unconnected
+provider never fails discovery for the others.
+
+The Host discovers enabled provider catalogs in parallel. When backed by the
+managed `worker.js` adapter, it also caches per-provider catalogs (60 s TTL)
+and validated model descriptions (bounded LRU) in memory, invalidated
+immediately whenever the bridge file, credential database (including its SQLite
+header change counter), or OpenRouter routing file changes on disk; explicit
+session catalog refreshes (`refresh_configuration`) and model switches
+(`set_model`) bypass and refresh the catalog cache. Opaque custom bridges
+without a sibling `worker.js` are not cached across calls.
 
 ## Providers and transports
 
@@ -89,8 +103,10 @@ changes a session's binding. An unreadable file, or an entry for a model
 served on Anthropic Messages, which carries no preference here, refuses the
 call instead of being ignored.
 
-Alpha refreshes the catalog when a session is created or loaded and immediately
-before selecting a different model in an open session. Configuration changes
+Alpha resolves the catalog when a session is created or loaded (reusing the
+managed-worker cache when fresh and on-disk files are unchanged) and
+force-refreshes it on explicit refresh and immediately before selecting a
+different model in an open session. Configuration changes
 remain excluded while a prompt is active. Existing sessions store
 `{provider, model, reasoning}`; each admitted operation freezes the selected
 binding in its kernel recovery identity

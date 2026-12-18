@@ -72,6 +72,7 @@ impl AgentSession {
         Ok(build_memory_job_runtime(
             self.host.bridge.clone(),
             self.host.credential_store.clone(),
+            &self.host.model_runtime,
             model,
             reasoning,
             renoa_kernel::SessionId::from_uuid(self.id),
