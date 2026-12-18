@@ -106,7 +106,7 @@ pub(super) async fn forward(
         Err(rejection) => return *rejection,
     };
 
-    let (mut port, mut fast_path) = match apps.running_port(name) {
+    let (mut port, mut fast_path) = match apps.running_port(name).await {
         Ok(Some(port)) => (port, true),
         Ok(None) => match apps.ensure_running(name).await {
             Ok(app) => (app.port, false),

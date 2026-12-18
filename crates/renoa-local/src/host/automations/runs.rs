@@ -165,11 +165,21 @@ pub(super) fn run(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRun> {
 /// next one is taken, so one bad row does not stop the others.
 pub(super) fn next(
     path: &Path,
+    reader: &catalog::CachedReader,
     context: &TriggerContext,
     now_ms: i64,
     plugin_running: bool,
 ) -> Result<Option<AutomationRun>, AutomationError> {
-    let prepared = triggers::prepare(path, context, now_ms);
+    let Some(prepared) = reader.query(path, |read_db| {
+        let prepared = triggers::prepare(read_db, context, now_ms);
+        if super::owned::is_idle(read_db, &prepared, now_ms, plugin_running)? {
+            return Ok::<_, AutomationError>(None);
+        }
+        Ok(Some(prepared))
+    })?
+    else {
+        return Ok(None);
+    };
     let mut db = catalog::open_verified(path)?;
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let pending_run = pending(&tx, plugin_running)?;
@@ -186,8 +196,13 @@ pub(super) fn next(
     };
     let retired = super::owned::converge(&tx, &prepared, now_ms)?;
     let due = tx
-        .prepare(&format!("SELECT id FROM host_automations WHERE enabled=1 AND next_due_ms<=?1 AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) AND NOT EXISTS(SELECT 1 FROM host_automation_checks WHERE automation_id=host_automations.id) AND NOT (?2 AND id IN ({HOST_RUN})) ORDER BY next_due_ms,id"))?
-        .query_map(params![cutoff_ms, plugin_running], |row| row.get::<_, String>(0))?
+        .prepare(&format!(
+            "SELECT id FROM host_automations WHERE {} ORDER BY next_due_ms,id",
+            super::owned::due_predicate()
+        ))?
+        .query_map(params![cutoff_ms, plugin_running], |row| {
+            row.get::<_, String>(0)
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     // One automation whose row cannot be read or scheduled is left as it is
     // and logged, so it does not hold up the others.
@@ -219,7 +234,10 @@ fn pending(
     tx: &Connection,
     plugin_running: bool,
 ) -> Result<Option<AutomationRun>, AutomationError> {
-    let mut pending = tx.prepare(&format!("SELECT {RUN_COLUMNS} FROM host_automation_runs WHERE output IS NULL AND NOT (?1 AND automation_id IN ({HOST_RUN})) ORDER BY sequence"))?;
+    let mut pending = tx.prepare(&format!(
+        "SELECT {RUN_COLUMNS} FROM host_automation_runs WHERE {} ORDER BY sequence",
+        super::owned::pending_predicate()
+    ))?;
     let mut rows = pending.query([plugin_running])?;
     while let Some(row) = rows.next()? {
         match run(row) {
@@ -423,7 +441,7 @@ pub(super) fn record(
 /// agent, its own automation's or a reminder's: one the scheduler is
 /// delivering, under `id`, and waits for.
 pub(crate) fn delivering(path: &Path, id: Uuid) -> Result<bool, AutomationError> {
-    let db = catalog::open_verified(path)?;
+    let db = catalog::open_read_only(path)?;
     Ok(db.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM host_automation_runs
@@ -435,7 +453,7 @@ pub(crate) fn delivering(path: &Path, id: Uuid) -> Result<bool, AutomationError>
 }
 
 pub(super) fn completed(path: &Path, after: i64) -> Result<Vec<AutomationRun>, AutomationError> {
-    let db = catalog::open_verified(path)?;
+    let db = catalog::open_read_only(path)?;
     let mut q=db.prepare(&format!("SELECT {RUN_COLUMNS} FROM host_automation_runs r WHERE sequence>?1 AND output IS NOT NULL AND automation_id NOT IN ({PLUGIN_OWNED}) AND NOT EXISTS(SELECT 1 FROM host_automation_runs earlier WHERE earlier.sequence<r.sequence AND earlier.output IS NULL AND earlier.automation_id NOT IN ({PLUGIN_OWNED})) ORDER BY sequence LIMIT 20"))?;
     Ok(q.query_map([after], run)?.collect::<Result<Vec<_>, _>>()?)
 }
@@ -465,28 +483,4 @@ fn duration(ms: i64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use rusqlite::{ffi, types::Type};
-
-    use super::{AutomationError, of_its_row};
-
-    #[test]
-    fn every_value_its_column_cannot_be_read_as_is_its_rows_and_a_catalog_failure_is_not() {
-        let invalid = vec![0xff_u8];
-        let utf8 = std::str::from_utf8(&invalid).expect_err("not UTF-8");
-        let of_a_row = [
-            rusqlite::Error::FromSqlConversionFailure(0, Type::Text, "bad".into()),
-            rusqlite::Error::InvalidColumnType(0, "name".to_owned(), Type::Blob),
-            rusqlite::Error::IntegralValueOutOfRange(0, i64::MAX),
-            rusqlite::Error::from(utf8),
-        ];
-        for error in of_a_row {
-            assert!(of_its_row(&AutomationError::Database(error)));
-        }
-        let busy = rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), None);
-        assert!(!of_its_row(&AutomationError::Database(busy)));
-        assert!(!of_its_row(&AutomationError::Database(
-            rusqlite::Error::QueryReturnedNoRows
-        )));
-    }
-}
+mod tests;

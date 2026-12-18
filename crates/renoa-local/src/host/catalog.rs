@@ -21,6 +21,7 @@ mod memory_reminders;
 mod migrations;
 mod owner_heartbeat;
 mod owner_plugin;
+mod reader;
 mod registry_sync;
 mod run_retention;
 mod selection_migration;
@@ -58,6 +59,7 @@ pub(crate) use memory_reminders::restore_schema_46;
 pub(crate) use owner_heartbeat::restore_schema_49;
 #[cfg(test)]
 pub(crate) use owner_plugin::{restore_schema_47, restore_schema_48};
+pub(crate) use reader::CachedReader;
 #[cfg(test)]
 pub(crate) use registry_sync::restore_schema_35;
 #[cfg(test)]
@@ -112,19 +114,34 @@ impl crate::LocalHostError {
 pub(crate) fn initialize(path: &Path) -> Result<(), HostCatalogError> {
     let mut connection = open(path, rusqlite::OpenFlags::default())?;
     restrict_database_permissions(path)?;
-    initialize_connection(&mut connection)
+    initialize_connection(&mut connection)?;
+    enable_wal(&connection)?;
+    restrict_database_permissions(path)?;
+    Ok(())
 }
 
 pub(crate) fn open_verified(path: &Path) -> Result<Connection, HostCatalogError> {
-    let connection = open(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    verify(&connection)?;
+    let connection = open(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    verify_schema_version(&connection)?;
+    crate::plugins::activation::schema::verify_owners(&connection)?;
     Ok(connection)
 }
 
 pub(crate) fn open_read_only(path: &Path) -> Result<Connection, HostCatalogError> {
-    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let connection = open_read_only_unverified(path)?;
+    verify_schema_version(&connection)?;
+    Ok(connection)
+}
+
+fn open_read_only_unverified(path: &Path) -> Result<Connection, HostCatalogError> {
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    verify(&connection)?;
     Ok(connection)
 }
 
@@ -136,6 +153,21 @@ fn open(path: &Path, flags: rusqlite::OpenFlags) -> Result<Connection, HostCatal
          PRAGMA synchronous = FULL;",
     )?;
     Ok(connection)
+}
+
+fn enable_wal(connection: &Connection) -> Result<(), HostCatalogError> {
+    let current: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if current.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let switched: String =
+        connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if !switched.eq_ignore_ascii_case("wal") {
+        return Err(HostCatalogError::Invalid(format!(
+            "Host catalog could not enable WAL journal mode (got `{switched}`)"
+        )));
+    }
+    Ok(())
 }
 
 /// Runs every step from schema `version` to [`SCHEMA_VERSION`] in `transaction`,
@@ -251,7 +283,7 @@ fn initialize_connection(connection: &mut Connection) -> Result<(), HostCatalogE
         transaction.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
     match version {
         SCHEMA_VERSION => {
-            verify(&transaction)?;
+            verify_full(&transaction)?;
             transaction.commit()?;
             Ok(())
         }
@@ -272,7 +304,7 @@ fn initialize_connection(connection: &mut Connection) -> Result<(), HostCatalogE
                 [SCHEMA_VERSION],
             )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            verify(&transaction)?;
+            verify_full(&transaction)?;
             transaction.commit()?;
             crate::host::automations::report_removed(purged);
             Ok(())
@@ -302,7 +334,7 @@ fn initialize_connection(connection: &mut Connection) -> Result<(), HostCatalogE
                 [SCHEMA_VERSION],
             )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            verify(&transaction)?;
+            verify_full(&transaction)?;
             transaction.commit()?;
             Ok(())
         }
@@ -312,7 +344,9 @@ fn initialize_connection(connection: &mut Connection) -> Result<(), HostCatalogE
     }
 }
 
-fn verify(connection: &Connection) -> Result<(), HostCatalogError> {
+/// Lightweight steady-state check run on every catalog open: validates that the
+/// catalog is at [`SCHEMA_VERSION`] without scanning every table on each call.
+fn verify_schema_version(connection: &Connection) -> Result<(), HostCatalogError> {
     let version =
         connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
     let metadata = connection
@@ -327,6 +361,12 @@ fn verify(connection: &Connection) -> Result<(), HostCatalogError> {
             "metadata is missing or incompatible".to_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Full structural verification run on startup, migrations, and cutover.
+fn verify_full(connection: &Connection) -> Result<(), HostCatalogError> {
+    verify_schema_version(connection)?;
     crate::plugins::activation::schema::verify_owners(connection)?;
     let violation = connection
         .query_row("PRAGMA foreign_key_check", [], |row| {
@@ -343,9 +383,27 @@ fn verify(connection: &Connection) -> Result<(), HostCatalogError> {
 
 #[cfg(unix)]
 fn restrict_database_permissions(path: &Path) -> Result<(), HostCatalogError> {
+    restrict_file_mode(path, false)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        restrict_file_mode(Path::new(&sidecar), true)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_file_mode(path: &Path, optional: bool) -> Result<(), HostCatalogError> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let metadata = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if (metadata.permissions().mode() & 0o777) != 0o600 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }
 

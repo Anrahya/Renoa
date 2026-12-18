@@ -39,8 +39,7 @@ use super::{
 };
 
 use crate::{
-    AutomationRun, AutomationSpec, LocalHost, LocalHostError, RunStatus, host::catalog,
-    plugins::PluginError,
+    AutomationRun, AutomationSpec, LocalHost, LocalHostError, RunStatus, plugins::PluginError,
 };
 pub(crate) use reminders::{Delivery, Reminder};
 
@@ -93,6 +92,10 @@ impl TriggerContext {
 pub(crate) struct Prepared(Result<reminders::Prepared, PluginError>);
 
 impl Prepared {
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        self.0.as_ref().is_ok_and(reminders::Prepared::has_settled)
+    }
+
     fn reminders(&self) -> Result<&reminders::Prepared, PluginError> {
         self.0.as_ref().map_err(|error| {
             PluginError::Unavailable(format!("the reminders could not be prepared: {error}"))
@@ -100,15 +103,24 @@ impl Prepared {
     }
 }
 
-/// Prepares, from the catalog at `path` as of `now_ms`, what the next
-/// convergence and admission read outside it. A failure is kept: the
+/// Whether [`wanted`] is inspecting read-only for idle drift or applying
+/// inside `reconcile`'s write transaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WantedMode {
+    Inspect,
+    Apply,
+}
+
+/// Prepares, from an already-open catalog connection as of `now_ms`, what the
+/// next convergence and admission read outside it. A failure is kept: the
 /// reminders are not converged and no reminder is admitted with it.
-pub(crate) fn prepare(path: &Path, context: &TriggerContext, now_ms: i64) -> Prepared {
-    let read = || {
-        let db = catalog::open_verified(path)?;
-        reminders::prepare(&db, &context.data_directory, &context.agendas, now_ms)
-    };
-    Prepared(read())
+pub(crate) fn prepare(db: &Connection, context: &TriggerContext, now_ms: i64) -> Prepared {
+    Prepared(reminders::prepare(
+        db,
+        &context.data_directory,
+        &context.agendas,
+        now_ms,
+    ))
 }
 
 /// One trigger a plugin keeps: the automation it is, what it should be, and,
@@ -123,13 +135,27 @@ pub(crate) fn initialize(transaction: &rusqlite::Transaction<'_>) -> rusqlite::R
     transaction.execute_batch(&triggers_table())
 }
 
+/// Applies pending catalog state transitions prepared for `plugin` inside
+/// `reconcile`'s write transaction before computing [`wanted`].
+pub(crate) fn settle(
+    plugin: HostPluginId,
+    tx: &rusqlite::Transaction<'_>,
+    prepared: &Prepared,
+) -> Result<(), PluginError> {
+    if plugin == HostPluginId::Memory {
+        reminders::settle(tx, prepared.reminders()?)?;
+    }
+    Ok(())
+}
+
 /// The triggers `plugin` keeps as of `now_ms`, from the catalog and what
-/// was `prepared`; every other one it owns is disabled.
+/// was `prepared`; every other one it owns is disabled. Strictly read-only.
 pub(crate) fn wanted(
     plugin: HostPluginId,
     db: &Connection,
     prepared: &Prepared,
     now_ms: i64,
+    mode: WantedMode,
 ) -> Result<Vec<Wanted>, PluginError> {
     match plugin {
         HostPluginId::Memory => {
@@ -154,7 +180,7 @@ pub(crate) fn wanted(
                 }))
                 .collect())
         }
-        HostPluginId::Owner => Ok(heartbeat::wanted(db, now_ms)?
+        HostPluginId::Owner => Ok(heartbeat::wanted(db, now_ms, mode == WantedMode::Apply)?
             .into_iter()
             .map(|(id, spec)| Wanted {
                 id,

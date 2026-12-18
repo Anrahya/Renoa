@@ -107,7 +107,7 @@ async fn app_bare(
             "No live app is registered at this address.",
         );
     }
-    match state.apps.exists(&name) {
+    match state.apps.exists(&name).await {
         Ok(true) => {
             let location = match uri.query() {
                 Some(q) => format!("/apps/{name}/?{q}"),

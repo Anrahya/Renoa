@@ -9,13 +9,13 @@ use std::{collections::BTreeMap, path::Path};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 
 use super::{
-    HostCatalogError, SCHEMA_VERSION, agents,
+    HostCatalogError, SCHEMA_VERSION, agents, enable_wal,
     migrations::{
         MIGRATE_V1_TO_V2, MIGRATE_V2_TO_V3, MIGRATE_V3_TO_V4, MIGRATE_V4_TO_V5, MIGRATE_V5_TO_V6,
         MIGRATE_V6_TO_V7, MIGRATE_V7_TO_V8, MIGRATE_V8_TO_V9, MIGRATE_V9_TO_V10,
         MIGRATE_V10_TO_V11, MIGRATE_V11_TO_V12, MIGRATE_V12_TO_V13,
     },
-    open, verify,
+    open, restrict_database_permissions, verify_full,
 };
 
 /// Applies the canonical agent cutover to one existing Host catalog.
@@ -32,7 +32,10 @@ use super::{
 #[cfg(test)]
 pub(crate) fn cutover(path: &Path) -> Result<(), HostCatalogError> {
     let mut connection = open(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    migrate(&mut connection, None).map(|_| ())
+    migrate(&mut connection, None)?;
+    enable_wal(&connection)?;
+    restrict_database_permissions(path)?;
+    Ok(())
 }
 
 /// Applies the schema cutover and removes every named agent-owned row in the
@@ -42,7 +45,10 @@ pub(crate) fn cutover_and_clear(
     agent_owned_tables: &[&str],
 ) -> Result<BTreeMap<String, u64>, HostCatalogError> {
     let mut connection = open(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    migrate(&mut connection, Some(agent_owned_tables)).map(Option::unwrap_or_default)
+    let removed = migrate(&mut connection, Some(agent_owned_tables))?.unwrap_or_default();
+    enable_wal(&connection)?;
+    restrict_database_permissions(path)?;
+    Ok(removed)
 }
 
 fn migrate(
@@ -143,7 +149,7 @@ fn migrate(
     let removed = clear_tables
         .map(|tables| clear_agent_rows(&transaction, tables))
         .transpose()?;
-    verify(&transaction)?;
+    verify_full(&transaction)?;
     #[cfg(test)]
     fail_before_commit_if_armed()?;
     transaction.commit()?;

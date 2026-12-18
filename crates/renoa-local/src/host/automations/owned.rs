@@ -5,7 +5,7 @@
 //! the plugin's switch or the notebook zone, takes effect before the next
 //! admission without a hook in each place that changes it.
 
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction, params};
 use uuid::Uuid;
 
 use super::{AutomationError, AutomationRecord, retention, runs, store};
@@ -13,9 +13,94 @@ use crate::{
     AutomationSpec,
     plugins::host::{
         HostPluginId,
-        triggers::{self, Prepared, Reminder},
+        triggers::{self, HOST_RUN, Prepared, Reminder, WantedMode},
     },
 };
+
+pub(super) fn pending_predicate() -> String {
+    format!("output IS NULL AND NOT (?1 AND automation_id IN ({HOST_RUN}))")
+}
+
+pub(super) fn due_predicate() -> String {
+    format!(
+        "enabled=1 AND next_due_ms<=?1 \
+         AND NOT EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=host_automations.id) \
+         AND NOT EXISTS(SELECT 1 FROM host_automation_checks WHERE automation_id=host_automations.id) \
+         AND NOT (?2 AND id IN ({HOST_RUN}))"
+    )
+}
+
+/// Read-only idle fast path for [`runs::next`]: returns `true` only when there
+/// is no pending unfinished run, no ordinary enabled automation due at `now_ms`,
+/// and every plugin trigger already matches its wanted specification.
+///
+/// Any read/decode error during trigger drift inspection returns `false` so the
+/// write transaction runs its normal savepoint and logging path.
+pub(super) fn is_idle(
+    db: &Connection,
+    prepared: &Prepared,
+    now_ms: i64,
+    plugin_running: bool,
+) -> Result<bool, AutomationError> {
+    let pending_exists: bool = db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM host_automation_runs WHERE {})",
+            pending_predicate()
+        ),
+        [plugin_running],
+        |row| row.get(0),
+    )?;
+    if pending_exists {
+        return Ok(false);
+    }
+    let due_exists: bool = db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM host_automations WHERE {})",
+            due_predicate()
+        ),
+        params![now_ms, plugin_running],
+        |row| row.get(0),
+    )?;
+    if due_exists {
+        return Ok(false);
+    }
+    Ok(!needs_convergence(db, prepared, now_ms))
+}
+
+fn needs_convergence(db: &Connection, prepared: &Prepared, now_ms: i64) -> bool {
+    if prepared.has_pending_writes() {
+        return true;
+    }
+    let Ok(owned) = triggers::owned(db) else {
+        return true;
+    };
+    for plugin in HostPluginId::ALL {
+        let Ok(wanted) = triggers::wanted(plugin, db, prepared, now_ms, WantedMode::Inspect) else {
+            return true;
+        };
+        for (id, _) in owned
+            .iter()
+            .filter(|(id, owner)| *owner == plugin && !wanted.iter().any(|target| target.id == *id))
+        {
+            match store::stored(db, *id) {
+                Ok(Some(old)) if !old.spec.enabled => {}
+                _ => return true,
+            }
+            match triggers::delivers(db, *id) {
+                Ok(false) => {}
+                Ok(true) if matches!(retention::can_retire_trigger(db, *id), Ok(false)) => {}
+                _ => return true,
+            }
+        }
+        for triggers::Wanted { id, spec, .. } in wanted {
+            match store::stored(db, id) {
+                Ok(Some(old)) if old.spec == spec => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
 
 /// Converges the triggers as [`reconcile`] does, inside a savepoint: a
 /// trigger that cannot be converged keeps every stored trigger as it was and
@@ -63,8 +148,9 @@ fn reconcile(
     let owned = triggers::owned(tx).map_err(|error| plugin_error(&error))?;
     let mut removed = Vec::new();
     for plugin in HostPluginId::ALL {
-        let wanted =
-            triggers::wanted(plugin, tx, prepared, now_ms).map_err(|error| plugin_error(&error))?;
+        triggers::settle(plugin, tx, prepared).map_err(|error| plugin_error(&error))?;
+        let wanted = triggers::wanted(plugin, tx, prepared, now_ms, WantedMode::Apply)
+            .map_err(|error| plugin_error(&error))?;
         for (id, _) in owned
             .iter()
             .filter(|(id, owner)| *owner == plugin && !wanted.iter().any(|target| target.id == *id))

@@ -40,7 +40,7 @@ pub(crate) async fn serve(
         ),
     }
     // Nothing starts an app yet, so a directory no app names is left from a crash.
-    match apps.sweep_orphan_dirs() {
+    match apps.sweep_orphan_dirs().await {
         Ok(0) => {}
         Ok(removed) => log::event(
             "info",

@@ -149,6 +149,7 @@ pub(crate) fn idle_minutes(db: &Connection, agent: AgentId) -> Result<u16, Plugi
 pub(crate) fn wanted(
     db: &Connection,
     now_ms: i64,
+    emit_warnings: bool,
 ) -> Result<Vec<(Uuid, AutomationSpec)>, PluginError> {
     let agents = db
         .prepare("SELECT agent_id FROM host_agents ORDER BY agent_id")?
@@ -166,12 +167,14 @@ pub(crate) fn wanted(
             Ok(Some(spec)) => wanted.push((steady_id(agent), spec)),
             Ok(None) => continue,
             Err(PluginError::Invalid(error)) => {
-                renoa_telemetry::event(
-                    "renoa.host",
-                    "warn",
-                    "heartbeat_unschedulable",
-                    &serde_json::json!({ "agent_id": agent, "error": error }),
-                );
+                if emit_warnings {
+                    renoa_telemetry::event(
+                        "renoa.host",
+                        "warn",
+                        "heartbeat_unschedulable",
+                        &serde_json::json!({ "agent_id": agent, "error": error }),
+                    );
+                }
                 continue;
             }
             Err(error) => return Err(error),

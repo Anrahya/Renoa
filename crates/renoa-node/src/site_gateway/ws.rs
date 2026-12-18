@@ -93,7 +93,7 @@ pub(super) async fn forward_websocket(
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
 
-    let (port, fast_path) = match apps.running_port(name) {
+    let (port, fast_path) = match apps.running_port(name).await {
         Ok(Some(port)) => (port, true),
         Ok(None) => match apps.ensure_running(name).await {
             Ok(app) => (app.port, false),

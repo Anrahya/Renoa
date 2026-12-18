@@ -202,6 +202,44 @@ pub(super) fn purge_deleted(
     }))
 }
 
+enum RetireAction {
+    Defer,
+    Purge,
+    Remove,
+}
+
+fn retire_action(
+    db: &rusqlite::Connection,
+    automation: Uuid,
+) -> Result<RetireAction, AutomationError> {
+    let id = automation.to_string();
+    let (runs, deleted, conversation): (bool, bool, bool) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_automation_runs WHERE automation_id=?1),
+            EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=?1),
+            EXISTS(SELECT 1 FROM host_automation_conversation_deletions WHERE automation_id=?1)",
+        [&id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if runs || (deleted && conversation) {
+        Ok(RetireAction::Defer)
+    } else if !deleted {
+        Ok(RetireAction::Purge)
+    } else {
+        Ok(RetireAction::Remove)
+    }
+}
+
+/// Whether [`retire_trigger`] has retirement work to perform for `automation`.
+pub(super) fn can_retire_trigger(
+    db: &rusqlite::Connection,
+    automation: Uuid,
+) -> Result<bool, AutomationError> {
+    Ok(!matches!(
+        retire_action(db, automation)?,
+        RetireAction::Defer
+    ))
+}
+
 /// One step of retiring a plugin's trigger whose runs went to its agent, once
 /// its plugin no longer wants it: nothing while a run of it is kept, which
 /// lasts at most [`KEEP_RUNS_MS`]; then it is deleted and purged, which marks
@@ -213,36 +251,31 @@ pub(super) fn retire_trigger(
     automation: Uuid,
 ) -> Result<Option<Removed>, AutomationError> {
     let id = automation.to_string();
-    let (runs, deleted, conversation): (bool, bool, bool) = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM host_automation_runs WHERE automation_id=?1),
-            EXISTS(SELECT 1 FROM host_automation_deletions WHERE automation_id=?1),
-            EXISTS(SELECT 1 FROM host_automation_conversation_deletions WHERE automation_id=?1)",
-        [&id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    if runs || (deleted && conversation) {
-        return Ok(None);
+    match retire_action(tx, automation)? {
+        RetireAction::Defer => Ok(None),
+        RetireAction::Purge => {
+            tx.execute(
+                "INSERT INTO host_automation_deletions(automation_id) VALUES(?1)",
+                [&id],
+            )?;
+            purge_deleted(tx, automation)
+        }
+        RetireAction::Remove => {
+            tx.execute(
+                "DELETE FROM host_plugin_triggers WHERE automation_id=?1",
+                [&id],
+            )?;
+            tx.execute(
+                "DELETE FROM host_automation_deletions WHERE automation_id=?1",
+                [&id],
+            )?;
+            tx.execute("DELETE FROM host_automations WHERE id=?1", [&id])?;
+            Ok(Some(Removed {
+                name: "automation_trigger_removed",
+                fields: json!({ "automation_id": automation }),
+            }))
+        }
     }
-    if !deleted {
-        tx.execute(
-            "INSERT INTO host_automation_deletions(automation_id) VALUES(?1)",
-            [&id],
-        )?;
-        return purge_deleted(tx, automation);
-    }
-    tx.execute(
-        "DELETE FROM host_plugin_triggers WHERE automation_id=?1",
-        [&id],
-    )?;
-    tx.execute(
-        "DELETE FROM host_automation_deletions WHERE automation_id=?1",
-        [&id],
-    )?;
-    tx.execute("DELETE FROM host_automations WHERE id=?1", [&id])?;
-    Ok(Some(Removed {
-        name: "automation_trigger_removed",
-        fields: json!({ "automation_id": automation }),
-    }))
 }
 
 /// Purges every deleted automation with no run in flight. Schema 39 uses it

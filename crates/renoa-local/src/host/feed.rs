@@ -8,7 +8,10 @@
 //! state is one number, `seen_through`, that only rises, so every device and
 //! every retry agrees on it.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rusqlite::Transaction;
 use uuid::Uuid;
@@ -150,6 +153,7 @@ pub enum FeedError {
 #[derive(Clone)]
 pub struct HostFeed {
     database: PathBuf,
+    reader: Arc<catalog::CachedReader>,
 }
 
 impl HostFeed {
@@ -159,8 +163,12 @@ impl HostFeed {
     /// Returns a missing or incompatible catalog.
     pub fn open(root: &Path) -> Result<Self, FeedError> {
         let database = root.join(catalog::HOST_DATABASE);
-        catalog::open_verified(&database)?;
-        Ok(Self { database })
+        let reader = catalog::CachedReader::default();
+        reader.query(&database, |_| Ok::<_, HostCatalogError>(()))?;
+        Ok(Self {
+            database,
+            reader: Arc::new(reader),
+        })
     }
 
     /// One page of items, newest first: the newest [`FEED_PAGE`], or those
@@ -200,7 +208,8 @@ impl HostFeed {
     /// Returns catalog and stored-data failures.
     pub async fn owed_wakes(&self) -> Result<Vec<FeedWake>, FeedError> {
         let database = self.database.clone();
-        tokio::task::spawn_blocking(move || wakes::owed(&database)).await?
+        let reader = Arc::clone(&self.reader);
+        tokio::task::spawn_blocking(move || reader.query(&database, wakes::owed_on)).await?
     }
 
     /// Records that the coordinator acknowledged item `id`'s wake at

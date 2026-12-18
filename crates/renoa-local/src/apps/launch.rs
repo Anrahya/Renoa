@@ -14,10 +14,7 @@ use super::{
     AppError, AppState, Apps, LiveApp, StartSpec, health,
     health::StartupError,
     model::{LOG_FILE_NAME, SCRATCH_DIR_NAME},
-    store::{
-        AppRecord, insert_new_app, read_record, set_state_failed, set_state_running,
-        set_state_stopped, update_existing_on_start, used_ports,
-    },
+    store::{AppRecord, insert_new_app, set_state_running, update_existing_on_start, used_ports},
     supervisor::{self, StartUnitSpec, UnitStatus},
     unit_names,
 };
@@ -69,26 +66,37 @@ impl Apps {
             Ok(()) => {}
             Err(StartupError::TimedOut(reason)) => {
                 unit_cleanup.cleanup().await;
-                let _ = set_state_stopped(&self.database, &rec.app.name, now_ms()?);
+                let _ = self.set_state_stopped_async(&rec.app.name, now_ms()?).await;
                 return Err(AppError::StartupFailed { reason });
             }
             Err(StartupError::Failed(reason)) => {
                 unit_cleanup.cleanup().await;
-                let _ = set_state_failed(&self.database, &rec.app.name, &reason, now_ms()?);
+                let _ = self
+                    .set_state_failed_async(&rec.app.name, &reason, now_ms()?)
+                    .await;
                 return Err(AppError::StartupFailed { reason });
             }
         }
-        update_existing_on_start(
-            &self.database,
-            &rec.app.name,
-            &agent_str,
-            principal_str.as_deref(),
-            &spec.source_folder,
-            &spec.command,
-            now_ms()?,
-        )?;
+        let now = now_ms()?;
+        let app_name = rec.app.name.clone();
+        let source_folder = spec.source_folder.clone();
+        let command = spec.command.clone();
+        self.run_store(move |db| {
+            update_existing_on_start(
+                db,
+                &app_name,
+                &agent_str,
+                principal_str.as_deref(),
+                &source_folder,
+                &command,
+                now,
+            )
+        })
+        .await?;
+        self.mark_persisted_activity(&rec.app.name, now);
         unit_cleanup.disarm();
-        read_record(&self.database, &rec.app.name)?
+        self.read_record(&rec.app.name)
+            .await?
             .map(|r| r.app)
             .ok_or(AppError::NotFound)
     }
@@ -110,7 +118,8 @@ impl Apps {
         let scratch_dir = fs::canonicalize(&raw_scratch)?;
         let log_file = runtime_dir.join(LOG_FILE_NAME);
 
-        let port_reservation = health::allocate_port(&used_ports(&self.database)?, &spec.name)?;
+        let used = self.run_store(used_ports).await?;
+        let port_reservation = health::allocate_port(&used, &spec.name)?;
         let port = port_reservation.port();
         let mut unit_cleanup = supervisor::UnitCleanup::armed(&self.database, &spec.name);
         let unit_spec = StartUnitSpec {
@@ -144,11 +153,18 @@ impl Apps {
             updated_at_ms: now,
             last_active_ms: now,
         };
-        if let Err(err) = insert_new_app(&self.database, &record, principal_str.as_deref(), &app_id)
+        let insert_record = record.clone();
+        let insert_app_id = app_id.clone();
+        if let Err(err) = self
+            .run_store(move |db| {
+                insert_new_app(db, &insert_record, principal_str.as_deref(), &insert_app_id)
+            })
+            .await
         {
             unit_cleanup.cleanup().await;
             return Err(err);
         }
+        self.mark_persisted_activity(&record.name, now);
         unit_cleanup.disarm();
         cleanup.disarm();
         drop(port_reservation);
@@ -192,11 +208,12 @@ impl Apps {
         let scratch_dir = fs::canonicalize(&raw_scratch).map_err(|e| e.to_string())?;
         let log_file = stage_dir.join(LOG_FILE_NAME);
 
-        let port_reservation = health::allocate_port(
-            &used_ports(&self.database).map_err(|e| e.to_string())?,
-            &spec.name,
-        )
-        .map_err(|e| e.to_string())?;
+        let used = self
+            .run_store(used_ports)
+            .await
+            .map_err(|e| e.to_string())?;
+        let port_reservation =
+            health::allocate_port(&used, &spec.name).map_err(|e| e.to_string())?;
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_unit = unit_names::staging_unit_name(&self.database, &spec.name, seq);
         let mut unit_cleanup = supervisor::UnitCleanup::armed_unit(stage_unit.clone());
@@ -240,18 +257,25 @@ impl Apps {
             Ok(()) => {}
             Err(StartupError::TimedOut(reason)) => {
                 unit_cleanup.cleanup().await;
-                let _ = set_state_stopped(&self.database, &rec.app.name, now_ms()?);
+                let _ = self.set_state_stopped_async(&rec.app.name, now_ms()?).await;
                 return Err(AppError::StartupFailed { reason });
             }
             Err(StartupError::Failed(reason)) => {
                 unit_cleanup.cleanup().await;
-                let _ = set_state_failed(&self.database, &rec.app.name, &reason, now_ms()?);
+                let _ = self
+                    .set_state_failed_async(&rec.app.name, &reason, now_ms()?)
+                    .await;
                 return Err(AppError::StartupFailed { reason });
             }
         }
-        set_state_running(&self.database, &rec.app.name, now_ms()?)?;
+        let now = now_ms()?;
+        let app_name = rec.app.name.clone();
+        self.run_store(move |db| set_state_running(db, &app_name, now))
+            .await?;
+        self.mark_persisted_activity(&rec.app.name, now);
         unit_cleanup.disarm();
-        read_record(&self.database, &rec.app.name)?
+        self.read_record(&rec.app.name)
+            .await?
             .map(|r| r.app)
             .ok_or(AppError::NotFound)
     }
@@ -260,7 +284,7 @@ impl Apps {
         match self.launch_existing(rec).await {
             Ok(app) => Ok(app),
             Err(AppError::StartupFailed { reason }) => {
-                let latest = read_record(&self.database, &rec.app.name)?;
+                let latest = self.read_record(&rec.app.name).await?;
                 if latest
                     .as_ref()
                     .is_some_and(|r| r.app.state == AppState::Stopped)

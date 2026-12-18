@@ -132,6 +132,23 @@ pub(crate) enum Delivery {
     Later,
 }
 
+impl Prepared {
+    pub(crate) fn has_settled(&self) -> bool {
+        !self.settled.is_empty()
+    }
+}
+
+/// Marks the reminder outcomes `prepared` settled in the catalog.
+pub(crate) fn settle(
+    tx: &rusqlite::Transaction<'_>,
+    prepared: &Prepared,
+) -> Result<(), PluginError> {
+    for (automation, outcome) in &prepared.settled {
+        store::settle(tx, *automation, *outcome)?;
+    }
+    Ok(())
+}
+
 /// Reads and records in the notebooks what the next convergence and
 /// admission need, outside the catalog's write transaction.
 ///
@@ -147,10 +164,11 @@ pub(crate) fn prepare(
     notebook::prepare(db, data_directory, agendas, now_ms)
 }
 
-/// The reminders the main agent keeps as of `now_ms`, after marking what
-/// `prepared` settled, as the module describes. A person whose notebook
-/// cannot be read keeps the reminders they have; an item whose due time
-/// cannot be scheduled is logged and left out, so it holds up no other.
+/// The reminders the main agent keeps as of `now_ms`, as the module describes.
+/// This function is strictly read-only; callers apply `prepared` settlements
+/// separately via [`settle`] inside the convergence write transaction. A person
+/// whose notebook cannot be read keeps the reminders they have; an item whose
+/// due time cannot be scheduled is logged and left out, so it holds up no other.
 ///
 /// # Errors
 ///
@@ -161,9 +179,6 @@ pub(crate) fn wanted(
     prepared: &Prepared,
     now_ms: i64,
 ) -> Result<Vec<(Uuid, AutomationSpec, Reminder)>, PluginError> {
-    for (automation, outcome) in &prepared.settled {
-        store::settle(db, *automation, *outcome)?;
-    }
     let Some(agent) = driver(db)? else {
         return Ok(Vec::new());
     };
