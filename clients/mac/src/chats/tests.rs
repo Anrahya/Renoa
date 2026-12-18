@@ -1986,8 +1986,8 @@ fn dictation_prewarms_token_on_link_and_reuses_it_without_extra_rpc(cx: &mut Tes
             serde_json::json!({
                 "access_token": "ya29.prewarmed",
                 "project_id": "renoa-vertex",
-                "location": "global",
-                "model": "gemini-3.5-transcribe-live",
+                "location": "eu",
+                "model": "gemini-transcribe-live-1",
                 "ws_url": "http://invalid-scheme-stops-before-mic",
                 "expires_at_ms": far_future
             })

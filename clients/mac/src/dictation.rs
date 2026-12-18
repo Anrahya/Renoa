@@ -1,4 +1,4 @@
-//! Live streaming dictation over Vertex AI (`gemini-3.5-transcribe-live`) in `VERBATIM` mode.
+//! Live streaming dictation over Vertex AI (`gemini-transcribe-live-1`) in `VERBATIM` mode.
 //!
 //! Microphone capture opens immediately on start and buffers PCM chunks in a
 //! bounded queue while the Vertex WebSocket connects and completes setup in
@@ -12,7 +12,7 @@ pub(crate) use transcript::{append_committed, compose_text};
 
 use std::{collections::VecDeque, time::Duration};
 
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use serde::Deserialize;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -33,14 +33,19 @@ use tokio_tungstenite::{
 
 use audio::{MicStream, PcmChunk};
 use wire::{
-    StreamStep, encode_audio_end, encode_audio_frame, encode_setup_message, parse_incoming,
+    FinalizeTracker, encode_audio_end, encode_audio_frame, encode_setup_message, parse_incoming,
     wait_for_setup_complete,
 };
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounded flush wait when quiet audio was sent on an uncommitted first turn
+/// (covers EU RTT for soft whispers without hanging a full 3 s on pure silence).
+const QUIET_FIRST_TURN_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Cap on buffered WebSocket frames drained non-blockingly when Stop wins `select!`.
+const MAX_STOP_DRAIN_FRAMES: usize = 64;
 /// Cap on 100 ms PCM chunks buffered while Vertex connects (`100 * 100 ms = 10 s`, ~320 KiB).
 const MAX_PREBUFFER_CHUNKS: usize = 100;
 
@@ -251,7 +256,7 @@ async fn run_session_with_audio(
         return Ok(());
     }
 
-    let mut prebuffer: VecDeque<Vec<u8>> = VecDeque::with_capacity(32);
+    let mut prebuffer: VecDeque<PcmChunk> = VecDeque::with_capacity(32);
     let mut connect = Box::pin(connect_and_setup(request, setup_json));
     let mut audio_opt = Some(audio);
     let mut socket = loop {
@@ -287,7 +292,7 @@ async fn run_session_with_audio(
                         if prebuffer.len() >= MAX_PREBUFFER_CHUNKS {
                             prebuffer.pop_front();
                         }
-                        prebuffer.push_back(pcm.bytes);
+                        prebuffer.push_back(pcm);
                     }
                     Ok(None) => {
                         if let Some(mic) = audio_opt.take() {
@@ -309,10 +314,11 @@ async fn run_session_with_audio(
         }
     };
 
-    let mut saw_audio = false;
-    while let Some(bytes) = prebuffer.pop_front() {
-        saw_audio = true;
-        if let Err(error) = send_audio_chunk(&mut socket, &bytes).await {
+    let stopped_before_setup = audio_opt.is_none();
+    let mut tracker = FinalizeTracker::default();
+    while let Some(pcm) = prebuffer.pop_front() {
+        tracker.on_audio_chunk(pcm.level);
+        if let Err(error) = send_audio_chunk(&mut socket, &pcm.bytes).await {
             if let Some(mic) = audio_opt.take() {
                 mic.stop().await;
             }
@@ -331,7 +337,7 @@ async fn run_session_with_audio(
                 chunk = mic.next_chunk() => {
                     match chunk? {
                         Some(pcm) => {
-                            saw_audio = true;
+                            tracker.on_audio_chunk(pcm.level);
                             let _ = events.try_send(DictationEvent::Level(pcm.level));
                             send_audio_chunk(&mut socket, &pcm.bytes).await?;
                         }
@@ -342,20 +348,38 @@ async fn run_session_with_audio(
                     }
                 }
                 incoming = socket.next() => {
-                    if matches!(parse_incoming(incoming, events).await?, StreamStep::Closed) {
+                    let outcome = parse_incoming(incoming, events).await?;
+                    tracker.on_frame(outcome);
+                    if outcome.closed {
                         mic.stop().await;
                         return Ok(());
                     }
                 }
             }
         }
+        // Drain any already-buffered frames that arrived before Stop won the biased
+        // select so queued ACTIVITY_START / Interim / Committed events are never lost.
+        for _ in 0..MAX_STOP_DRAIN_FRAMES {
+            let Some(incoming) = socket.next().now_or_never() else {
+                break;
+            };
+            let outcome = parse_incoming(incoming, events).await?;
+            tracker.on_frame(outcome);
+            if outcome.closed {
+                return Ok(());
+            }
+        }
     }
 
-    if saw_audio {
+    if let Some(wait) = tracker.finalize_timeout(
+        stopped_before_setup,
+        FINALIZE_TIMEOUT,
+        QUIET_FIRST_TURN_TIMEOUT,
+    ) {
         if let Ok(end) = encode_audio_end() {
             let _ = timeout(SEND_TIMEOUT, socket.send(Message::Text(end.into()))).await;
         }
-        let deadline = Instant::now() + FINALIZE_TIMEOUT;
+        let deadline = Instant::now() + wait;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -364,10 +388,8 @@ async fn run_session_with_audio(
             let Ok(incoming) = timeout(remaining, socket.next()).await else {
                 break;
             };
-            if !matches!(
-                parse_incoming(incoming, events).await?,
-                StreamStep::Continue
-            ) {
+            let outcome = parse_incoming(incoming, events).await?;
+            if tracker.on_finalize_frame(outcome) {
                 break;
             }
         }

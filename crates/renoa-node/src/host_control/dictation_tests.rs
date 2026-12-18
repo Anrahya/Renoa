@@ -125,16 +125,15 @@ async fn mints_caches_rotates_and_serves_host_token_reply() {
     let json1: Value = serde_json::from_str(&reply1.body).expect("reply json");
     assert_eq!(json1["access_token"], "ya29.test-token-1");
     assert_eq!(json1["project_id"], "renoa-vertex");
-    assert_eq!(json1["location"], "global");
-    assert_eq!(json1["model"], "gemini-3.5-transcribe-live");
+    assert_eq!(json1["location"], "eu");
+    assert_eq!(json1["model"], "gemini-transcribe-live-1");
     assert!(
         json1["expires_at_ms"].as_u64().is_some_and(|exp| exp > 0),
         "token reply must include expires_at_ms for client-side caching"
     );
-    assert!(
-        json1["ws_url"]
-            .as_str()
-            .is_some_and(|url| url.starts_with("wss://"))
+    assert_eq!(
+        json1["ws_url"],
+        "wss://aiplatform.eu.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
     );
     assert!(
         json1.get("vocabulary").is_none(),

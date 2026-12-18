@@ -174,9 +174,9 @@ mod tests {
         DictationToken {
             access_token: "ya29.sample".to_owned(),
             project_id: "renoa-vertex".to_owned(),
-            location: "global".to_owned(),
-            model: "gemini-3.5-transcribe-live".to_owned(),
-            ws_url: "wss://aiplatform.googleapis.com/ws/test".to_owned(),
+            location: "eu".to_owned(),
+            model: "gemini-transcribe-live-1".to_owned(),
+            ws_url: "wss://aiplatform.eu.rep.googleapis.com/ws/test".to_owned(),
             expires_at_ms,
         }
     }

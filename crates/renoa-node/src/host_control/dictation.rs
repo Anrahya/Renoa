@@ -1,5 +1,5 @@
 //! Short-lived Vertex AI `OAuth2` access tokens minted on the Host for client-side
-//! live dictation (`gemini-3.5-transcribe-live`), keeping the GCP service account
+//! live dictation (`gemini-transcribe-live-1`), keeping the GCP service account
 //! key on the Host only.
 
 mod credentials;
@@ -22,9 +22,9 @@ use credentials::{key_digest, load_service_account, sign_service_account_jwt, va
 const SERVICE_ACCOUNT_FILE: &str = "vertex-service-account.json";
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
-const VERTEX_LOCATION: &str = "global";
-const VERTEX_MODEL: &str = "gemini-3.5-transcribe-live";
-const VERTEX_WS_URL: &str = "wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent";
+const VERTEX_LOCATION: &str = "eu";
+const VERTEX_MODEL: &str = "gemini-transcribe-live-1";
+const VERTEX_WS_URL: &str = "wss://aiplatform.eu.rep.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent";
 const TOKEN_LIFETIME_SECS: u64 = 3600;
 const REFRESH_MARGIN_MS: u64 = 5 * 60 * 1000;
 const TOKEN_HTTP_TIMEOUT: Duration = Duration::from_secs(10);

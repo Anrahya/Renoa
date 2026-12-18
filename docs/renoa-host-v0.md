@@ -650,9 +650,9 @@ An owner with no notebook reads `{"notes": [], "total": 0}`, and none is created
 from the owner-only `credentials/vertex-service-account.json` key on the Host,
 caching it in memory until five minutes before expiry, and returns
 `{access_token, project_id, location, model, ws_url, expires_at_ms}` so surfaces can
-stream live microphone audio directly to `gemini-3.5-transcribe-live` without
-holding the service-account key. It returns `404 dictation_unconfigured` when no
-service-account key is installed.
+stream live microphone audio directly to `gemini-transcribe-live-1` (over the Vertex
+`eu` multi-region endpoint) without holding the service-account key. It returns
+`404 dictation_unconfigured` when no service-account key is installed.
 
 `GET /v1/host/agents/{id}/apps` lists every Host connection with a complete catalog
 as `{apps}`, each `{connection, name, endpoint, on}`: the plugin that serves
