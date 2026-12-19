@@ -101,9 +101,9 @@ impl BrowserPairingToken {
     pub(crate) fn session_for(&self, nonce: &str) -> Option<BrowserSessionToken> {
         self.digest()?;
         secret_digest(b"renoa browser pairing nonce v1\0", nonce)?;
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.0.as_bytes());
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, self.0.as_bytes());
         let proof = format!("renoa paired browser session v1\0{nonce}");
-        let tag = ring::hmac::sign(&key, proof.as_bytes());
+        let tag = aws_lc_rs::hmac::sign(&key, proof.as_bytes());
         Some(BrowserSessionToken(encode_secret(tag.as_ref())))
     }
 }

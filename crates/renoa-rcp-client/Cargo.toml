@@ -20,7 +20,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-ring.workspace = true
+aws-lc-rs.workspace = true
 renoa-control = { path = "../renoa-control", version = "0.1.0" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

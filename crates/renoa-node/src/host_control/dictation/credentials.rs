@@ -6,13 +6,13 @@ use std::{
     path::Path,
 };
 
-use base64::{Engine as _, engine::general_purpose};
-use reqwest::Url;
-use ring::{
+use aws_lc_rs::{
     digest::{SHA256, digest},
     rand::SystemRandom,
     signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
+use base64::{Engine as _, engine::general_purpose};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use super::{TOKEN_LIFETIME_SECS, TokenError, VERTEX_SCOPE};
@@ -175,7 +175,7 @@ pub(super) fn sign_service_account_jwt(
             .map_err(|error| TokenError::Config(format!("cannot encode JWT claims: {error}")))?,
     );
     let signing_input = format!("{header}.{claims_b64}");
-    let mut signature = vec![0_u8; key.public().modulus_len()];
+    let mut signature = vec![0_u8; key.public_modulus_len()];
     let rng = SystemRandom::new();
     key.sign(
         &RSA_PKCS1_SHA256,

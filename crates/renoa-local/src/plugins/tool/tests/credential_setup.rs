@@ -4,12 +4,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use futures_util::{SinkExt as _, StreamExt as _};
 use renoa_agent::{AgentEvent, AgentEventSink, BoxFuture, ContentBlock, ToolCall, invoke_tool};
 use renoa_control::{Coordinator, PeerIdentity};
 use renoa_kernel::{CommandId, SessionId};
 use renoa_rcp_wire::{ClientMessage, DeviceCredentials, JSON_WS_VERSION, NodeId, ServerMessage};
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::net::TcpListener;

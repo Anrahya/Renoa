@@ -1,8 +1,8 @@
 //! The public key a signed-in app registers, and the proofs it signs with the
 //! private half. The private key never reaches the coordinator.
 
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use uuid::Uuid;
 
 use crate::ControlError;

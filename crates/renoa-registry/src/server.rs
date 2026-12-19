@@ -1,4 +1,8 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -18,7 +22,9 @@ use sha2::{Digest as _, Sha256};
 use tokio::{io::AsyncWriteExt as _, net::TcpListener};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
-use crate::store::{RegistryError, RegistryStore};
+use crate::store::{RegistryError, RegistryStore, VerifiedStagingFile};
+
+const STREAM_BUFFER_BYTES: usize = 64 * 1_024;
 
 #[derive(Clone)]
 pub struct Registry {
@@ -90,12 +96,7 @@ async fn package_exists(
 ) -> Result<StatusCode, ApiError> {
     let digest =
         Sha256Digest::parse(digest).map_err(|error| ApiError::invalid(error.to_string()))?;
-    blocking(move || {
-        let record = store.package(&digest)?;
-        store.verified_blob(&record)?;
-        Ok(())
-    })
-    .await?;
+    blocking(move || store.verify_package_exists(&digest)).await?;
     Ok(StatusCode::OK)
 }
 
@@ -105,26 +106,17 @@ async fn download(
 ) -> Result<Response, ApiError> {
     let digest =
         Sha256Digest::parse(digest).map_err(|error| ApiError::invalid(error.to_string()))?;
-    let record = blocking({
-        let store = Arc::clone(&store);
-        move || store.package(&digest)
-    })
-    .await?;
-    let path = blocking({
-        let store = Arc::clone(&store);
-        let record = record.clone();
-        move || store.verified_blob(&record)
-    })
-    .await?;
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(ApiError::internal)?;
+    let (record, file) = blocking(move || store.open_package_blob(&digest)).await?;
+    let file = tokio::fs::File::from_std(file);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, PACKAGE_MEDIA_TYPE)
         .header(header::CONTENT_LENGTH, record.archive_bytes())
         .header(ARCHIVE_DIGEST_HEADER, record.archive_digest().as_str())
-        .body(Body::from_stream(ReaderStream::new(file)))
+        .body(Body::from_stream(ReaderStream::with_capacity(
+            file,
+            STREAM_BUFFER_BYTES,
+        )))
         .map_err(ApiError::internal)
 }
 
@@ -139,45 +131,83 @@ async fn upload(
     require_media_type(&headers)?;
     let expected_bytes = content_length(&headers)?;
     let expected_archive = header_digest(&headers)?;
-    let staging = store.staging_path();
-    let Ok(received) =
-        tokio::time::timeout(Duration::from_mins(5), receive_archive(body, &staging)).await
+    let mut staging = StagingCleanup::new(store.staging_path());
+    let staging_path = staging.path().to_path_buf();
+    let Ok(received) = tokio::time::timeout(
+        Duration::from_mins(5),
+        receive_archive(body, staging_path, &expected_archive, expected_bytes),
+    )
+    .await
     else {
-        discard(&staging).await;
+        staging.discard_now().await;
         return Err(ApiError::timeout());
     };
-    let (observed_archive, observed_bytes) = match received {
-        Ok(received) => received,
+    let staged = match received {
+        Ok(staged) => {
+            // Ownership of the staging file transfers to `VerifiedStagingFile`,
+            // which deletes any unconsumed file on drop.
+            staging.disarm();
+            staged
+        }
         Err(error) => {
-            discard(&staging).await;
+            staging.discard_now().await;
             return Err(error);
         }
     };
-    if observed_bytes != expected_bytes || observed_archive != expected_archive {
-        discard(&staging).await;
-        return Err(ApiError::invalid(
-            "archive body differs from its declared length or digest",
-        ));
-    }
-    let result = blocking({
-        let store = Arc::clone(&store);
-        let staging = staging.clone();
-        move || store.publish(&staging, &package, &observed_archive, observed_bytes)
-    })
-    .await;
-    if result.is_err() {
-        discard(&staging).await;
-    }
-    result.map(Json)
+    blocking(move || store.publish(&package, staged))
+        .await
+        .map(Json)
 }
 
-async fn receive_archive(body: Body, path: &Path) -> Result<(Sha256Digest, u64), ApiError> {
-    let mut file = tokio::fs::OpenOptions::new()
+/// Removes an in-progress upload's staging file if `receive_archive` fails,
+/// times out, or is cancelled by a dropped HTTP request future.
+struct StagingCleanup {
+    path: Option<PathBuf>,
+}
+
+impl StagingCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    async fn discard_now(mut self) {
+        if let Some(path) = self.path.take() {
+            discard(&path).await;
+        }
+    }
+}
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Err(error) = RegistryStore::discard_staging(&path)
+        {
+            eprintln!("renoa-registry: staging cleanup on cancel failed: {error}");
+        }
+    }
+}
+
+async fn receive_archive(
+    body: Body,
+    path: PathBuf,
+    expected_digest: &Sha256Digest,
+    expected_bytes: u64,
+) -> Result<VerifiedStagingFile, ApiError> {
+    let file = tokio::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(path)
+        .open(&path)
         .await
         .map_err(ApiError::internal)?;
+    let mut writer = tokio::io::BufWriter::with_capacity(STREAM_BUFFER_BYTES, file);
     let mut stream = body.into_data_stream();
     let mut bytes = 0_u64;
     let mut hasher = Sha256::new();
@@ -191,17 +221,29 @@ async fn receive_archive(body: Body, path: &Path) -> Result<(Sha256Digest, u64),
                 "archive exceeds {MAX_PACKAGE_ARCHIVE_BYTES} bytes"
             )));
         }
+        if bytes > expected_bytes {
+            return Err(ApiError::invalid(
+                "archive body differs from its declared length or digest",
+            ));
+        }
         hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(ApiError::internal)?;
+        writer.write_all(&chunk).await.map_err(ApiError::internal)?;
     }
     if bytes == 0 {
         return Err(ApiError::invalid("archive body must not be empty"));
     }
+    let observed_digest = Sha256Digest::parse(hex(&hasher.finalize()))
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    if bytes != expected_bytes || &observed_digest != expected_digest {
+        return Err(ApiError::invalid(
+            "archive body differs from its declared length or digest",
+        ));
+    }
+    writer.flush().await.map_err(ApiError::internal)?;
+    let file = writer.into_inner();
     file.sync_all().await.map_err(ApiError::internal)?;
     drop(file);
-    let digest = Sha256Digest::parse(hex(&hasher.finalize()))
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    Ok((digest, bytes))
+    VerifiedStagingFile::from_verified_upload(path, observed_digest, bytes).map_err(ApiError::from)
 }
 
 fn require_media_type(headers: &HeaderMap) -> Result<(), ApiError> {
@@ -346,7 +388,11 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::Registry;
+    use axum::{body::Body, http::StatusCode};
+    use renoa_registry_protocol::Sha256Digest;
+    use sha2::{Digest as _, Sha256};
+
+    use super::{Registry, hex, receive_archive};
 
     #[test]
     fn registry_identity_survives_reopen() {
@@ -370,6 +416,53 @@ mod tests {
         assert_eq!(
             second.store.status().expect("second status").registry_id(),
             first_id
+        );
+    }
+
+    #[tokio::test]
+    async fn receive_archive_rejects_body_exceeding_declared_length() {
+        let directory = tempfile::tempdir().expect("temporary staging");
+        let staging = directory.path().join("upload-oversized.tar");
+        let chunks = vec![
+            Ok::<_, std::io::Error>(vec![b'x'; 64 * 1_024]),
+            Ok(vec![b'y'; 64 * 1_024]),
+            Ok(vec![b'z'; 64 * 1_024]),
+        ];
+        let mut full = Vec::with_capacity(192 * 1_024);
+        for byte in *b"xyz" {
+            full.extend(std::iter::repeat_n(byte, 64 * 1_024));
+        }
+        let expected_digest =
+            Sha256Digest::parse(hex(&Sha256::digest(&full))).expect("valid digest");
+
+        let Err(error) = receive_archive(
+            Body::from_stream(futures_util::stream::iter(chunks)),
+            staging.clone(),
+            &expected_digest,
+            4,
+        )
+        .await
+        else {
+            panic!("receive_archive must fail fast when body exceeds declared Content-Length");
+        };
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            std::fs::metadata(&staging).expect("staging file").len(),
+            0,
+            "receive_archive must reject oversized chunks before writing them"
+        );
+    }
+
+    #[test]
+    fn staging_cleanup_removes_file_when_dropped_without_disarm() {
+        let directory = tempfile::tempdir().expect("temporary staging");
+        let path = directory.path().join("upload-cancelled.tar");
+        std::fs::write(&path, b"partial upload").expect("write partial staging file");
+        let guard = super::StagingCleanup::new(path.clone());
+        drop(guard);
+        assert!(
+            !path.exists(),
+            "dropping StagingCleanup on cancelled upload must delete the staging file"
         );
     }
 }

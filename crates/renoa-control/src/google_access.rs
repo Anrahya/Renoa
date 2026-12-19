@@ -19,13 +19,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
+};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
-use ring::{
-    rand::SystemRandom,
-    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
 };
 use serde::Deserialize;
 use tokio::{sync::Mutex, time::Instant};
@@ -226,7 +226,7 @@ impl CredentialSource {
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
-        let mut signature = vec![0; account.key.public().modulus_len()];
+        let mut signature = vec![0; account.key.public_modulus_len()];
         account
             .key
             .sign(

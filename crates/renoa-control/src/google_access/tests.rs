@@ -5,9 +5,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use aws_lc_rs::signature::{
+    KeyPair as _, RSA_PKCS1_2048_8192_SHA256, RsaKeyPair, UnparsedPublicKey,
+};
 use axum::{Router, extract::State, http::StatusCode};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaKeyPair, UnparsedPublicKey};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use url::Url;
@@ -57,12 +59,15 @@ fn a_service_account_signs_an_assertion_the_token_endpoint_can_verify() {
     assert_eq!(parts.len(), 3);
     let public_key =
         RsaKeyPair::from_pkcs8(&pkcs8_der(TEST_KEY).expect("test key DER")).expect("test key");
-    UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key.public().as_ref())
-        .verify(
-            format!("{}.{}", parts[0], parts[1]).as_bytes(),
-            &URL_SAFE_NO_PAD.decode(parts[2]).expect("signature"),
-        )
-        .expect("the signature verifies with the service account's public key");
+    UnparsedPublicKey::new(
+        &RSA_PKCS1_2048_8192_SHA256,
+        public_key.public_key().as_ref(),
+    )
+    .verify(
+        format!("{}.{}", parts[0], parts[1]).as_bytes(),
+        &URL_SAFE_NO_PAD.decode(parts[2]).expect("signature"),
+    )
+    .expect("the signature verifies with the service account's public key");
     let decode = |part: &str| -> serde_json::Value {
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).expect("base64url")).expect("JSON")
     };

@@ -4,13 +4,12 @@ use std::{
     sync::Arc,
 };
 
-use thiserror::Error;
-
 pub(crate) mod agents;
 pub(crate) mod appearance;
 pub(crate) mod automations;
 pub(crate) mod catalog;
 pub(crate) mod definition;
+mod error;
 mod extensions;
 pub(crate) mod feed;
 pub(crate) mod history;
@@ -29,19 +28,21 @@ pub(crate) use sessions::ClaimedSession;
 mod shared_capabilities_tests;
 #[cfg(test)]
 mod skill_tests;
+#[cfg(test)]
+mod tests;
 
 use crate::{
-    LocalRuntimeError, LocalSessionError, LocalWorkspaceError, ModelBridgeError, ModelProvider,
-    ReasoningLevel,
+    ModelProvider, ReasoningLevel,
     code_mode::MontyEvaluator,
     mcp::{
         McpAuthorizationResolver, McpCatalogStore, McpCredentialResolver, McpHostError,
         resolve_adapter,
     },
     plugins::{OfficialRegistry, PLUGIN_STORE_DIRECTORY, PluginError, PluginManager},
-    skills::{SkillError, SkillStore, default_global_source, store_path},
-    trace::TraceError,
+    skills::{SkillStore, default_global_source, store_path},
 };
+
+pub use error::LocalHostError;
 
 pub(crate) use models::{
     discover_models_for, initial_reasoning, refresh_models_for, require_model,
@@ -203,72 +204,6 @@ impl LocalModelConfiguration {
     pub const fn with_initial_reasoning(mut self, reasoning: ReasoningLevel) -> Self {
         self.initial_reasoning = Some(reasoning);
         self
-    }
-}
-
-/// Failure while composing, storing, or running a local Agent instance.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum LocalHostError {
-    #[error("invalid local Host request: {0}")]
-    InvalidRequest(String),
-    #[error("invalid local Host configuration: {0}")]
-    Configuration(String),
-    #[error("local Host session storage failed: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("local Host session metadata is invalid: {0}")]
-    Metadata(#[from] serde_json::Error),
-    #[error(transparent)]
-    Workspace(#[from] LocalWorkspaceError),
-    #[error(transparent)]
-    Runtime(#[from] LocalRuntimeError),
-    #[error(transparent)]
-    Model(#[from] ModelBridgeError),
-    #[error(transparent)]
-    Session(#[from] LocalSessionError),
-    #[error(transparent)]
-    TurnObservation(#[from] crate::TurnObservationError),
-    #[error(transparent)]
-    Mcp(#[from] McpHostError),
-    #[error(transparent)]
-    Skill(#[from] SkillError),
-    #[error(transparent)]
-    Plugin(#[from] PluginError),
-    #[error(transparent)]
-    HostCatalog(#[from] catalog::HostCatalogError),
-    #[error("local Host background storage task failed: {0}")]
-    Background(#[from] tokio::task::JoinError),
-    #[error("local Host session state lock was poisoned")]
-    StatePoisoned,
-    #[error(
-        "a memory pass in this conversation did not stop in time; nothing was run, so send it again"
-    )]
-    PassStillRunning,
-    #[error("another request is still opening this session; nothing was run, so send it again")]
-    SessionStillOpening,
-    #[error("agent {0} is already bound to different creation fields")]
-    AgentConflict(renoa_kernel::AgentId),
-    #[error("agent {0} is not registered with this Host")]
-    AgentNotFound(renoa_kernel::AgentId),
-    #[error("agent mutation cancelled before commit")]
-    AgentCancelled,
-    #[error(transparent)]
-    Definition(#[from] crate::AgentDefinitionError),
-    #[error(transparent)]
-    Automation(#[from] automations::AutomationError),
-    #[error("local Host trace failed: {0}")]
-    Trace(String),
-    #[error("session creation failed: {source}; staging cleanup also failed: {cleanup}")]
-    SessionCreationCleanup {
-        #[source]
-        source: Box<LocalHostError>,
-        cleanup: std::io::Error,
-    },
-}
-
-impl From<TraceError> for LocalHostError {
-    fn from(error: TraceError) -> Self {
-        Self::Trace(error.to_string())
     }
 }
 
@@ -464,93 +399,4 @@ fn unusable_session_root(path: &Path) -> LocalHostError {
         "Host {SESSIONS_DIRECTORY} root `{}` must be the plain `{SESSIONS_DIRECTORY}` directory under the canonical data root, never a symbolic link or another file",
         path.display()
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{fs, path::Path};
-
-    use super::{HostInitialization, LocalHost, LocalHostError};
-    use crate::ModelProvider;
-
-    /// One Host data root whose `sessions` root is a symbolic link to a
-    /// directory in a separate tree, which is the escape this module must
-    /// refuse.
-    fn a_symlinked_sessions_root() -> (tempfile::TempDir, tempfile::TempDir) {
-        let directory = tempfile::tempdir().expect("fixture");
-        let elsewhere = tempfile::tempdir().expect("escape target");
-        let root = directory.path();
-        fs::write(root.join("model.mjs"), "// fixture\n").expect("model");
-        fs::write(root.join("auth.sqlite"), "").expect("auth boundary");
-        fs::create_dir(root.join("data")).expect("data root");
-        let link_target = elsewhere.path().join("linked-sessions");
-        fs::create_dir(&link_target).expect("link target");
-        std::os::unix::fs::symlink(&link_target, root.join("data/sessions"))
-            .expect("link sessions");
-        (directory, elsewhere)
-    }
-
-    fn assemble(root: &Path) -> Result<LocalHost, LocalHostError> {
-        LocalHost::assemble(HostInitialization {
-            data_directory: root.join("data"),
-            bridge: root.join("model.mjs"),
-            providers: vec![ModelProvider::Xai],
-            initial_provider: ModelProvider::Xai,
-            initial_model: "fixture".to_owned(),
-            initial_reasoning: None,
-            credential_store: root.join("auth.sqlite"),
-            mcp_adapter: None,
-            mcp_registry_adapter: None,
-            shared_plugin_registry: None,
-            global_skill_source: None,
-            oauth_relay: None,
-            code_mode: None,
-            site_origin: None,
-        })
-    }
-
-    /// A `sessions` root that is a symbolic link would make the configured
-    /// session root the link target, so assembly refuses it and creates nothing
-    /// through the link.
-    #[test]
-    fn a_symlinked_sessions_root_is_refused() {
-        let (directory, elsewhere) = a_symlinked_sessions_root();
-        let Err(error) = assemble(directory.path()) else {
-            panic!("a symlinked sessions root is refused");
-        };
-        assert!(
-            matches!(&error, LocalHostError::Configuration(message) if message.contains("symbolic link")),
-            "unexpected error: {error}"
-        );
-        assert!(
-            fs::read_dir(elsewhere.path().join("linked-sessions"))
-                .expect("link target")
-                .next()
-                .is_none(),
-            "assembly must not write through the link"
-        );
-        assert!(
-            !directory.path().join("data/state/host.sqlite3").exists(),
-            "a refused assembly must leave no catalog behind"
-        );
-    }
-
-    /// The document root of every created agent is the sessions root's parent,
-    /// so a `sessions` link that assembly accepted would publish documents
-    /// under the link target instead of refusing the Host.
-    #[tokio::test]
-    async fn a_symlinked_sessions_root_publishes_no_agent_documents_outside_the_data_root() {
-        let (directory, elsewhere) = a_symlinked_sessions_root();
-        let Err(error) = assemble(directory.path()) else {
-            panic!("a symlinked sessions root is refused before it can host an agent");
-        };
-        assert!(
-            error.to_string().contains("symbolic link"),
-            "unexpected error: {error}"
-        );
-        assert!(
-            !elsewhere.path().join("agents").exists(),
-            "no agent document root may exist outside the Host data root"
-        );
-    }
 }

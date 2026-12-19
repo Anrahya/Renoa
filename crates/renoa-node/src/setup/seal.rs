@@ -8,13 +8,13 @@
 //! itself and only on its device. `tests/setup-notice-vector.json` is the
 //! envelope's fixed vector for other clients.
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ring::{
+use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
     agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral},
     hkdf::{HKDF_SHA256, Salt},
     rand::{SecureRandom as _, SystemRandom},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use uuid::Uuid;
 
 /// Names the envelope wherever its bytes are bound: salt and associated data.
@@ -41,15 +41,15 @@ pub(crate) fn seal(
     info.extend_from_slice(recipient);
     let key = agree_ephemeral(
         ephemeral,
-        &UnparsedPublicKey::new(&ECDH_P256, recipient),
+        UnparsedPublicKey::new(&ECDH_P256, recipient),
+        Unsealable,
         |secret| {
             let info = [info.as_slice()];
             let prk = Salt::new(HKDF_SHA256, DOMAIN).extract(secret);
             let okm = prk.expand(&info, &AES_256_GCM).map_err(|_| Unsealable)?;
-            Ok::<_, Unsealable>(LessSafeKey::new(UnboundKey::from(okm)))
+            Ok(LessSafeKey::new(UnboundKey::from(okm)))
         },
-    )
-    .map_err(|_| Unsealable)??;
+    )?;
     let mut nonce = [0_u8; NONCE_LEN];
     random.fill(&mut nonce).map_err(|_| Unsealable)?;
     let mut sealed = plaintext.to_vec();

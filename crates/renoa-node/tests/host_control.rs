@@ -717,7 +717,7 @@ const APP_SOUL: &str = include_str!("../../renoa-local/prompts/app-v1/SOUL.md");
 async fn upload(f: &Fixture, bytes: &[u8]) -> Uuid {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    let sha256 = ring::digest::digest(&ring::digest::SHA256, bytes)
+    let sha256 = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
         .as_ref()
         .iter()
         .fold(String::new(), |mut hex, byte| {

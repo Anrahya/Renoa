@@ -1,5 +1,5 @@
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use renoa_credential_relay_protocol::CredentialRelayKind;
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 
 use super::state::CredentialSetupState;
@@ -141,8 +141,8 @@ fn digit(value: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
     use renoa_credential_relay_protocol::CredentialRelayKind;
-    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 
     use super::{aad, decode_array, decrypt_and_validate};
     use crate::mcp::credential_setup::state::CredentialSetupState;
