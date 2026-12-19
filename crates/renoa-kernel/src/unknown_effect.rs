@@ -95,50 +95,51 @@ impl Kernel {
         session_id: SessionId,
         operation_id: OperationId,
     ) -> Result<UnknownEffectState, KernelError> {
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(sqlite_error)?;
-        let (agent_id, active_operation_id) = transaction
-            .query_row(
-                "SELECT agent_id, active_operation_id FROM sessions WHERE session_id = ?1",
-                [session_id.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .optional()
-            .map_err(sqlite_error)?
-            .ok_or(KernelError::SessionNotFound(session_id))?;
-        let stored = load_operation(&transaction, session_id, operation_id)?
-            .ok_or(KernelError::NoUnknownEffect(operation_id))?;
-        let phase = stored.phase;
-        let state = match phase {
-            OperationPhase::OutcomeUnknown => load_pending_abandonment(
-                &transaction,
-                parse_agent_id(&agent_id)?,
-                session_id,
-                operation_id,
-                active_operation_id.as_deref(),
-                stored,
-            )?,
-            OperationPhase::Failed => load_prior_abandonment(
-                &transaction,
-                session_id,
-                operation_id,
-                active_operation_id.as_deref(),
-                stored,
-            )?,
-            OperationPhase::Queued
-            | OperationPhase::NeedDecision
-            | OperationPhase::EffectIntent
-            | OperationPhase::EffectDispatched
-            | OperationPhase::Waiting
-            | OperationPhase::Completed => {
-                return Err(KernelError::NoUnknownEffect(operation_id));
-            }
-            OperationPhase::Cancelled => return Err(KernelError::NoUnknownEffect(operation_id)),
-        };
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(state)
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(sqlite_error)?;
+            let (agent_id, active_operation_id) = transaction
+                .query_row(
+                    "SELECT agent_id, active_operation_id FROM sessions WHERE session_id = ?1",
+                    [session_id.to_string()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .map_err(sqlite_error)?
+                .ok_or(KernelError::SessionNotFound(session_id))?;
+            let stored = load_operation(&transaction, session_id, operation_id)?
+                .ok_or(KernelError::NoUnknownEffect(operation_id))?;
+            let phase = stored.phase;
+            let state = match phase {
+                OperationPhase::OutcomeUnknown => load_pending_abandonment(
+                    &transaction,
+                    parse_agent_id(&agent_id)?,
+                    session_id,
+                    operation_id,
+                    active_operation_id.as_deref(),
+                    stored,
+                )?,
+                OperationPhase::Failed => load_prior_abandonment(
+                    &transaction,
+                    session_id,
+                    operation_id,
+                    active_operation_id.as_deref(),
+                    stored,
+                )?,
+                OperationPhase::Queued
+                | OperationPhase::NeedDecision
+                | OperationPhase::EffectIntent
+                | OperationPhase::EffectDispatched
+                | OperationPhase::Waiting
+                | OperationPhase::Completed
+                | OperationPhase::Cancelled => {
+                    return Err(KernelError::NoUnknownEffect(operation_id));
+                }
+            };
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(state)
+        })
     }
 
     fn commit_unknown_effect_abandonment(
@@ -149,78 +150,79 @@ impl Kernel {
         expected_event_high_water: u64,
         abandonment: &UnknownEffectAbandonment,
     ) -> Result<OperationOutcome, KernelError> {
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        if cancellation_requested(&transaction, operation_id)? {
-            return Err(KernelError::CancellationPending(operation_id));
-        }
-        let event_high_water = transaction
-            .query_row(
-                "SELECT next_event_sequence FROM sessions
-                 WHERE session_id = ?1 AND active_operation_id = ?2",
-                params![session_id.to_string(), operation_id.to_string()],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(sqlite_error)?
-            .ok_or_else(|| {
-                KernelError::Corrupt(
-                    "unknown-effect operation no longer owns its session".to_owned(),
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            if cancellation_requested(&transaction, session_id, operation_id)? {
+                return Err(KernelError::CancellationPending(operation_id));
+            }
+            let event_high_water = transaction
+                .query_row(
+                    "SELECT next_event_sequence FROM sessions
+                     WHERE session_id = ?1 AND active_operation_id = ?2",
+                    params![session_id.to_string(), operation_id.to_string()],
+                    |row| row.get::<_, i64>(0),
                 )
-            })?;
-        let event_high_water = from_sql_integer(event_high_water, "event high-water mark")?;
-        if event_high_water != expected_event_high_water {
-            return Err(KernelError::Corrupt(
-                "semantic history changed during unknown-effect abandonment".to_owned(),
-            ));
-        }
-        require_unknown_batch_unchanged(
-            &transaction,
-            session_id,
-            operation_id,
-            expected_transition,
-        )?;
+                .optional()
+                .map_err(sqlite_error)?
+                .ok_or_else(|| {
+                    KernelError::Corrupt(
+                        "unknown-effect operation no longer owns its session".to_owned(),
+                    )
+                })?;
+            let event_high_water = from_sql_integer(event_high_water, "event high-water mark")?;
+            if event_high_water != expected_event_high_water {
+                return Err(KernelError::Corrupt(
+                    "semantic history changed during unknown-effect abandonment".to_owned(),
+                ));
+            }
+            require_unknown_batch_unchanged(
+                &transaction,
+                session_id,
+                operation_id,
+                expected_transition,
+            )?;
 
-        append_events(&transaction, session_id, operation_id, &abandonment.events)?;
-        let outcome = abandoned_outcome();
-        let changed = transaction
-            .execute(
-                "UPDATE operations
-                 SET phase = 'failed', checkpoint_json = ?4,
-                     current_effect_batch_id = NULL, input_effect_batch_id = NULL,
-                     outcome_json = ?5, transition_version = transition_version + 1
-                 WHERE session_id = ?1 AND operation_id = ?2
-                   AND phase = 'outcome_unknown' AND transition_version = ?3",
-                params![
-                    session_id.to_string(),
-                    operation_id.to_string(),
-                    expected_transition,
-                    serde_json::to_string(&abandonment.checkpoint).map_err(json_error)?,
-                    serde_json::to_string(&outcome).map_err(json_error)?,
-                ],
-            )
-            .map_err(sqlite_error)?;
-        if changed != 1 {
-            return Err(KernelError::Corrupt(
-                "unknown-effect abandonment compare-and-set failed".to_owned(),
-            ));
-        }
-        let changed = transaction
-            .execute(
-                "UPDATE sessions SET active_operation_id = NULL
-                 WHERE session_id = ?1 AND active_operation_id = ?2",
-                params![session_id.to_string(), operation_id.to_string()],
-            )
-            .map_err(sqlite_error)?;
-        if changed != 1 {
-            return Err(KernelError::Corrupt(
-                "abandoned operation did not own its session".to_owned(),
-            ));
-        }
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(outcome)
+            append_events(&transaction, session_id, operation_id, &abandonment.events)?;
+            let outcome = abandoned_outcome();
+            let changed = transaction
+                .execute(
+                    "UPDATE operations
+                     SET phase = 'failed', checkpoint_json = ?4,
+                         current_effect_batch_id = NULL, input_effect_batch_id = NULL,
+                         outcome_json = ?5, transition_version = transition_version + 1
+                     WHERE session_id = ?1 AND operation_id = ?2
+                       AND phase = 'outcome_unknown' AND transition_version = ?3",
+                    params![
+                        session_id.to_string(),
+                        operation_id.to_string(),
+                        expected_transition,
+                        serde_json::to_string(&abandonment.checkpoint).map_err(json_error)?,
+                        serde_json::to_string(&outcome).map_err(json_error)?,
+                    ],
+                )
+                .map_err(sqlite_error)?;
+            if changed != 1 {
+                return Err(KernelError::Corrupt(
+                    "unknown-effect abandonment compare-and-set failed".to_owned(),
+                ));
+            }
+            let changed = transaction
+                .execute(
+                    "UPDATE sessions SET active_operation_id = NULL
+                     WHERE session_id = ?1 AND active_operation_id = ?2",
+                    params![session_id.to_string(), operation_id.to_string()],
+                )
+                .map_err(sqlite_error)?;
+            if changed != 1 {
+                return Err(KernelError::Corrupt(
+                    "abandoned operation did not own its session".to_owned(),
+                ));
+            }
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(outcome)
+        })
     }
 }
 

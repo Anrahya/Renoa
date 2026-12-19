@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     fs,
     io::Write as _,
     net::{TcpListener, TcpStream},
@@ -10,7 +9,7 @@ use std::{
 };
 
 use renoa_agent::{ContentBlock, Message, StopReason};
-use renoa_kernel::{EffectOutcome, EffectRecovery, Kernel, SessionId};
+use renoa_kernel::{EffectRecovery, Kernel, SessionId};
 use renoa_local::{
     AgentCreateRequest, AgentCreationOrigin, AgentCreator, AgentPresetId, LocalTurnOutcome,
 };
@@ -232,26 +231,19 @@ fn assert_code_mode_effects(data: &Path, session_uuid: Uuid) {
     let effects = &waves[0].effects;
     assert_eq!(effects.len(), 2);
     assert_ne!(effects[0].effect_id, effects[1].effect_id);
-    // The finished turn keeps no copy of the calls' requests; the MCP server
-    // saw their arguments (see `assert_mcp_traffic`), and each outcome still
-    // shows which call it answered.
-    let mut outcomes = BTreeSet::new();
+    // The finished turn releases both the calls' requests and settled
+    // outcomes; the MCP server saw their arguments (`assert_mcp_traffic`), and
+    // Python returned both results into the durable tool message
+    // (`assert_outer_code_mode_result`).
     for effect in effects {
         assert_eq!(effect.binding, "renoa.agent.tool/tool_execute");
         assert_eq!(effect.binding_revision, *revision);
         assert_eq!(effect.recovery, EffectRecovery::NeverReplay);
+        assert_eq!(effect.status, renoa_kernel::EffectStatus::Settled);
         assert_eq!(effect.dispatch_count, 1);
         assert_eq!(effect.request, None);
-        let Some(EffectOutcome::Success(value)) = &effect.outcome else {
-            panic!("nested MCP effect did not settle")
-        };
-        assert_eq!(value["name"], "tool_execute");
-        outcomes.insert((
-            value.to_string().contains("echo: hello"),
-            value["is_error"].as_bool().expect("MCP error flag"),
-        ));
+        assert_eq!(effect.outcome, None);
     }
-    assert_eq!(outcomes, BTreeSet::from([(false, true), (true, false)]));
 }
 
 fn serve_code_mode_mcp(listener: &TcpListener) -> (Vec<String>, Vec<String>) {

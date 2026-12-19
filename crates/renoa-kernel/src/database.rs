@@ -5,6 +5,7 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     path::PathBuf,
+    sync::Mutex,
 };
 
 use rusqlite::Connection;
@@ -14,6 +15,12 @@ use crate::{KernelError, StoreError, StoreErrorKind, schema::open_connection};
 pub(crate) struct DatabaseLease {
     #[cfg(unix)]
     path: PathBuf,
+    /// Reusable connection for the lifetime of this kernel lease.
+    ///
+    /// Declared BEFORE `owner_lock` and `database_file` so Rust's declaration-
+    /// order drop closes and checkpoints SQLite before releasing the OS lock.
+    #[cfg(unix)]
+    connection: Mutex<Option<Connection>>,
     #[cfg(unix)]
     database_file: File,
     #[cfg(unix)]
@@ -54,6 +61,7 @@ impl DatabaseLease {
 
         let lease = Self {
             path,
+            connection: Mutex::new(None),
             database_file,
             lock_path,
             owner_lock,
@@ -68,15 +76,42 @@ impl DatabaseLease {
     }
 
     #[cfg(unix)]
-    pub(crate) fn connection(&self) -> Result<Connection, KernelError> {
+    pub(crate) fn with_connection<T>(
+        &self,
+        op: impl FnOnce(&mut Connection) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        let mut guard = match self.connection.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                // Discard any connection left behind by an unwinding caller
+                // and clear poison so subsequent healthy calls keep pooling.
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                self.connection.clear_poison();
+                guard
+            }
+        };
+        let existing = guard.take();
         self.validate_identity()?;
-        let connection = open_connection(&self.path)?;
-        self.validate_identity()?;
-        Ok(connection)
+        let mut connection = if let Some(connection) = existing {
+            connection
+        } else {
+            let connection = open_connection(&self.path)?;
+            self.validate_identity()?;
+            connection
+        };
+        let result = op(&mut connection);
+        if result.is_ok() && connection.is_autocommit() {
+            *guard = Some(connection);
+        }
+        result
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn connection(&self) -> Result<Connection, KernelError> {
+    pub(crate) fn with_connection<T>(
+        &self,
+        _op: impl FnOnce(&mut Connection) -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
         Err(unsupported_platform())
     }
 

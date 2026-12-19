@@ -1,39 +1,42 @@
-use renoa_agent::TokenUsage;
-use renoa_kernel::{EffectOutcome, SessionSnapshot};
+use renoa_agent::{Message, TokenUsage};
+use renoa_kernel::SemanticEvent;
+use serde::Deserialize as _;
 
-use crate::{
-    configuration::{COMPACTION_EFFECT_BINDING, MODEL_EFFECT_BINDING},
-    format::ModelEffectOutput,
-};
+use crate::format::{CONTEXT_CHECKPOINT_EVENT_KIND, MESSAGE_EVENT_KIND, context_checkpoint_usage};
 
-/// Totals recorded model responses, including summary attempts. Unknown outcomes,
-/// missing provider accounting or arithmetic overflow make the total unknown.
+/// Adds two token usage totals with overflow protection.
+pub(crate) fn add_usage(left: TokenUsage, right: TokenUsage) -> Option<TokenUsage> {
+    Some(TokenUsage {
+        input: left.input.checked_add(right.input)?,
+        output: left.output.checked_add(right.output)?,
+        cache_read: left.cache_read.checked_add(right.cache_read)?,
+        cache_write: left.cache_write.checked_add(right.cache_write)?,
+    })
+}
+
+/// Totals token usage recorded in durable semantic events: assistant messages
+/// and activated context checkpoints (including their prior compaction retry
+/// attempts). Missing provider accounting on any assistant message or activated
+/// checkpoint, malformed event payloads, or arithmetic overflow make the total
+/// unknown (`None`).
 #[must_use]
-pub fn recorded_token_usage(snapshot: &SessionSnapshot) -> Option<TokenUsage> {
+pub fn recorded_token_usage(events: &[SemanticEvent]) -> Option<TokenUsage> {
     let mut total = TokenUsage::default();
     let mut observed = false;
-    for effect in snapshot
-        .operations
-        .iter()
-        .flat_map(|operation| &operation.effect_batches)
-        .flat_map(|batch| &batch.effects)
-        .filter(|effect| {
-            effect.binding == MODEL_EFFECT_BINDING || effect.binding == COMPACTION_EFFECT_BINDING
-        })
-    {
-        let Some(EffectOutcome::Success(value)) = &effect.outcome else {
-            return None;
-        };
-        let output: ModelEffectOutput = serde_json::from_value(value.clone()).ok()?;
-        let ModelEffectOutput::Completed { response } = output else {
+    for event in events {
+        let usage = if event.kind == MESSAGE_EVENT_KIND {
+            let message = Message::deserialize(&event.payload).ok()?;
+            match message {
+                Message::Assistant { usage, .. } => usage?,
+                Message::User { .. } | Message::Tool { .. } => continue,
+            }
+        } else if event.kind == CONTEXT_CHECKPOINT_EVENT_KIND {
+            context_checkpoint_usage(&event.payload).ok()??
+        } else {
             continue;
         };
-        let usage = response.usage?;
         observed = true;
-        total.input = total.input.checked_add(usage.input)?;
-        total.output = total.output.checked_add(usage.output)?;
-        total.cache_read = total.cache_read.checked_add(usage.cache_read)?;
-        total.cache_write = total.cache_write.checked_add(usage.cache_write)?;
+        total = add_usage(total, usage)?;
     }
     observed.then_some(total)
 }

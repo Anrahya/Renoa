@@ -28,12 +28,30 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), StoreError> 
                 UNIQUE(run_id, sequence)
             );
 
-            CREATE INDEX IF NOT EXISTS run_events_run_sequence
-                ON run_events(run_id, sequence);
+            DROP INDEX IF EXISTS run_events_run_sequence;
             ",
         )
         .map_err(sqlite_error)?;
+    enable_wal(connection)?;
     migrate_command_identity(connection)
+}
+
+fn enable_wal(connection: &Connection) -> Result<(), StoreError> {
+    let current: String = connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if current.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let switched: String = connection
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if !switched.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::new(format!(
+            "SQLite run store could not enable WAL journal mode (got `{switched}`)"
+        )));
+    }
+    Ok(())
 }
 
 fn migrate_command_identity(connection: &mut Connection) -> Result<(), StoreError> {

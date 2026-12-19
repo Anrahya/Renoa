@@ -143,11 +143,18 @@ impl CodeRun {
         format!("{}:{}:{}", self.run_id, self.wave, call_id)
     }
 
+    pub(crate) fn validate_budget(&self) -> Result<(), LoopError> {
+        if self.wave > MAX_CODE_WAVES || self.total_calls > MAX_CODE_CALLS_PER_RUN {
+            return Err(LoopError::new(
+                "Code Mode step identity or budget is invalid",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_step(&self, request: &CodeStepRequest) -> Result<(), LoopError> {
-        if request.run_id != self.run_id
-            || self.wave > MAX_CODE_WAVES
-            || self.total_calls > MAX_CODE_CALLS_PER_RUN
-        {
+        self.validate_budget()?;
+        if request.run_id != self.run_id {
             return Err(LoopError::new(
                 "Code Mode step identity or budget is invalid",
             ));

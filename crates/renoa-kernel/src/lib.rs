@@ -34,7 +34,7 @@ pub use events::{EventCursor, EventPage, SemanticEvent};
 pub use ids::{
     AgentId, CancellationId, CommandId, EffectBatchId, EffectId, EventId, OperationId, SessionId,
 };
-pub use inspection::CommandStanding;
+pub use inspection::{AdmittedOperation, CommandOperation, CommandStanding};
 pub use observation::{OperationObservation, SessionObservation, observe_session};
 pub use runtime::{
     Checkpoint, EffectAdapter, EffectBatchFacts, EffectBinding, EffectCompletion, EffectFact,
@@ -220,14 +220,22 @@ impl Kernel {
     /// Returns a typed ownership, compatibility, or storage failure.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KernelError> {
         let database = Arc::new(DatabaseLease::acquire(path.as_ref())?);
-        let mut connection = database.connection()?;
-        schema::initialize(&mut connection)?;
+        database.with_connection(schema::initialize)?;
         Ok(Self {
             database,
             running_sessions: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             crash_point: None,
         })
+    }
+
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            database: Arc::clone(&self.database),
+            running_sessions: Arc::clone(&self.running_sessions),
+            #[cfg(test)]
+            crash_point: self.crash_point,
+        }
     }
 
     #[cfg(test)]

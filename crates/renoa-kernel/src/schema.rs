@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{KernelError, StoreError, request_release, steering::STEER_REQUESTS};
 
-pub(crate) const SCHEMA_VERSION: u32 = 5;
+pub(crate) const SCHEMA_VERSION: u32 = 6;
 pub(crate) const OPERATION_STATE_VERSION: u32 = 1;
 
 const SCHEMA: &str = "CREATE TABLE agents (
@@ -98,9 +98,8 @@ const SCHEMA: &str = "CREATE TABLE agents (
             )
         ),
         dispatch_count INTEGER NOT NULL CHECK (dispatch_count >= 0),
-        outcome_json TEXT,
-        UNIQUE (batch_id, position),
-        CHECK ((status = 'settled') = (outcome_json IS NOT NULL))
+        outcome_json TEXT CHECK (outcome_json IS NULL OR status = 'settled'),
+        UNIQUE (batch_id, position)
      ) STRICT;
 
      CREATE TABLE cancellation_requests (
@@ -240,9 +239,8 @@ const MIGRATE_V2_TO_V3: &str = "ALTER TABLE effects RENAME TO effects_v2;
             )
         ),
         dispatch_count INTEGER NOT NULL CHECK (dispatch_count >= 0),
-        outcome_json TEXT,
-        UNIQUE (batch_id, position),
-        CHECK ((status = 'settled') = (outcome_json IS NOT NULL))
+        outcome_json TEXT CHECK (outcome_json IS NULL OR status = 'settled'),
+        UNIQUE (batch_id, position)
      ) STRICT;
 
      INSERT INTO effects (
@@ -266,7 +264,9 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), KernelError>
         });
     }
     if version == SCHEMA_VERSION {
-        return validate_current(connection);
+        validate_current(connection)?;
+        enable_wal(connection)?;
+        return Ok(());
     }
     if (1..SCHEMA_VERSION).contains(&version) {
         validate_database(connection)?;
@@ -279,8 +279,13 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), KernelError>
         if version <= 3 {
             request_release::migrate_v3_to_v4(connection)?;
         }
-        migrate_v4_to_v5(connection)?;
-        return validate_current(connection);
+        if version <= 4 {
+            migrate_v4_to_v5(connection)?;
+        }
+        request_release::migrate_v5_to_v6(connection)?;
+        validate_current(connection)?;
+        enable_wal(connection)?;
+        return Ok(());
     }
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -294,7 +299,27 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), KernelError>
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(sqlite_error)?;
     transaction.commit().map_err(sqlite_error)?;
-    validate_current(connection)
+    validate_current(connection)?;
+    enable_wal(connection)
+}
+
+fn enable_wal(connection: &Connection) -> Result<(), KernelError> {
+    let current: String = connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if current.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let switched: String = connection
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if !switched.eq_ignore_ascii_case("wal") {
+        return Err(KernelError::Store(StoreError::message(
+            crate::StoreErrorKind::Sqlite,
+            format!("kernel database could not enable WAL journal mode (got `{switched}`)"),
+        )));
+    }
+    Ok(())
 }
 
 /// Validates a current-schema database, including the release of finished
@@ -417,11 +442,16 @@ fn validate_foreign_keys(connection: &Connection) -> Result<(), KernelError> {
 }
 
 pub(crate) fn open_connection(path: &Path) -> Result<Connection, KernelError> {
-    let connection = Connection::open(path).map_err(sqlite_error)?;
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_error)?;
     connection
         .execute_batch(
             "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA busy_timeout = 5000;",
         )
@@ -466,7 +496,7 @@ mod tests {
         assert_eq!(pragma_text(&connection, "journal_mode"), "wal");
         assert_eq!(pragma_integer(&connection, "synchronous"), 2);
         assert_eq!(pragma_integer(&connection, "busy_timeout"), 5_000);
-        assert_eq!(pragma_integer(&connection, "user_version"), 5);
+        assert_eq!(pragma_integer(&connection, "user_version"), 6);
     }
 
     #[test]
@@ -544,8 +574,10 @@ mod tests {
             .execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  DROP TABLE steer_requests;
-                 DROP TRIGGER release_finished_effect_requests;
-                 DROP VIEW finished_effect_requests;
+                 DROP TRIGGER release_finished_effect_payloads;
+                 DROP VIEW finished_effect_payloads;
+                 DROP INDEX operations_unfinished;
+                 DROP INDEX operations_queued;
                  DROP TABLE effects;
                  DROP TABLE effect_batches;
                  CREATE TABLE operations_v1 (
@@ -619,7 +651,7 @@ mod tests {
         drop(migrated);
 
         let connection = open_connection(&database).expect("inspect migration");
-        assert_eq!(pragma_integer(&connection, "user_version"), 5);
+        assert_eq!(pragma_integer(&connection, "user_version"), 6);
         let cancellation_table: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_schema
@@ -700,8 +732,10 @@ mod tests {
             .execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  DROP TABLE steer_requests;
-                 DROP TRIGGER release_finished_effect_requests;
-                 DROP VIEW finished_effect_requests;
+                 DROP TRIGGER release_finished_effect_payloads;
+                 DROP VIEW finished_effect_payloads;
+                 DROP INDEX operations_unfinished;
+                 DROP INDEX operations_queued;
                  ALTER TABLE effects RENAME TO effects_v3;
                  CREATE TABLE effects_v2 (
                     effect_id TEXT PRIMARY KEY NOT NULL,

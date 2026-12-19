@@ -228,9 +228,18 @@ async fn a_live_unknown_safe_effect_is_replayed_through_the_same_effect_row() {
     let effect = &snapshot.operations[0].effect_batches[0].effects[0];
     assert_eq!(effect.status, EffectStatus::Settled);
     assert_eq!(effect.dispatch_count, 2);
+    assert_eq!(effect.request, None);
+    assert_eq!(effect.outcome, None);
+    let events = kernel
+        .events_after(session_id, EventCursor::START)
+        .expect("read semantic events")
+        .events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "effect_result");
     assert_eq!(
-        effect.outcome,
-        Some(EffectOutcome::Success(serde_json::json!({"result": "ok"})))
+        serde_json::from_value::<EffectOutcome>(events[0].payload.clone())
+            .expect("decode effect_result event"),
+        EffectOutcome::Success(serde_json::json!({"result": "ok"}))
     );
 }
 

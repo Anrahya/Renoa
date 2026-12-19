@@ -51,3 +51,37 @@ pub(super) fn require_effect_request_identity(
     }
     Ok(())
 }
+
+pub(super) fn require_effect_digest_identity(
+    effect: &SettledEffect,
+    binding: &str,
+    expected_digest: &str,
+) -> Result<(), LoopError> {
+    require_effect_request_digest_identity(
+        "settled",
+        &effect.binding,
+        &effect.request,
+        binding,
+        expected_digest,
+    )
+}
+
+pub(super) fn require_effect_request_digest_identity(
+    kind: &str,
+    actual_binding: &str,
+    actual_request: &serde_json::Value,
+    expected_binding: &str,
+    expected_digest: &str,
+) -> Result<(), LoopError> {
+    if actual_binding != expected_binding {
+        return Err(LoopError::new(format!(
+            "{kind} effect binding `{actual_binding}` differs from expected `{expected_binding}`"
+        )));
+    }
+    if crate::format::digest_json_value(actual_request) != expected_digest {
+        return Err(LoopError::new(format!(
+            "{kind} effect request differs from durable loop state"
+        )));
+    }
+    Ok(())
+}

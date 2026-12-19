@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use renoa_agent::{Message, ModelResponse, ToolSpec};
+use renoa_agent::{Message, ModelResponse, TokenUsage, ToolSpec};
 use renoa_kernel::{LoopError, NewEvent, SemanticEvent};
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,9 @@ use crate::{
 mod checkpoint;
 mod command;
 mod receipts;
-pub(crate) use checkpoint::{LoopPhase, checkpoint, decode_checkpoint};
+pub(crate) use checkpoint::{
+    CompactionUsage, LoopPhase, checkpoint, decode_checkpoint, digest_json_value, sha256_hex,
+};
 pub use command::AgentCommand;
 pub(crate) use command::{AgentCommandKind, Observation};
 
@@ -52,6 +54,14 @@ pub(crate) enum ModelEffectOutput {
 struct ContextCheckpointEvent {
     covered_through_sequence: u64,
     summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<TokenUsage>,
+}
+
+pub(crate) fn context_checkpoint_usage(
+    payload: &serde_json::Value,
+) -> Result<Option<TokenUsage>, serde_json::Error> {
+    Ok(ContextCheckpointEvent::deserialize(payload)?.usage)
 }
 
 pub(crate) fn message_event(message: Message) -> Result<NewEvent, LoopError> {
@@ -92,6 +102,7 @@ struct TurnContextEvent {
 pub(crate) fn context_checkpoint_event(
     covered_through_sequence: u64,
     summary: String,
+    usage: Option<TokenUsage>,
 ) -> Result<NewEvent, LoopError> {
     if summary.trim().is_empty() {
         return Err(LoopError::new(
@@ -101,6 +112,7 @@ pub(crate) fn context_checkpoint_event(
     serde_json::to_value(ContextCheckpointEvent {
         covered_through_sequence,
         summary,
+        usage,
     })
     .map(|payload| NewEvent::new(CONTEXT_CHECKPOINT_EVENT_KIND, payload))
     .map_err(|error| LoopError::new(format!("context checkpoint encoding failed: {error}")))

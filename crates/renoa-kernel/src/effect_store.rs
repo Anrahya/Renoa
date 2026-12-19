@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Checkpoint, EffectBatchId, EffectId, EffectInvocation, EffectOutcome, EffectRecovery,
-    EffectStatus, Kernel, KernelError, OperationId, RuntimeManifest,
+    EffectStatus, Kernel, KernelError, OperationId, RuntimeManifest, SessionId,
     admission::from_sql_integer,
     cancellation::cancellation_requested,
     operation_phase::OperationPhase,
@@ -14,7 +14,7 @@ use crate::{
 mod dispatch;
 mod projection;
 
-pub(crate) use projection::{load_effect_batch_facts, load_effect_batch_snapshots};
+pub(crate) use projection::{load_effect_batch_facts, load_session_effect_batches};
 
 pub(crate) struct PendingEffect {
     pub(crate) batch_id: EffectBatchId,
@@ -93,33 +93,34 @@ impl Kernel {
         outcome: &EffectOutcome,
     ) -> Result<bool, KernelError> {
         let outcome_json = serde_json::to_string(outcome).map_err(json_error)?;
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        require_dispatched_batch(&transaction, operation_id, batch_id, expected_transition)?;
-        let changed = transaction
-            .execute(
-                "UPDATE effects SET status = 'settled', outcome_json = ?3
-                 WHERE effect_id = ?1 AND batch_id = ?2
-                   AND status = 'dispatch_started'",
-                params![effect_id.to_string(), batch_id.to_string(), outcome_json],
-            )
-            .map_err(sqlite_error)?;
-        if changed != 1 {
-            return Err(KernelError::Corrupt(
-                "effect settlement compare-and-set failed".to_owned(),
-            ));
-        }
-        let finished = transition_batch_if_terminal(
-            &transaction,
-            operation_id,
-            batch_id,
-            expected_transition,
-        )?
-        .is_some();
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(finished)
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            require_dispatched_batch(&transaction, operation_id, batch_id, expected_transition)?;
+            let changed = transaction
+                .execute(
+                    "UPDATE effects SET status = 'settled', outcome_json = ?3
+                     WHERE effect_id = ?1 AND batch_id = ?2
+                       AND status = 'dispatch_started'",
+                    params![effect_id.to_string(), batch_id.to_string(), outcome_json],
+                )
+                .map_err(sqlite_error)?;
+            if changed != 1 {
+                return Err(KernelError::Corrupt(
+                    "effect settlement compare-and-set failed".to_owned(),
+                ));
+            }
+            let finished = transition_batch_if_terminal(
+                &transaction,
+                operation_id,
+                batch_id,
+                expected_transition,
+            )?
+            .is_some();
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(finished)
+        })
     }
 
     pub(crate) fn record_batch_effect_unknown(
@@ -129,58 +130,61 @@ impl Kernel {
         effect_id: EffectId,
         expected_transition: i64,
     ) -> Result<bool, KernelError> {
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        require_dispatched_batch(&transaction, operation_id, batch_id, expected_transition)?;
-        update_effect_status(
-            &transaction,
-            effect_id,
-            EffectStatus::DispatchStarted,
-            EffectStatus::OutcomeUnknown,
-        )?;
-        let finished = transition_batch_if_terminal(
-            &transaction,
-            operation_id,
-            batch_id,
-            expected_transition,
-        )?
-        .is_some();
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(finished)
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            require_dispatched_batch(&transaction, operation_id, batch_id, expected_transition)?;
+            update_effect_status(
+                &transaction,
+                effect_id,
+                EffectStatus::DispatchStarted,
+                EffectStatus::OutcomeUnknown,
+            )?;
+            let finished = transition_batch_if_terminal(
+                &transaction,
+                operation_id,
+                batch_id,
+                expected_transition,
+            )?
+            .is_some();
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(finished)
+        })
     }
 
     pub(crate) fn finish_effect_batch_attempt(
         &self,
+        session_id: SessionId,
         operation_id: OperationId,
         batch_id: EffectBatchId,
         expected_transition: i64,
     ) -> Result<EffectBatchFinish, KernelError> {
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        require_dispatched_batch(&transaction, operation_id, batch_id, expected_transition)?;
-        if cancellation_requested(&transaction, operation_id)? {
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            require_dispatched_batch(&transaction, operation_id, batch_id, expected_transition)?;
+            if cancellation_requested(&transaction, session_id, operation_id)? {
+                transaction.commit().map_err(sqlite_error)?;
+                return Ok(EffectBatchFinish::CancellationPending);
+            }
+            let Some(blocked) = transition_batch_if_terminal(
+                &transaction,
+                operation_id,
+                batch_id,
+                expected_transition,
+            )?
+            else {
+                transaction.commit().map_err(sqlite_error)?;
+                return Ok(EffectBatchFinish::Retry);
+            };
             transaction.commit().map_err(sqlite_error)?;
-            return Ok(EffectBatchFinish::CancellationPending);
-        }
-        let Some(blocked) = transition_batch_if_terminal(
-            &transaction,
-            operation_id,
-            batch_id,
-            expected_transition,
-        )?
-        else {
-            transaction.commit().map_err(sqlite_error)?;
-            return Ok(EffectBatchFinish::Retry);
-        };
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(if blocked {
-            EffectBatchFinish::Blocked
-        } else {
-            EffectBatchFinish::Settled
+            Ok(if blocked {
+                EffectBatchFinish::Blocked
+            } else {
+                EffectBatchFinish::Settled
+            })
         })
     }
 
@@ -189,8 +193,9 @@ impl Kernel {
         batch_id: EffectBatchId,
         operation_id: OperationId,
     ) -> Result<crate::SettledEffectBatch, KernelError> {
-        let connection = self.database.connection()?;
-        projection::load_settled_effect_batch(&connection, operation_id, batch_id)
+        self.database.with_connection(|connection| {
+            projection::load_settled_effect_batch(connection, operation_id, batch_id)
+        })
     }
 }
 

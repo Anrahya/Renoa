@@ -70,84 +70,86 @@ impl Kernel {
     ) -> Result<SteerState, KernelError> {
         let content_json = serde_json::to_string(&steer).map_err(json_error)?;
         let steer_id = steer.into_command_id();
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        let session_key = session_id.to_string();
-        let target_key = target.to_string();
-        if let Some((stored_session, stored_target, stored_content)) = transaction
-            .query_row(
-                "SELECT session_id, target_command_id, content_json
-                 FROM steer_requests WHERE command_id = ?1",
-                [steer_id.to_string()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sqlite_error)?
-        {
-            if stored_session != session_key
-                || stored_target != target_key
-                || stored_content != content_json
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            let session_key = session_id.to_string();
+            let target_key = target.to_string();
+            if let Some((stored_session, stored_target, stored_content)) = transaction
+                .query_row(
+                    "SELECT session_id, target_command_id, content_json
+                     FROM steer_requests WHERE command_id = ?1",
+                    [steer_id.to_string()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(sqlite_error)?
             {
-                return Err(KernelError::SteerConflict {
-                    command_id: steer_id,
+                if stored_session != session_key
+                    || stored_target != target_key
+                    || stored_content != content_json
+                {
+                    return Err(KernelError::SteerConflict {
+                        command_id: steer_id,
+                    });
+                }
+                let state = steer_state(&transaction, steer_id)?;
+                transaction.commit().map_err(sqlite_error)?;
+                return state.ok_or_else(|| {
+                    KernelError::Corrupt("a recorded steer has no state".to_owned())
                 });
             }
-            let state = steer_state(&transaction, steer_id)?;
+            if let Some(operation_id) = operation_of(&transaction, steer_id)? {
+                return Err(KernelError::CommandConflict {
+                    command_id: steer_id,
+                    operation_id,
+                });
+            }
+            let session_found: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
+                    [&session_key],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_error)?;
+            if !session_found {
+                return Err(KernelError::SessionNotFound(session_id));
+            }
+            let target_open: bool = transaction
+                .query_row(
+                    &format!(
+                        "SELECT NOT EXISTS(
+                            SELECT 1 FROM steer_requests WHERE command_id = ?2
+                         ) AND NOT EXISTS(
+                            SELECT 1 FROM operations WHERE command_id = ?2
+                              AND (session_id != ?1 OR NOT ({UNFINISHED_OPERATION}))
+                         )"
+                    ),
+                    params![session_key, target_key],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_error)?;
+            if !target_open {
+                return Err(KernelError::SteerTargetUnavailable(target));
+            }
+            transaction
+                .execute(
+                    "INSERT INTO steer_requests (
+                        command_id, session_id, target_command_id, content_json, accepted
+                     ) VALUES (?1, ?2, ?3, ?4, 0)",
+                    params![steer_id.to_string(), session_key, target_key, content_json],
+                )
+                .map_err(sqlite_error)?;
             transaction.commit().map_err(sqlite_error)?;
-            return state
-                .ok_or_else(|| KernelError::Corrupt("a recorded steer has no state".to_owned()));
-        }
-        if let Some(operation_id) = operation_of(&transaction, steer_id)? {
-            return Err(KernelError::CommandConflict {
-                command_id: steer_id,
-                operation_id,
-            });
-        }
-        let session_found: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
-                [&session_key],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_error)?;
-        if !session_found {
-            return Err(KernelError::SessionNotFound(session_id));
-        }
-        let target_open: bool = transaction
-            .query_row(
-                &format!(
-                    "SELECT NOT EXISTS(
-                        SELECT 1 FROM steer_requests WHERE command_id = ?2
-                     ) AND NOT EXISTS(
-                        SELECT 1 FROM operations WHERE command_id = ?2
-                          AND (session_id != ?1 OR NOT ({UNFINISHED_OPERATION}))
-                     )"
-                ),
-                params![session_key, target_key],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_error)?;
-        if !target_open {
-            return Err(KernelError::SteerTargetUnavailable(target));
-        }
-        transaction
-            .execute(
-                "INSERT INTO steer_requests (
-                    command_id, session_id, target_command_id, content_json, accepted
-                 ) VALUES (?1, ?2, ?3, ?4, 0)",
-                params![steer_id.to_string(), session_key, target_key, content_json],
-            )
-            .map_err(sqlite_error)?;
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(SteerState::Pending)
+            Ok(SteerState::Pending)
+        })
     }
 }
 
@@ -158,7 +160,8 @@ impl Kernel {
     ///
     /// Returns a storage failure.
     pub fn steer_state(&self, command_id: CommandId) -> Result<Option<SteerState>, KernelError> {
-        steer_state(&self.database.connection()?, command_id)
+        self.database
+            .with_connection(|connection| steer_state(connection, command_id))
     }
 }
 

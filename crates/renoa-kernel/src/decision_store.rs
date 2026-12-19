@@ -31,64 +31,65 @@ impl Kernel {
             steers,
         } = decision_parts(decision)?;
         validate_new_events(&events)?;
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        if cancellation_requested(&transaction, operation_id)? {
-            transaction.commit().map_err(sqlite_error)?;
-            return Ok(CommittedDecision::CancellationPending);
-        }
-        if !steers.is_empty() {
-            accept_steers(&transaction, session_id, operation_id, &steers)?;
-        }
-        append_events(&transaction, session_id, operation_id, &events)?;
-        let checkpoint_json = serde_json::to_string(&checkpoint).map_err(json_error)?;
-        let outcome_json = outcome
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(json_error)?;
-        let changed = transaction
-            .execute(
-                "UPDATE operations
-                 SET phase = ?3, checkpoint_json = ?4, outcome_json = ?5,
-                     input_effect_batch_id = NULL,
-                     transition_version = transition_version + 1
-                 WHERE operation_id = ?1 AND phase = 'need_decision'
-                     AND transition_version = ?2",
-                params![
-                    operation_id.to_string(),
-                    expected_transition,
-                    phase.as_str(),
-                    checkpoint_json,
-                    outcome_json,
-                ],
-            )
-            .map_err(sqlite_error)?;
-        if changed != 1 {
-            return Err(KernelError::Corrupt(
-                "loop decision compare-and-set failed".to_owned(),
-            ));
-        }
-        if outcome.is_some() {
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            if cancellation_requested(&transaction, session_id, operation_id)? {
+                transaction.commit().map_err(sqlite_error)?;
+                return Ok(CommittedDecision::CancellationPending);
+            }
+            if !steers.is_empty() {
+                accept_steers(&transaction, session_id, operation_id, &steers)?;
+            }
+            append_events(&transaction, session_id, operation_id, &events)?;
+            let checkpoint_json = serde_json::to_string(&checkpoint).map_err(json_error)?;
+            let outcome_json = outcome
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(json_error)?;
             let changed = transaction
                 .execute(
-                    "UPDATE sessions SET active_operation_id = NULL
-                     WHERE session_id = ?1 AND active_operation_id = ?2",
-                    params![session_id.to_string(), operation_id.to_string()],
+                    "UPDATE operations
+                     SET phase = ?3, checkpoint_json = ?4, outcome_json = ?5,
+                         input_effect_batch_id = NULL,
+                         transition_version = transition_version + 1
+                     WHERE operation_id = ?1 AND phase = 'need_decision'
+                         AND transition_version = ?2",
+                    params![
+                        operation_id.to_string(),
+                        expected_transition,
+                        phase.as_str(),
+                        checkpoint_json,
+                        outcome_json,
+                    ],
                 )
                 .map_err(sqlite_error)?;
             if changed != 1 {
                 return Err(KernelError::Corrupt(
-                    "terminal operation did not own its session".to_owned(),
+                    "loop decision compare-and-set failed".to_owned(),
                 ));
             }
-        }
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(match outcome {
-            Some(outcome) => CommittedDecision::Finished(outcome),
-            None => CommittedDecision::Continue,
+            if outcome.is_some() {
+                let changed = transaction
+                    .execute(
+                        "UPDATE sessions SET active_operation_id = NULL
+                         WHERE session_id = ?1 AND active_operation_id = ?2",
+                        params![session_id.to_string(), operation_id.to_string()],
+                    )
+                    .map_err(sqlite_error)?;
+                if changed != 1 {
+                    return Err(KernelError::Corrupt(
+                        "terminal operation did not own its session".to_owned(),
+                    ));
+                }
+            }
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(match outcome {
+                Some(outcome) => CommittedDecision::Finished(outcome),
+                None => CommittedDecision::Continue,
+            })
         })
     }
 }

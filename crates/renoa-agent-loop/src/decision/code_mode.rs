@@ -9,10 +9,14 @@ use renoa_kernel::{
 
 use super::{
     AgentLoop, LoopPhase, checkpoint, decode,
-    effect_input::{require_effect, require_effect_identity, require_effect_request_identity},
+    effect_input::{
+        require_effect, require_effect_digest_identity, require_effect_identity,
+        require_effect_request_identity,
+    },
     encode,
     interruption::{
-        cancelled, require_cancellation_effect_identity, require_unknown_effect_identity,
+        cancelled, require_cancellation_effect_digest_identity,
+        require_unknown_effect_digest_identity,
     },
     message_events, unavailable_result,
 };
@@ -22,6 +26,7 @@ use crate::{
         CodeStepRequest, MAX_CODE_BYTES, MAX_CODE_RESULT_BYTES, MAX_CODE_SNAPSHOT_BYTES,
         MAX_CODE_WAVE_RESULTS_BYTES, model_result, nested_tool_call, python_result,
     },
+    format::digest_json_value,
     pending_tools::PendingToolCalls,
 };
 
@@ -85,22 +90,24 @@ impl AgentLoop {
                 source: input.source,
             },
         };
-        Self::invoke_code_step(model_turns, pending, run, request)
+        Self::invoke_code_step(model_turns, pending, run, &request)
     }
 
     fn invoke_code_step(
         model_turns: u32,
         pending: PendingToolCalls,
         run: CodeRun,
-        request: CodeStepRequest,
+        request: &CodeStepRequest,
     ) -> Result<LoopDecision, LoopError> {
-        let encoded = encode("Code Mode step request", &request)?;
+        run.validate_step(request)?;
+        let encoded = encode("Code Mode step request", request)?;
+        let request_digest = digest_json_value(&encoded);
         Ok(LoopDecision::InvokeEffects {
             checkpoint: checkpoint(LoopPhase::AwaitingCodeStep {
                 model_turns,
                 pending,
                 run,
-                request,
+                request_digest,
             })?,
             effects: vec![EffectRequest {
                 binding: CODE_STEP_EFFECT_BINDING.to_owned(),
@@ -115,18 +122,16 @@ impl AgentLoop {
         model_turns: u32,
         pending: PendingToolCalls,
         mut run: CodeRun,
-        request: &CodeStepRequest,
+        request_digest: &str,
         effect_batch: Option<SettledEffectBatch>,
     ) -> Result<LoopDecision, LoopError> {
         let effect = require_effect(effect_batch, "Code Mode step")?;
-        require_effect_identity(
-            &effect,
-            CODE_STEP_EFFECT_BINDING,
-            &encode("Code Mode step request", request)?,
-        )?;
+        require_effect_digest_identity(&effect, CODE_STEP_EFFECT_BINDING, request_digest)?;
+        let request: CodeStepRequest = decode("Code Mode step request", &effect.request)?;
+        run.validate_step(&request)?;
         let output = match effect.outcome {
             EffectOutcome::Success(value) => {
-                decode::<CodeStepOutput>("Code Mode step output", value)?
+                decode::<CodeStepOutput>("Code Mode step output", &value)?
             }
             EffectOutcome::Failure { message } => return Self::fail_tool(&pending, message),
             _ => {
@@ -220,7 +225,7 @@ impl AgentLoop {
                 .ok_or_else(|| LoopError::new("Code Mode MCP result is missing"))?;
             let result = match &effect.outcome {
                 EffectOutcome::Success(value) => {
-                    decode::<ToolResult>("Code Mode MCP tool result", value.clone())?
+                    decode::<ToolResult>("Code Mode MCP tool result", value)?
                 }
                 EffectOutcome::Failure { message } => {
                     return Self::fail_tool(&pending, message.clone());
@@ -264,7 +269,7 @@ impl AgentLoop {
             run_id: run.run_id.clone(),
             step: CodeStep::Resume { snapshot, results },
         };
-        Self::invoke_code_step(model_turns, pending, run, request)
+        Self::invoke_code_step(model_turns, pending, run, &request)
     }
 
     fn validate_settled_code_batch<'a>(
@@ -281,7 +286,7 @@ impl AgentLoop {
         }
         let mut by_id = BTreeMap::new();
         for effect in &batch.effects {
-            let request = decode::<ToolCall>("Code Mode MCP request", effect.request.clone())?;
+            let request = decode::<ToolCall>("Code Mode MCP request", &effect.request)?;
             if by_id.insert(request.id.clone(), effect).is_some() {
                 return Err(LoopError::new(
                     "Code Mode MCP result repeats a call identity",
@@ -311,15 +316,18 @@ impl AgentLoop {
     pub(super) fn abandon_unknown_code_step(
         &self,
         pending: &PendingToolCalls,
-        request: &CodeStepRequest,
+        run: &CodeRun,
+        request_digest: &str,
         input: &UnknownEffectInput,
     ) -> Result<UnknownEffectAbandonment, LoopError> {
         self.code_executor()?;
-        require_unknown_effect_identity(
+        let actual_request = require_unknown_effect_digest_identity(
             &input.effect_batch,
             CODE_STEP_EFFECT_BINDING,
-            &encode("Code Mode step request", request)?,
+            request_digest,
         )?;
+        let request: CodeStepRequest = decode("Code Mode step request", actual_request)?;
+        run.validate_step(&request)?;
         Ok(UnknownEffectAbandonment {
             checkpoint: checkpoint(LoopPhase::Terminal)?,
             events: code_unavailable_events(
@@ -349,7 +357,8 @@ impl AgentLoop {
     pub(super) fn cancel_code_step(
         &self,
         pending: &PendingToolCalls,
-        request: &CodeStepRequest,
+        run: &CodeRun,
+        request_digest: &str,
         input: &CancellationInput,
     ) -> Result<CancellationTransition, LoopError> {
         self.code_executor()?;
@@ -357,11 +366,13 @@ impl AgentLoop {
             .effect_batch
             .as_ref()
             .ok_or_else(|| LoopError::new("Code Mode step cancellation has no effect batch"))?;
-        require_cancellation_effect_identity(
+        let (_fact, actual_request) = require_cancellation_effect_digest_identity(
             batch,
             CODE_STEP_EFFECT_BINDING,
-            &encode("Code Mode step request", request)?,
+            request_digest,
         )?;
+        let request: CodeStepRequest = decode("Code Mode step request", actual_request)?;
+        run.validate_step(&request)?;
         cancelled(code_unavailable_events(
             pending,
             "Code Mode was cancelled before its result entered conversation history.",
@@ -417,7 +428,7 @@ impl AgentLoop {
                     ));
                 }
             };
-            let call = decode::<ToolCall>("Code Mode MCP fact request", request.clone())?;
+            let call = decode::<ToolCall>("Code Mode MCP fact request", request)?;
             if by_id
                 .insert(call.id.clone(), (kind, binding, request))
                 .is_some()

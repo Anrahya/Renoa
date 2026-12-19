@@ -1,9 +1,11 @@
 use std::sync::{Arc, Mutex};
 
-use renoa_agent_loop::AgentToolBinding;
+use renoa_agent_loop::{
+    AgentLoopConfig, AgentToolBinding, ContextBinding, ModelBinding, build_runtime_with_events,
+};
 use renoa_kernel::{
-    DriveResult, EffectOutcome, EffectRecovery, EffectStatus, EventCursor, Kernel, KernelError,
-    OperationOutcome, OperationStatus,
+    DriveResult, EffectRecovery, EffectStatus, EventCursor, Kernel, KernelError, OperationOutcome,
+    OperationStatus,
 };
 use tempfile::tempdir;
 
@@ -177,19 +179,18 @@ async fn known_pre_inference_rejection_remains_a_definite_failure() {
     assert!(matches!(
         result,
         DriveResult::Finished {
-            outcome: OperationOutcome::Failed { .. },
+            outcome: OperationOutcome::Failed { ref reason },
             ..
-        }
+        } if reason.contains("model request exceeds its context window")
     ));
     assert_eq!(failed.operations[0].status, OperationStatus::Failed);
     assert_eq!(
         failed.operations[0].effect_batches[0].effects[0].status,
         EffectStatus::Settled
     );
-    assert!(
-        failed.operations[0].effect_batches[0].effects[0]
-            .outcome
-            .is_some()
+    assert_eq!(
+        failed.operations[0].effect_batches[0].effects[0].outcome,
+        None
     );
 }
 
@@ -230,18 +231,42 @@ async fn post_dispatch_reset_blocks_without_a_definite_failure() {
 
 #[tokio::test]
 async fn a_completed_model_result_survives_kernel_cancellation() {
+    #[derive(Default)]
+    struct EndSink(Mutex<Vec<renoa_agent::ModelResponse>>);
+    impl renoa_agent::AgentEventSink for EndSink {
+        fn emit(&self, event: renoa_agent::AgentEvent) -> renoa_agent::BoxFuture<'_, ()> {
+            if let renoa_agent::AgentEvent::ModelRequestEnd { response, .. } = event {
+                self.0.lock().expect("end sink lock").push(response);
+            }
+            Box::pin(async {})
+        }
+    }
+
     let directory = tempdir().expect("temporary directory");
     let invoked = Arc::new(tokio::sync::Notify::new());
     let kernel =
         Arc::new(Kernel::open(directory.path().join("kernel.sqlite3")).expect("open kernel"));
     let session_id = create_session(&kernel);
     submit_text(&kernel, session_id, "Return a definite result.");
-    let runtime = test_runtime(
-        Arc::new(CompletesAfterCancelModel {
-            invoked: Arc::clone(&invoked),
-        }),
+    let ends = Arc::new(EndSink::default());
+    let runtime = build_runtime_with_events(
+        AgentLoopConfig::new(
+            "Test system prompt.",
+            std::num::NonZeroU32::new(4).expect("non-zero"),
+            std::num::NonZeroU32::new(4).expect("non-zero"),
+        ),
+        ContextBinding::full_history(),
+        ModelBinding::new(
+            "model-v1",
+            Arc::new(CompletesAfterCancelModel {
+                invoked: Arc::clone(&invoked),
+            }),
+            EffectRecovery::SafeToReplay,
+        ),
         Vec::new(),
-    );
+        ends.clone(),
+    )
+    .expect("build observed runtime");
     let driver = Arc::clone(&kernel);
     let drive = tokio::spawn(async move { driver.drive(session_id, &runtime).await });
     invoked.notified().await;
@@ -269,15 +294,13 @@ async fn a_completed_model_result_survives_kernel_cancellation() {
         snapshot.operations[0].effect_batches[0].effects[0].status,
         EffectStatus::Settled
     );
-    let output = snapshot.operations[0].effect_batches[0].effects[0]
-        .outcome
-        .as_ref()
-        .expect("definite model result must settle");
-    let text = match output {
-        EffectOutcome::Success(value) => value.to_string(),
-        EffectOutcome::Failure { message } => message.clone(),
-        _ => format!("{output:?}"),
-    };
+    assert_eq!(
+        snapshot.operations[0].effect_batches[0].effects[0].outcome,
+        None
+    );
+    let responses = ends.0.lock().expect("end sink lock");
+    assert_eq!(responses.len(), 1);
+    let text = serde_json::to_string(&responses[0]).expect("encode response");
     assert!(
         text.contains("definite"),
         "cancelled drain must keep the completed model output: {text}"

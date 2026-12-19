@@ -95,6 +95,10 @@ pub struct EffectSnapshot {
     pub request: Option<Value>,
     pub status: EffectStatus,
     pub dispatch_count: u64,
+    /// The settled outcome. `None` before settlement or once released after
+    /// the operation has an outcome and every child of this batch settled. A
+    /// batch with an unknown or undispatched child keeps every settled child's
+    /// outcome.
     pub outcome: Option<EffectOutcome>,
 }
 

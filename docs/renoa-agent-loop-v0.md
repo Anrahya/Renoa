@@ -231,17 +231,17 @@ Its payload contains the deterministic estimated input tokens for the exact
 idle request after checkpoint activation. It is durable surface telemetry, not
 conversation content. Unknown versions under this namespace fail closed.
 
-Checkpoint schema 4 contains the loop program counter and in-flight compaction
-intent:
+Checkpoint schema 5 contains the loop program counter and compact in-flight
+compaction and Code Mode digests:
 
 ```text
 NeedModel(model_turns)
 AwaitingModel(model_turns)
-AwaitingCompaction(model_turns, exact_plan, max_attempts, attempt)
-AwaitingExplicitCompaction(exact_plan, max_attempts, attempt)
+AwaitingCompaction(model_turns, covered_through_sequence, request_digest, max_attempts, attempt, prior_usage)
+AwaitingExplicitCompaction(covered_through_sequence, request_digest, max_attempts, attempt, prior_usage)
 NeedTool(model_turns, pending_current, pending_remaining)
 AwaitingTool(model_turns, pending_current, pending_remaining)
-AwaitingCodeStep(model_turns, pending, run, exact_step_request)
+AwaitingCodeStep(model_turns, pending, run, request_digest)
 AwaitingCodeCalls(model_turns, pending, run, snapshot, identity_indexed_call_wave)
 Terminal
 ```
@@ -251,14 +251,19 @@ hidden in process memory or owned only by the checkpoint. The checkpoint keeps
 one current top-level tool call and a queue of remaining calls, so restart
 never interprets an unchecked positional cursor. A Code Mode run keeps its
 stable operation/call identity, wave and total-call budgets, and an opaque
-Monty snapshot. A call wave retains exact call identities and declaration
-order; settled children are matched by identity, not completion order. While
-compacting, it also keeps the exact summary request, durable cut,
-and bounded attempt counters so restart cannot silently re-plan work already in
-flight.
+Monty snapshot while waiting on nested calls; while waiting on a Python step
+evaluation, it stores the SHA-256 digest of the persisted step request instead
+of duplicating it in the checkpoint. A call wave retains exact call identities
+and declaration order; settled children are matched by identity, not completion
+order. While compacting, the checkpoint keeps the durable cut, the SHA-256
+digest of the persisted summary request, bounded attempt counters, and
+accumulated retry token usage so restart cannot silently re-plan work already
+in flight without duplicating the summary request.
 
-Loop binding revision 17 tells the compactor its exact checkpoint token budget
-in the summary prompt. Revision 16 ends a turn on a tool result that carries a closing
+Loop binding revision 18 moves in-flight compaction and Code Mode step
+checkpoints to SHA-256 request digests (checkpoint schema 5) and persists
+compaction token usage on activated context checkpoints. Revision 17 tells the
+compactor its exact checkpoint token budget in the summary prompt. Revision 16 ends a turn on a tool result that carries a closing
 message. Revision 15 adds the receipted prompt command and the
 `renoa.agent.receipted.v1` marker, and shows a finished marked operation as
 its receipt. Revision 14 gives a context summary its own model effect binding,
@@ -523,8 +528,10 @@ failure) reach observers like any model request, but `MessageStart`,
 `MessageUpdate` and `MessageAbort` never do: they describe an assistant
 message, and a summary is not one. The adapter classifies every event kind in
 one exhaustive match, so a new kind must be placed before it compiles.
-`recorded_token_usage` totals both bindings, so a summary attempt stays in the
-session's usage. Before dispatch
+`recorded_token_usage` totals durable semantic events—assistant messages and
+activated context checkpoints (including prior retry attempts)—so an activated
+summary's attempts stay in the session's usage even after finished effect
+outcomes are released. Before dispatch
 and again before settlement, the loop validates that its saved boundary is
 still a safe cut in the durable transcript. A valid response and its activated
 checkpoint event commit in one kernel transition. An unknown summary outcome

@@ -288,16 +288,15 @@ fn compaction_attempt_cannot_exceed_its_persisted_bound() {
     })
     .expect("encode summary request");
     let saved = Checkpoint::new(
-        2,
+        5,
         json!({
             "phase": "awaiting_compaction",
             "model_turns": 0,
-            "plan": {
-                "summary_request": summary_request,
-                "covered_through_sequence": 1,
-            },
+            "covered_through_sequence": 1,
+            "request_digest": super::digest_json_value(&summary_request),
             "max_attempts": 1,
             "attempt": 2,
+            "prior_usage": {"state": "none"},
         }),
     );
 
@@ -798,4 +797,62 @@ fn receipted_event(
         kind: RECEIPTED_EVENT_KIND.to_owned(),
         payload: json!({}),
     }
+}
+
+#[test]
+fn request_digest_is_key_order_invariant_and_framing_safe() {
+    let left = json!({ "b": 2, "a": [1, "x"], "nested": { "z": true, "y": null } });
+    let right = json!({ "nested": { "y": null, "z": true }, "a": [1, "x"], "b": 2 });
+    assert_eq!(
+        super::digest_json_value(&left),
+        super::digest_json_value(&right),
+        "digest must be independent of object key order"
+    );
+    assert_ne!(
+        super::digest_json_value(&json!(["a", "b"])),
+        super::digest_json_value(&json!(["ab"])),
+        "array element framing must prevent concatenation collisions"
+    );
+    assert_ne!(
+        super::digest_json_value(&json!(1)),
+        super::digest_json_value(&json!("1")),
+        "type tags must prevent number/string collisions"
+    );
+}
+
+#[test]
+fn checkpoint_rejects_malformed_request_digest() {
+    for bad in ["", "not-hex", &"a".repeat(63), &"A".repeat(64)] {
+        let saved = Checkpoint::new(
+            5,
+            json!({
+                "phase": "awaiting_compaction",
+                "model_turns": 0,
+                "covered_through_sequence": 1,
+                "request_digest": bad,
+                "max_attempts": 1,
+                "attempt": 1,
+                "prior_usage": {"state": "none"},
+            }),
+        );
+        assert!(
+            decode_checkpoint(&saved).is_err(),
+            "malformed digest `{bad}` must fail decode"
+        );
+    }
+    let missing_prior_usage = Checkpoint::new(
+        5,
+        json!({
+            "phase": "awaiting_compaction",
+            "model_turns": 0,
+            "covered_through_sequence": 1,
+            "request_digest": "a".repeat(64),
+            "max_attempts": 1,
+            "attempt": 1,
+        }),
+    );
+    assert!(
+        decode_checkpoint(&missing_prior_usage).is_err(),
+        "schema 5 compaction checkpoint missing prior_usage must fail closed"
+    );
 }

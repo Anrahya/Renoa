@@ -3,7 +3,6 @@ use std::{collections::HashSet, num::NonZeroU32, sync::Arc};
 use renoa_agent::{AgentEventSink, Model, Tool, ToolSpec};
 use renoa_kernel::{EffectBinding, EffectRecovery, LoopBinding, Runtime, RuntimeError};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
@@ -11,17 +10,17 @@ use crate::{
     code_mode::{CODE_MODE_TOOL, CODE_STEP_EFFECT_BINDING, spec as code_mode_spec},
     context::{ContextStrategy, FullHistoryStrategy},
     decision::{AgentLoop, LoopCodeMode, LoopTool},
+    format::sha256_hex,
 };
 
-pub(crate) const CHECKPOINT_SCHEMA_VERSION: u32 = 4;
+pub(crate) const CHECKPOINT_SCHEMA_VERSION: u32 = 5;
 pub(crate) const LOOP_BINDING: &str = "renoa.agent.model-tool-loop";
-pub(crate) const LOOP_REVISION: &str = "17";
+pub(crate) const LOOP_REVISION: &str = "18";
 pub(crate) const MODEL_EFFECT_BINDING: &str = "renoa.agent.model";
 /// The model effect that writes a context summary. It runs the same model as
 /// [`MODEL_EFFECT_BINDING`] but its adapter never reports an assistant message.
 pub(crate) const COMPACTION_EFFECT_BINDING: &str = "renoa.agent.compaction";
 const FULL_HISTORY_CONTEXT_REVISION: &str = "renoa.context.full-history.v1";
-const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Durable behavior limits and instructions for one model/tool loop runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,13 +455,7 @@ fn digest_configuration(
         code_mode,
     })
     .map_err(AgentLoopBuildError::ConfigurationEncoding)?;
-    let digest = Sha256::digest(encoded);
-    let mut output = String::with_capacity(64);
-    for byte in digest {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    Ok(output)
+    Ok(sha256_hex(&encoded))
 }
 
 /// Invalid model/tool runtime composition.
