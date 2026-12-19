@@ -215,6 +215,7 @@ impl RenoaNode {
 
         wakes.abort();
         setups_stop.cancel();
+        self.runtime.host.shutdown_background_streams().await;
         if let Some(Err(error)) = match setups {
             Some(setups) => Some(setups.await),
             None => None,

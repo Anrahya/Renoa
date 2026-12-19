@@ -296,6 +296,7 @@ fn protocol_bindings_with_commands(
             session_id,
             command_id,
             host.mcp_authorizations.clone(),
+            Arc::clone(&host.upstox_stream),
         ),
     ));
     controls.extend(git);

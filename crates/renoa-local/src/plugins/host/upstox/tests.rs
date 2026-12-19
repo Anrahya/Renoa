@@ -142,12 +142,18 @@ fn make_turn(
     let secret_tool = fake_secret_tool(dir, token);
     let credentials = McpCredentialResolver::with_executables(dir.join("no-gh"), secret_tool);
     let authorizations = McpAuthorizationResolver::new(&mcp_catalog, None, credentials);
+    let stream = std::sync::Arc::new(super::stream::UpstoxStreamHub::new(
+        api_origin.clone(),
+        assets_origin.clone(),
+        super::stream::state::StreamTiming::default(),
+    ));
     (
         UpstoxTurn {
             cache_directory: dir.join("upstox-cache"),
             session: SessionId::new(),
             command: Some(CommandId::new()),
             authorizations,
+            stream,
             api_origin,
             assets_origin,
         },

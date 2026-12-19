@@ -148,6 +148,7 @@ pub(crate) struct HostConfig {
     pub(crate) peers: std::sync::Mutex<Option<Arc<dyn AgentPeers>>>,
     pub(crate) claims: crate::agent_session::claim::Claims,
     pub(crate) site_origin: Option<String>,
+    pub(crate) upstox_stream: Arc<crate::plugins::host::upstox::stream::UpstoxStreamHub>,
 }
 
 struct HostInitialization {
@@ -343,8 +344,17 @@ impl LocalHost {
                 peers: std::sync::Mutex::new(None),
                 claims: crate::agent_session::claim::Claims::default(),
                 site_origin,
+                upstox_stream: Arc::new(
+                    crate::plugins::host::upstox::stream::UpstoxStreamHub::default(),
+                ),
             }),
         })
+    }
+
+    /// Gracefully stops Host-owned background streams (such as the live Upstox
+    /// WebSocket market feed) when the hosting node shuts down.
+    pub async fn shutdown_background_streams(&self) {
+        self.config.upstox_stream.shutdown().await;
     }
 }
 

@@ -38,6 +38,7 @@ tar.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 tokio-util = { workspace = true, features = ["io"] }
 url.workspace = true
 uuid.workspace = true
@@ -50,7 +51,6 @@ renoa-control = { path = "../renoa-control", version = "0.1.0" }
 renoa-rcp-wire = { path = "../renoa-rcp-wire", version = "0.1.0" }
 renoa-protocol = { path = "../renoa-protocol", version = "0.1.0" }
 renoa-registry = { path = "../renoa-registry", version = "0.1.0" }
-tokio-tungstenite.workspace = true
 
 [lints]
 workspace = true

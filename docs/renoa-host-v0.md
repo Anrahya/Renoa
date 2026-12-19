@@ -1022,7 +1022,7 @@ and `renoa.memory` also contributes the person's `MIND.md` to the system prompt:
 | `renoa.time` | Show the current time and the time since the previous message |
 | `renoa.memory` | Note, recall and zoom into the speaking person's shared notebook; show their `MIND.md` |
 | `renoa.owner` | Ask or notify the owner through the feed, share workspace files, and publish static site snapshots |
-| `renoa.upstox` | Read-only Indian market quotes, candles, instrument search, IPOs, news, option chains, and exchange status via Upstox |
+| `renoa.upstox` | Read-only Indian market quotes, candles, live WebSocket micro-candle tape, instrument search, IPOs, news, option chains, and exchange status via Upstox |
 
 These plugins start enabled, except that an agent created from the Alpha preset
 starts with `renoa.time` off; document tools exist only for definitions that enable

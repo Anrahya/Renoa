@@ -1625,6 +1625,7 @@ fn full_host_plugins_for_test(
         session,
         command,
         host.config.mcp_authorizations.clone(),
+        Arc::clone(&host.config.upstox_stream),
     )));
     HostPlugins::new(host.config.database.clone(), agent, bindings).expect("full plugins")
 }
@@ -1643,6 +1644,7 @@ async fn host_read_only_tools_have_reference_parity_with_plugin_search() {
     for (plugin, tool) in [
         ("renoa.automations", crate::capabilities::AUTOMATION_RESULTS),
         ("renoa.upstox", upstox::QUOTES),
+        ("renoa.upstox", upstox::TAPE),
     ] {
         let a = full
             .matches(Some(plugin), tool, false)
@@ -1763,6 +1765,7 @@ fn host_tool_read_only_classification_keeps_mutating_tools_denied() {
         upstox::NEWS,
         upstox::OPTION_CHAIN,
         upstox::MARKET_STATUS,
+        upstox::TAPE,
     ] {
         assert!(HostPluginId::owner(read_only).is_some());
         assert!(HostPluginId::is_read_only_tool(read_only));
