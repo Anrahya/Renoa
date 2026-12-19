@@ -6,16 +6,13 @@
 //! command whose execution has not terminated is refused and left intact, and
 //! another principal's task reads as not found.
 
-use std::sync::Arc;
-
 use renoa_protocol::PrincipalId;
 use rusqlite::{OptionalExtension as _, TransactionBehavior};
 
 use crate::{
     ControlError, TaskId, control_log,
-    control_schema::open_connection,
     coordinator::CoordinatorState,
-    store::{blocking, sqlite_error, task_not_found},
+    store::{sqlite_error, task_not_found},
 };
 
 /// Deletes `task_id` for `principal_id`; a task that no longer exists is
@@ -25,48 +22,48 @@ pub(crate) async fn delete_task(
     principal_id: PrincipalId,
     task_id: TaskId,
 ) -> Result<(), ControlError> {
-    let path = Arc::clone(&state.store.path);
-    let deleted = blocking(move || {
-        let mut connection = open_connection(&path)?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        let task = task_id.to_string();
-        let owner = transaction
-            .query_row(
-                "SELECT principal_id FROM tasks WHERE task_id = ?1",
-                [&task],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sqlite_error)?;
-        let Some(owner) = owner else {
-            return Ok(None);
-        };
-        if owner != principal_id.to_string() {
-            return Err(task_not_found(task_id));
-        }
-        let in_flight: bool = transaction
-            .query_row(
-                // A command is settled only by a terminal execution: before its
-                // first event is accepted, an acknowledged execution has no
-                // stream yet but may be running.
-                "SELECT EXISTS(SELECT 1 FROM command_states
+    let deleted = state
+        .store
+        .with_connection(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            let task = task_id.to_string();
+            let owner = transaction
+                .query_row(
+                    "SELECT principal_id FROM tasks WHERE task_id = ?1",
+                    [&task],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sqlite_error)?;
+            let Some(owner) = owner else {
+                return Ok(None);
+            };
+            if owner != principal_id.to_string() {
+                return Err(task_not_found(task_id));
+            }
+            let in_flight: bool = transaction
+                .query_row(
+                    // A command is settled only by a terminal execution: before its
+                    // first event is accepted, an acknowledged execution has no
+                    // stream yet but may be running.
+                    "SELECT EXISTS(SELECT 1 FROM command_states
                                WHERE task_id = ?1 AND settled = 0)",
-                [&task],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_error)?;
-        if in_flight {
-            return Err(ControlError::conflict(format!(
-                "task {task_id} has an execution in flight; delete it once that finishes"
-            )));
-        }
-        let removed = remove(&transaction, &task).map_err(sqlite_error)?;
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(Some(removed))
-    })
-    .await?;
+                    [&task],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_error)?;
+            if in_flight {
+                return Err(ControlError::conflict(format!(
+                    "task {task_id} has an execution in flight; delete it once that finishes"
+                )));
+            }
+            let removed = remove(&transaction, &task).map_err(sqlite_error)?;
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(Some(removed))
+        })
+        .await?;
     let Some((events, commands)) = deleted else {
         return Ok(());
     };

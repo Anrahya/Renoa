@@ -1,7 +1,6 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::Path;
+#[cfg(test)]
+use std::{path::PathBuf, sync::Arc};
 
 use renoa_protocol::{
     CommandEnvelope, CommandId, CommandInput, PrincipalId, SurfaceRef, TargetRef,
@@ -9,14 +8,17 @@ use renoa_protocol::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
-    ControlError, NodeId, TaskEvent, TaskEventKind, TaskId, TaskSpec, TaskSummary,
-    control_schema::{initialize, open_connection},
-    event_store::append_event,
+    ControlError, NodeId, TaskEvent, TaskEventId, TaskEventKind, TaskId, TaskSpec, TaskSummary,
+    control_schema::initialize,
+    db_pool::ControlDb,
+    event_store::{append_event, through_sequence},
 };
 
 #[derive(Debug, Clone)]
 pub(crate) struct ControlStore {
+    #[cfg(test)]
     pub(crate) path: Arc<PathBuf>,
+    pub(crate) db: ControlDb,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,15 @@ pub(crate) struct StoredTask {
     pub(crate) principal_id: PrincipalId,
     pub(crate) node_id: NodeId,
     pub(crate) target: TargetRef,
+}
+
+#[derive(Debug)]
+pub(crate) struct AttachStart {
+    pub(crate) through_sequence: Option<u64>,
+    /// Unique event id at `through_sequence`, pinning subsequent replay pages
+    /// to the exact task lifetime that `Attached` acknowledged.
+    pub(crate) through_event_id: Option<TaskEventId>,
+    pub(crate) first_page: Vec<TaskEvent>,
 }
 
 #[derive(Debug)]
@@ -42,65 +53,40 @@ pub(crate) enum CommandAdmission {
 impl ControlStore {
     pub(crate) fn open(path: impl AsRef<Path>) -> Result<Self, ControlError> {
         let path = path.as_ref().to_path_buf();
-        let mut connection = open_connection(&path)?;
-        initialize(&mut connection)?;
+        let db = ControlDb::open_initialized(path.clone(), initialize)?;
         Ok(Self {
+            #[cfg(test)]
             path: Arc::new(path),
+            db,
         })
     }
 
+    pub(crate) async fn with_connection<T, F>(&self, operation: F) -> Result<T, ControlError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, ControlError> + Send + 'static,
+    {
+        self.db.with_connection(operation).await
+    }
+
     pub(crate) async fn create_task(&self, task: TaskSpec) -> Result<(), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || insert_task(&open_connection(&path)?, &task)).await
+        self.with_connection(move |connection| insert_task(connection, &task))
+            .await
     }
 
     pub(crate) async fn list_tasks(
         &self,
         principal_id: PrincipalId,
     ) -> Result<Vec<TaskSummary>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            // One read transaction, so every status is from the same snapshot.
-            let mut connection = open_connection(&path)?;
-            let transaction = connection.transaction().map_err(sqlite_error)?;
-            let mut statement = transaction
-                .prepare(
-                    "SELECT task_id, target_json, next_sequence FROM tasks
-                     WHERE principal_id = ?1 ORDER BY task_id",
-                )
-                .map_err(sqlite_error)?;
-            let rows = statement
-                .query_map([principal_id.to_string()], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(sqlite_error)?;
-            let mut tasks = Vec::new();
-            for row in rows {
-                let (task_id, target_json, next_sequence) = row.map_err(sqlite_error)?;
-                let task_id = TaskId::from_uuid(task_id.parse().map_err(id_error)?);
-                tasks.push(TaskSummary {
-                    task_id,
-                    target: serde_json::from_str(&target_json).map_err(json_error)?,
-                    status: crate::task_status::derive(&transaction, task_id)?,
-                    through_sequence: crate::event_store::through_sequence(next_sequence)?,
-                });
-            }
-            Ok(tasks)
+        self.with_connection(move |connection| {
+            crate::task_status::list_principal_tasks(connection, principal_id)
         })
         .await
     }
 
     pub(crate) async fn load_task(&self, task_id: TaskId) -> Result<StoredTask, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
-            load_task(&connection, task_id)
-        })
-        .await
+        self.with_connection(move |connection| load_task(connection, task_id))
+            .await
     }
 
     pub(crate) async fn load_task_for_principal(
@@ -124,9 +110,7 @@ impl ControlStore {
         input: CommandInput,
         allow_new: bool,
     ) -> Result<CommandAdmission, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -178,6 +162,166 @@ impl ControlStore {
         })
         .await
     }
+
+    /// Checks that `task_id` belongs to `principal_id`, validates
+    /// `after_sequence` against durable history, and loads at most `page_size`
+    /// initial replay events in one read transaction. Querying `task_events`
+    /// before acknowledging `Attached` also surfaces journal storage failures
+    /// under the attach request id, even for an empty task.
+    pub(crate) async fn prepare_attach(
+        &self,
+        task_id: TaskId,
+        principal_id: PrincipalId,
+        after_sequence: Option<u64>,
+        page_size: usize,
+    ) -> Result<AttachStart, ControlError> {
+        self.with_connection(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(sqlite_error)?;
+            let next_sequence = transaction
+                .query_row(
+                    "SELECT next_sequence FROM tasks
+                     WHERE task_id = ?1 AND principal_id = ?2",
+                    params![task_id.to_string(), principal_id.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(sqlite_error)?
+                .ok_or_else(|| task_not_found(task_id))?;
+            let through_sequence = through_sequence(next_sequence)?;
+            if let Some(cursor) = after_sequence
+                && through_sequence.is_none_or(|through| cursor > through)
+            {
+                return Err(ControlError::invalid(format!(
+                    "task cursor {cursor} is ahead of durable task history"
+                )));
+            }
+            let minimum = after_sequence
+                .map_or(Some(0), |seq| seq.checked_add(1))
+                .map(to_sql_integer)
+                .transpose()?
+                .unwrap_or(i64::MAX);
+            let maximum = through_sequence
+                .map(to_sql_integer)
+                .transpose()?
+                .unwrap_or(-1);
+            let through_event_id = match through_sequence {
+                Some(_) => transaction
+                    .query_row(
+                        "SELECT event_id FROM task_events
+                         WHERE task_id = ?1 AND sequence = ?2",
+                        params![task_id.to_string(), maximum],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?
+                    .map(|event_id| Ok(TaskEventId::from_uuid(event_id.parse().map_err(id_error)?)))
+                    .transpose()?,
+                None => None,
+            };
+            let first_page = query_suffix_page(&transaction, task_id, minimum, maximum, page_size)?;
+            Ok(AttachStart {
+                through_sequence,
+                through_event_id,
+                first_page,
+            })
+        })
+        .await
+    }
+
+    /// Loads one bounded page of durable task events in
+    /// `[min_sequence, through_sequence]` after verifying that `task_id` still
+    /// belongs to `principal_id` and still holds `through_event_id` at
+    /// `through_sequence`, preventing cross-principal leaks or cross-lifetime
+    /// history splices if a task is deleted and recreated mid-replay.
+    pub(crate) async fn load_suffix_page(
+        &self,
+        task_id: TaskId,
+        principal_id: PrincipalId,
+        through_sequence: u64,
+        through_event_id: TaskEventId,
+        min_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<TaskEvent>, ControlError> {
+        self.with_connection(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(sqlite_error)?;
+            let owned: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM tasks WHERE task_id = ?1 AND principal_id = ?2
+                     )",
+                    params![task_id.to_string(), principal_id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_error)?;
+            if !owned {
+                return Err(task_not_found(task_id));
+            }
+            let maximum = to_sql_integer(through_sequence)?;
+            let current_tail: Option<String> = transaction
+                .query_row(
+                    "SELECT event_id FROM task_events
+                     WHERE task_id = ?1 AND sequence = ?2",
+                    params![task_id.to_string(), maximum],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)?;
+            if current_tail.as_deref() != Some(through_event_id.to_string().as_str()) {
+                return Err(task_not_found(task_id));
+            }
+            let minimum = to_sql_integer(min_sequence)?;
+            query_suffix_page(&transaction, task_id, minimum, maximum, limit)
+        })
+        .await
+    }
+}
+
+fn query_suffix_page(
+    connection: &Connection,
+    task_id: TaskId,
+    minimum: i64,
+    maximum: i64,
+    limit: usize,
+) -> Result<Vec<TaskEvent>, ControlError> {
+    let limit = i64::try_from(limit)
+        .map_err(|_| ControlError::store("replay page limit exceeds SQLite i64 range"))?;
+    let mut statement = connection
+        .prepare(
+            "SELECT event_id, sequence, kind_json
+             FROM task_events
+             WHERE task_id = ?1 AND sequence >= ?2 AND sequence <= ?3
+             ORDER BY sequence
+             LIMIT ?4",
+        )
+        .map_err(sqlite_error)?;
+    let rows = statement
+        .query_map(
+            params![task_id.to_string(), minimum, maximum, limit],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .map_err(sqlite_error)?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (event_id, sequence, kind_json) = row.map_err(sqlite_error)?;
+        events.push(TaskEvent {
+            event_id: TaskEventId::from_uuid(event_id.parse().map_err(id_error)?),
+            task_id,
+            sequence: u64::try_from(sequence)
+                .map_err(|_| ControlError::store("negative task event sequence"))?,
+            kind: serde_json::from_str(&kind_json).map_err(json_error)?,
+        });
+    }
+    Ok(events)
 }
 
 /// Admits a new command: its row, its `CommandSubmitted` record, and the

@@ -6,15 +6,53 @@
 //! counted. It depends on the event's kind alone, so the live record of an
 //! event and the end-of-turn projection of the same event still agree.
 
+use std::io;
+
 use renoa_protocol::{
     CommandId, ExecutionEvent, ExecutionEventId, ExecutionEventKind, ExecutionId, ExecutionTerminal,
 };
 use renoa_rcp_wire::{ClientMessage, MAX_APPLICATION_MESSAGE_BYTES, TaskId};
+use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
 /// What replaces the end of a text cut to fit.
 const CUT_MARK: &str = " … (cut: too long for one RCP message)";
+
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact compact-JSON byte length of `value`, matching `serde_json::to_vec`,
+/// without allocating an output buffer.
+pub(crate) fn json_byte_len(value: &impl Serialize) -> Result<usize, serde_json::Error> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+/// Exact compact-JSON byte length of an empty `PublishExecutionEvents` frame
+/// (`...,"events":[]}`). Each appended event adds `json_byte_len(event)` plus
+/// one `,` byte for every event after the first.
+pub(crate) fn publish_envelope_overhead(
+    task_id: TaskId,
+    command_id: CommandId,
+) -> Result<usize, serde_json::Error> {
+    json_byte_len(&ClientMessage::PublishExecutionEvents {
+        task_id,
+        command_id,
+        events: Vec::new(),
+    })
+}
 
 /// Whether these events, published together, fit one RCP message.
 pub(crate) fn fits_one_message(
@@ -22,12 +60,20 @@ pub(crate) fn fits_one_message(
     command_id: CommandId,
     events: &[ExecutionEvent],
 ) -> Result<bool, serde_json::Error> {
-    let message = ClientMessage::PublishExecutionEvents {
-        task_id,
-        command_id,
-        events: events.to_vec(),
-    };
-    Ok(serde_json::to_vec(&message)?.len() <= MAX_APPLICATION_MESSAGE_BYTES)
+    let mut total = publish_envelope_overhead(task_id, command_id)?;
+    for (index, event) in events.iter().enumerate() {
+        let separator = usize::from(index > 0);
+        let event_len = json_byte_len(event)?;
+        let Some(next) = total
+            .checked_add(separator)
+            .and_then(|bytes| bytes.checked_add(event_len))
+            .filter(|&bytes| bytes <= MAX_APPLICATION_MESSAGE_BYTES)
+        else {
+            return Ok(false);
+        };
+        total = next;
+    }
+    Ok(total <= MAX_APPLICATION_MESSAGE_BYTES)
 }
 
 /// `kind`, or a bounded copy of it when it cannot fit one message alone. A

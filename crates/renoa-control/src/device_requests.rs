@@ -8,10 +8,7 @@
 //! request and only the key's holder may collect what was approved. An
 //! approval lasts only while the app that gave it is signed in.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 
 use renoa_protocol::{PrincipalId, SurfaceRef};
 use renoa_rcp_wire::device_request_message;
@@ -22,11 +19,10 @@ use uuid::Uuid;
 use crate::{
     ControlError, DeviceCode, DeviceId,
     browser_identity_store::MAX_ACTIVE_CEREMONIES,
-    control_schema::open_connection,
     device_key::{DevicePublicKey, DeviceRegistration, DeviceSignature},
     device_store::{SignedInDevice, check_sign_in, sign_in_device},
     identity_store::timestamp_millis,
-    store::{ControlStore, blocking, id_error, sqlite_error},
+    store::{ControlStore, id_error, sqlite_error},
 };
 
 /// How long a computer waits for its owner: the time a passkey ceremony
@@ -255,9 +251,7 @@ impl ControlStore {
             code_digest(&code).ok_or_else(|| ControlError::store("generated an invalid code"))?;
         let now_ms = timestamp_millis(now)?;
         let new_expiry_ms = timestamp_millis(now + REQUEST_LIFETIME)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -337,9 +331,7 @@ impl ControlStore {
             ));
         };
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -422,9 +414,7 @@ impl ControlStore {
         now: SystemTime,
     ) -> Result<Collected, ControlError> {
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

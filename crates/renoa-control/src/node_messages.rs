@@ -1,5 +1,4 @@
 use renoa_protocol::{CommandId, ExecutionEvent, ExecutionEventKind};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
@@ -7,7 +6,7 @@ use crate::{
     coordinator::CoordinatorState,
     host_calls::HostReply,
     operations::NodeOperation,
-    wire::{publish_task_event, send_control_error, send_error},
+    wire::{Outgoing, publish_task_event, send_control_error, send_error},
 };
 
 const REPLACED: &str = "node connection has been replaced";
@@ -52,7 +51,7 @@ pub(crate) async fn serve_host_control(
 )]
 pub(crate) async fn handle_node_operation(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     node_id: NodeId,
     connection_id: Uuid,
     operation: NodeOperation,
@@ -166,7 +165,7 @@ pub(crate) async fn handle_node_operation(
 
 async fn acknowledge_execution(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     node_id: NodeId,
     task_id: TaskId,
     command_id: CommandId,

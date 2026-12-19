@@ -1,8 +1,7 @@
 //! Persistent browser identity, independent of any transport connection or Host runtime.
 
 use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::Path,
     time::{Duration, SystemTime},
 };
 
@@ -14,9 +13,10 @@ use crate::{
     BrowserPairingToken, ConnectionTicket, ControlError,
     browser_identity::TicketGrant,
     browser_ticket_store::insert_ticket,
+    db_pool::ControlDb,
     identity::{BrowserSessionToken, Secret as _},
     identity_store::timestamp_millis,
-    store::{blocking, id_error, sqlite_error},
+    store::{id_error, sqlite_error},
 };
 
 // A remembered browser renews after half its 180-day lifetime. Neither IP address
@@ -28,7 +28,7 @@ pub(crate) const CLEAR_COOKIE: &str =
 
 #[derive(Clone)]
 pub struct BrowserSessions {
-    path: Arc<PathBuf>,
+    db: ControlDb,
 }
 
 /// An authenticated identity, not authorization to manage any particular Host.
@@ -67,8 +67,13 @@ impl BrowserSessions {
         )
         .map_err(sqlite_error)?;
         Ok(Self {
-            path: Arc::new(path),
+            db: ControlDb::open_existing(path),
         })
+    }
+
+    /// Shares an already-initialized coordinator connection pool on the same DB.
+    pub(crate) const fn from_db(db: ControlDb) -> Self {
+        Self { db }
     }
 
     /// Creates a one-use browser pairing grant through trusted local administration.
@@ -79,7 +84,7 @@ impl BrowserSessions {
         principal: PrincipalId,
         expires_at: SystemTime,
     ) -> Result<BrowserPairingToken, ControlError> {
-        crate::browser_pairing_store::create(Arc::clone(&self.path), principal, expires_at).await
+        crate::browser_pairing_store::create(&self.db, principal, expires_at).await
     }
 
     pub(crate) async fn pair(
@@ -91,13 +96,8 @@ impl BrowserSessions {
         let session = token
             .session_for(&nonce)
             .ok_or_else(ControlError::authentication_failed)?;
-        let (principal, expires_at_ms) = crate::browser_pairing_store::redeem(
-            Arc::clone(&self.path),
-            token,
-            session.clone(),
-            now,
-        )
-        .await?;
+        let (principal, expires_at_ms) =
+            crate::browser_pairing_store::redeem(&self.db, token, session.clone(), now).await?;
         Ok(BrowserSession {
             principal,
             token: session,
@@ -123,42 +123,47 @@ impl BrowserSessions {
         };
         let now_ms = timestamp_millis(now)?;
         let expiry = session_expiry(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut db = existing_connection(&path)?;
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_error)?;
-            let found: Option<(String, i64)> = tx
-                .query_row(
-                    "SELECT s.principal_id, s.expires_at_ms FROM browser_sessions s
-                 LEFT JOIN passkeys p ON p.credential_id=s.credential_id
-                 WHERE s.token_hash=?1 AND s.expires_at_ms>?2
-                 AND (s.credential_id IS NULL OR p.principal_id=s.principal_id)",
-                    params![hash.as_slice(), now_ms],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(sqlite_error)?;
-            let Some((principal, mut expires_at_ms)) = found else {
-                return Ok(None);
-            };
-            if expires_at_ms - now_ms < (expiry - now_ms) / 2 {
-                tx.execute(
-                    "UPDATE browser_sessions SET expires_at_ms=?2 WHERE token_hash=?1",
-                    params![hash.as_slice(), expiry],
-                )
-                .map_err(sqlite_error)?;
-                expires_at_ms = expiry;
-            }
-            tx.commit().map_err(sqlite_error)?;
-            Ok(Some(BrowserSession {
-                principal: PrincipalId::from_uuid(principal.parse().map_err(id_error)?),
-                token,
-                expires_at_ms,
-            }))
-        })
-        .await
+        self.db
+            .with_connection(move |db| {
+                // Fast path: check validity read-only first so normal HTTP requests
+                // take no SQLite write lock; upgrade to IMMEDIATE only when renewal is due.
+                let Some((principal, expires_at_ms)) = lookup_active_session(db, &hash, now_ms)?
+                else {
+                    return Ok(None);
+                };
+                if !needs_renewal(expires_at_ms, now_ms, expiry) {
+                    return Ok(Some(BrowserSession {
+                        principal: PrincipalId::from_uuid(principal.parse().map_err(id_error)?),
+                        token,
+                        expires_at_ms,
+                    }));
+                }
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sqlite_error)?;
+                // Re-validate inside the write transaction so a concurrent logout,
+                // revocation, or passkey removal cannot be resurrected by renewal.
+                let Some((principal, mut expires_at_ms)) =
+                    lookup_active_session(&tx, &hash, now_ms)?
+                else {
+                    return Ok(None);
+                };
+                if needs_renewal(expires_at_ms, now_ms, expiry) {
+                    tx.execute(
+                        "UPDATE browser_sessions SET expires_at_ms=?2 WHERE token_hash=?1",
+                        params![hash.as_slice(), expiry],
+                    )
+                    .map_err(sqlite_error)?;
+                    expires_at_ms = expiry;
+                }
+                tx.commit().map_err(sqlite_error)?;
+                Ok(Some(BrowserSession {
+                    principal: PrincipalId::from_uuid(principal.parse().map_err(id_error)?),
+                    token,
+                    expires_at_ms,
+                }))
+            })
+            .await
     }
 
     /// Revokes this browser only. Repetition and absent cookies are harmless.
@@ -168,17 +173,16 @@ impl BrowserSessions {
         let Some(hash) = cookie_token(headers).and_then(|token| token.digest()) else {
             return Ok(());
         };
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            existing_connection(&path)?
-                .execute(
+        self.db
+            .with_connection(move |db| {
+                db.execute(
                     "DELETE FROM browser_sessions WHERE token_hash=?1",
                     [hash.as_slice()],
                 )
                 .map_err(sqlite_error)?;
-            Ok(())
-        })
-        .await
+                Ok(())
+            })
+            .await
     }
 
     /// Revokes an owner's remembered logins and existing pairing codes atomically.
@@ -186,28 +190,27 @@ impl BrowserSessions {
     /// # Errors
     /// Returns a storage failure.
     pub async fn revoke(&self, principal: PrincipalId) -> Result<(), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut db = existing_connection(&path)?;
-            let tx = db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+        self.db
+            .with_connection(move |db| {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sqlite_error)?;
+                let principal = principal.to_string();
+                // Pairing redemption takes the same write transaction: it either
+                // precedes this revocation and loses its session, or finds no grant.
+                tx.execute(
+                    "DELETE FROM browser_sessions WHERE principal_id=?1",
+                    [&principal],
+                )
                 .map_err(sqlite_error)?;
-            let principal = principal.to_string();
-            // Pairing redemption takes the same write transaction: it either
-            // precedes this revocation and loses its session, or finds no grant.
-            tx.execute(
-                "DELETE FROM browser_sessions WHERE principal_id=?1",
-                [&principal],
-            )
-            .map_err(sqlite_error)?;
-            tx.execute(
-                "DELETE FROM browser_pairings WHERE principal_id=?1",
-                [&principal],
-            )
-            .map_err(sqlite_error)?;
-            tx.commit().map_err(sqlite_error)
-        })
-        .await
+                tx.execute(
+                    "DELETE FROM browser_pairings WHERE principal_id=?1",
+                    [&principal],
+                )
+                .map_err(sqlite_error)?;
+                tx.commit().map_err(sqlite_error)
+            })
+            .await
     }
 
     pub(crate) async fn connection_ticket(
@@ -228,30 +231,53 @@ impl BrowserSessions {
         let expires = now_ms
             .checked_add(60_000)
             .ok_or_else(|| ControlError::store("ticket expiry overflow"))?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut db = existing_connection(&path)?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_error)?;
-            // Recheck inside issuance transaction so logout cannot race a new admission.
-            let principal: Option<String> = tx.query_row("SELECT s.principal_id FROM browser_sessions s
-                LEFT JOIN passkeys p ON p.credential_id=s.credential_id WHERE s.token_hash=?1 AND s.expires_at_ms>?2
-                AND (s.credential_id IS NULL OR p.principal_id=s.principal_id)",
-                params![hash.as_slice(), now_ms], |r| r.get(0)).optional().map_err(sqlite_error)?;
-            let Some(principal) = principal else { return Ok(None) };
-            tx.execute("DELETE FROM browser_connection_tickets WHERE expires_at_ms<=?1", [now_ms]).map_err(sqlite_error)?;
-            insert_ticket(&tx, &ticket_hash, PrincipalId::from_uuid(principal.parse().map_err(id_error)?), &surface, expires)?;
-            tx.commit().map_err(sqlite_error)?;
-            Ok(Some(ticket))
-        }).await
+        self.db
+            .with_connection(move |db| {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sqlite_error)?;
+                // Recheck inside issuance transaction so logout cannot race a new admission.
+                let Some((principal, _)) = lookup_active_session(&tx, &hash, now_ms)? else {
+                    return Ok(None);
+                };
+                tx.execute(
+                    "DELETE FROM browser_connection_tickets WHERE expires_at_ms<=?1",
+                    [now_ms],
+                )
+                .map_err(sqlite_error)?;
+                insert_ticket(
+                    &tx,
+                    &ticket_hash,
+                    PrincipalId::from_uuid(principal.parse().map_err(id_error)?),
+                    &surface,
+                    expires,
+                )?;
+                tx.commit().map_err(sqlite_error)?;
+                Ok(Some(ticket))
+            })
+            .await
     }
 }
 
-pub(crate) fn existing_connection(path: &Path) -> Result<Connection, ControlError> {
-    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(sqlite_error)?;
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;")
-        .map_err(sqlite_error)?;
-    Ok(db)
+fn lookup_active_session(
+    db: &Connection,
+    hash: &[u8; 32],
+    now_ms: i64,
+) -> Result<Option<(String, i64)>, ControlError> {
+    db.query_row(
+        "SELECT s.principal_id, s.expires_at_ms FROM browser_sessions s
+         LEFT JOIN passkeys p ON p.credential_id=s.credential_id
+         WHERE s.token_hash=?1 AND s.expires_at_ms>?2
+         AND (s.credential_id IS NULL OR p.principal_id=s.principal_id)",
+        params![hash.as_slice(), now_ms],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(sqlite_error)
+}
+
+const fn needs_renewal(expires_at_ms: i64, now_ms: i64, expiry: i64) -> bool {
+    expires_at_ms.saturating_sub(now_ms) < expiry.saturating_sub(now_ms) / 2
 }
 
 pub(crate) fn insert_session(

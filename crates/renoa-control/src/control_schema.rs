@@ -1,6 +1,7 @@
+#[cfg(test)]
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{
     ControlError,
@@ -9,7 +10,7 @@ use crate::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 pub(crate) fn initialize(connection: &mut Connection) -> Result<(), ControlError> {
     let version = connection
@@ -35,6 +36,7 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), ControlError
         add_execution_command_causation(connection)?;
     }
     create_continuity_schema(connection)?;
+    migrate_v19_continuity(connection, version)?;
     crate::device_store::create_schema(connection)?;
     crate::node_ownership::create_schema(connection)?;
     if (1..=11).contains(&version) {
@@ -273,7 +275,10 @@ fn create_continuity_schema(connection: &Connection) -> Result<(), ControlError>
                 command_id TEXT PRIMARY KEY REFERENCES commands(command_id) ON DELETE CASCADE,
                 execution_id TEXT NOT NULL UNIQUE,
                 next_sequence INTEGER NOT NULL CHECK(next_sequence >= 0),
-                terminal INTEGER NOT NULL CHECK(terminal IN (0, 1))
+                terminal INTEGER NOT NULL CHECK(terminal IN (0, 1)),
+                terminal_status TEXT CHECK (
+                    terminal_status IS NULL OR terminal_status IN ('idle', 'failed')
+                )
             );
 
             -- A surface's request to stop one command. `delivered` turns on when
@@ -283,18 +288,11 @@ fn create_continuity_schema(connection: &Connection) -> Result<(), ControlError>
                 delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0, 1))
             );
 
-            -- The one place that decides whether a command has settled: its
-            -- execution stream reached a terminal record.
-            CREATE VIEW IF NOT EXISTS command_states AS
-                SELECT commands.rowid AS ordinal,
-                       commands.command_id AS command_id,
-                       commands.task_id AS task_id,
-                       COALESCE(execution_event_streams.terminal, 0) AS settled
-                FROM commands
-                LEFT JOIN execution_event_streams USING (command_id);
+            CREATE INDEX IF NOT EXISTS tasks_principal
+                ON tasks(principal_id, task_id);
 
-            CREATE INDEX IF NOT EXISTS task_events_task_sequence
-                ON task_events(task_id, sequence);",
+            CREATE INDEX IF NOT EXISTS commands_task
+                ON commands(task_id);",
         )
         .map_err(sqlite_error)
 }
@@ -371,6 +369,86 @@ fn legacy_tasks_lack_owner(connection: &Connection) -> Result<bool, ControlError
     Ok(true)
 }
 
+/// Schema 19: drops the redundant `task_events_task_sequence` index (covered by
+/// `UNIQUE(task_id, sequence)`), stores each settled execution's terminal
+/// status on `execution_event_streams`, backfills existing settled streams once
+/// from `task_events`, and exposes `terminal_status` through `command_states`.
+fn migrate_v19_continuity(connection: &mut Connection, version: i64) -> Result<(), ControlError> {
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sqlite_error)?;
+    transaction
+        .execute_batch("DROP INDEX IF EXISTS task_events_task_sequence;")
+        .map_err(sqlite_error)?;
+    let has_terminal_status: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('execution_event_streams')
+                WHERE name = 'terminal_status')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_error)?;
+    if !has_terminal_status {
+        transaction
+            .execute_batch(
+                "ALTER TABLE execution_event_streams ADD COLUMN terminal_status TEXT
+                 CHECK (terminal_status IS NULL OR terminal_status IN ('idle', 'failed'));",
+            )
+            .map_err(sqlite_error)?;
+    }
+    let pending_backfill: Vec<(String, String)> = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT s.command_id, c.task_id
+                 FROM execution_event_streams s
+                 JOIN commands c ON c.command_id = s.command_id
+                 WHERE s.terminal = 1 AND s.terminal_status IS NULL",
+            )
+            .map_err(sqlite_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(sqlite_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_error)?
+    };
+    for (command_id_raw, task_id_raw) in pending_backfill {
+        let command_id = renoa_protocol::CommandId::from_uuid(
+            command_id_raw.parse().map_err(crate::store::id_error)?,
+        );
+        let task_id =
+            crate::TaskId::from_uuid(task_id_raw.parse().map_err(crate::store::id_error)?);
+        let terminal = crate::task_status::terminal_of(&transaction, task_id, command_id)?;
+        let status = crate::task_status::TerminalStatus::from_terminal(&terminal).as_str();
+        transaction
+            .execute(
+                "UPDATE execution_event_streams SET terminal_status = ?2 WHERE command_id = ?1",
+                params![command_id_raw, status],
+            )
+            .map_err(sqlite_error)?;
+    }
+    // The one place that decides whether a command has settled and its terminal
+    // status: its execution stream reached a terminal record.
+    transaction
+        .execute_batch(
+            "DROP VIEW IF EXISTS command_states;
+             CREATE VIEW command_states AS
+                 SELECT commands.rowid AS ordinal,
+                        commands.command_id AS command_id,
+                        commands.task_id AS task_id,
+                        COALESCE(execution_event_streams.terminal, 0) AS settled,
+                        execution_event_streams.terminal_status AS terminal_status
+                 FROM commands
+                 LEFT JOIN execution_event_streams USING (command_id);",
+        )
+        .map_err(sqlite_error)?;
+    transaction.commit().map_err(sqlite_error)
+}
+
+#[cfg(test)]
 pub(crate) fn open_connection(path: &Path) -> Result<Connection, ControlError> {
     let connection = Connection::open(path).map_err(sqlite_error)?;
     connection

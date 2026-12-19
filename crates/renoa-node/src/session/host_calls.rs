@@ -25,7 +25,9 @@ pub(super) struct IncomingCall {
 
 pub(super) struct HostCalls {
     runtime: Arc<NodeRuntime>,
-    running: JoinSet<ClientMessage>,
+    /// Pre-serialized `ClientMessage::CompleteHostCall` JSON frames that already
+    /// passed the WebSocket message size check, avoiding a second serialization.
+    running: JoinSet<Option<String>>,
 }
 
 impl HostCalls {
@@ -56,10 +58,10 @@ impl HostCalls {
         });
     }
 
-    /// The next finished call's answer. Only polled while a call runs.
-    pub(super) async fn finished(&mut self) -> Option<ClientMessage> {
+    /// The next finished call's pre-serialized JSON frame. Only polled while a call runs.
+    pub(super) async fn finished(&mut self) -> Option<String> {
         match self.running.join_next().await? {
-            Ok(message) => Some(message),
+            Ok(message) => message,
             Err(error) => {
                 node_log::event(
                     "error",
@@ -72,21 +74,32 @@ impl HostCalls {
     }
 }
 
-/// The answer message, or a fixed one when the real answer cannot be relayed.
-fn answer(call_id: Uuid, reply: Reply) -> ClientMessage {
+/// The pre-serialized answer frame, or a fixed one when the real answer cannot
+/// be relayed. Serializing once avoids re-encoding up-to-1 MiB bodies on send.
+fn answer(call_id: Uuid, reply: Reply) -> Option<String> {
     let message = ClientMessage::CompleteHostCall {
         call_id,
         status: reply.status,
         body: reply.body,
     };
-    match serde_json::to_vec(&message) {
-        Ok(encoded) if encoded.len() <= MAX_APPLICATION_MESSAGE_BYTES => message,
+    match serde_json::to_string(&message) {
+        Ok(encoded) if encoded.len() <= MAX_APPLICATION_MESSAGE_BYTES => Some(encoded),
         _ => {
             let reply = Reply::too_large();
-            ClientMessage::CompleteHostCall {
+            match serde_json::to_string(&ClientMessage::CompleteHostCall {
                 call_id,
                 status: reply.status,
                 body: reply.body,
+            }) {
+                Ok(encoded) => Some(encoded),
+                Err(error) => {
+                    node_log::event(
+                        "error",
+                        "host_call_encode_failed",
+                        &serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                    );
+                    None
+                }
             }
         }
     }
@@ -102,7 +115,10 @@ mod tests {
             status: 200,
             body: "x".repeat(MAX_APPLICATION_MESSAGE_BYTES),
         };
-        let ClientMessage::CompleteHostCall { status, body, .. } = answer(Uuid::new_v4(), large)
+        let encoded = answer(Uuid::new_v4(), large).expect("fallback answer frame");
+        assert!(encoded.len() <= MAX_APPLICATION_MESSAGE_BYTES);
+        let ClientMessage::CompleteHostCall { status, body, .. } =
+            serde_json::from_str(&encoded).expect("valid wire JSON")
         else {
             panic!("an answer is a completion");
         };
@@ -113,7 +129,9 @@ mod tests {
             status: 200,
             body: "{}".to_owned(),
         };
-        let ClientMessage::CompleteHostCall { status, body, .. } = answer(Uuid::new_v4(), fits)
+        let encoded = answer(Uuid::new_v4(), fits).expect("normal answer frame");
+        let ClientMessage::CompleteHostCall { status, body, .. } =
+            serde_json::from_str(&encoded).expect("valid wire JSON")
         else {
             panic!("an answer is a completion");
         };

@@ -1,20 +1,16 @@
 //! Which authenticated connections are live: activating a device or browser
 //! peer after it authenticates, and forgetting it when it ends.
 
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
     DeviceId, ErrorCode, JSON_WS_VERSION, PeerIdentity, ServerMessage,
     coordinator::{CoordinatorState, NodeConnection},
-    wire::{cleanup_connection, send_control_error, send_error},
+    wire::{Outgoing, send_control_error, send_error},
 };
 
-pub(crate) async fn activate_ticket_peer(
-    peer: &PeerIdentity,
-    outgoing: &mpsc::Sender<ServerMessage>,
-) -> bool {
+pub(crate) async fn activate_ticket_peer(peer: &PeerIdentity, outgoing: &Outgoing) -> bool {
     if !matches!(peer, PeerIdentity::Surface { .. }) {
         return false;
     }
@@ -37,94 +33,72 @@ pub(crate) struct DeviceLogin {
 /// credential it connected with is still the device's: a revocation or a
 /// repeat sign-in that committed while the connection was proving its key
 /// would otherwise end only the sessions registered by then.
+///
+/// Initial activation frames (`Authenticated`, pending executions, and pending
+/// stops) are queued atomically as one non-blocking `OutboundFrame::Batch`
+/// before inserting the node into `state.nodes`, so `connection_lifecycle` is
+/// never held across socket backpressure while preserving strict frame order.
 pub(crate) async fn activate_device(
     state: &CoordinatorState,
     login: &DeviceLogin,
     peer: &PeerIdentity,
     connection_id: Uuid,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     cancelled: &CancellationToken,
 ) -> bool {
     let device_id = login.device_id;
+    let node_id = match *peer {
+        PeerIdentity::Node { node_id } => Some(node_id),
+        PeerIdentity::Surface { .. } => None,
+    };
     let lifecycle = state.connection_lifecycle.lock().await;
-    let active = match state
+    let snapshot = state
         .store
-        .device_accepts(device_id, login.credential_hash)
-        .await
-    {
-        Ok(active) => active,
+        .load_activation_snapshot(device_id, login.credential_hash, node_id)
+        .await;
+    let (pending, pending_stops) = match snapshot {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            drop(lifecycle);
+            send_error(
+                outgoing,
+                None,
+                ErrorCode::AuthenticationFailed,
+                "authentication failed",
+            )
+            .await;
+            return false;
+        }
         Err(error) => {
+            drop(lifecycle);
             send_control_error(outgoing, None, &error).await;
             return false;
         }
     };
-    if !active {
-        send_error(
-            outgoing,
-            None,
-            ErrorCode::AuthenticationFailed,
-            "authentication failed",
-        )
-        .await;
-        return false;
-    }
-    let (pending, pending_stops) = if let PeerIdentity::Node { node_id } = *peer {
-        state.nodes.lock().await.remove(&node_id);
-        let snapshot = tokio::try_join!(
-            state.store.load_pending_executions(node_id),
-            state.store.load_pending_stops(node_id),
-        );
-        match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                send_control_error(outgoing, None, &error).await;
-                return false;
-            }
-        }
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    register_session(state, device_id, connection_id, cancelled.clone()).await;
-    if outgoing
-        .send(ServerMessage::Authenticated {
-            version: JSON_WS_VERSION,
-        })
-        .await
-        .is_err()
-    {
-        cleanup_connection(state, peer, connection_id).await;
-        cleanup_session(state, device_id, connection_id).await;
-        return false;
-    }
+    let mut initial = Vec::with_capacity(1 + pending.len() + pending_stops.len());
+    initial.push(ServerMessage::Authenticated {
+        version: JSON_WS_VERSION,
+    });
     for execution in pending {
-        if outgoing
-            .send(ServerMessage::Execute {
-                task_id: execution.task_id,
-                command: execution.command,
-            })
-            .await
-            .is_err()
-        {
-            cleanup_session(state, device_id, connection_id).await;
-            return false;
-        }
+        initial.push(ServerMessage::Execute {
+            task_id: execution.task_id,
+            command: execution.command,
+        });
     }
     // After the executions, so the node has admitted a command before it is
     // told to stop it.
     for stop in pending_stops {
-        if outgoing
-            .send(ServerMessage::Stop {
-                task_id: stop.task_id,
-                command_id: stop.command_id,
-            })
-            .await
-            .is_err()
-        {
-            cleanup_session(state, device_id, connection_id).await;
-            return false;
-        }
+        initial.push(ServerMessage::Stop {
+            task_id: stop.task_id,
+            command_id: stop.command_id,
+        });
     }
-    if let PeerIdentity::Node { node_id } = *peer {
+    if outgoing.try_send_batch(initial).is_err() {
+        drop(lifecycle);
+        return false;
+    }
+    register_session(state, device_id, connection_id, cancelled.clone()).await;
+    if let Some(node_id) = node_id {
         state.nodes.lock().await.insert(
             node_id,
             NodeConnection {

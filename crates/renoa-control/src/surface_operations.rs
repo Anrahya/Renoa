@@ -3,18 +3,18 @@
 use std::sync::Arc;
 
 use renoa_protocol::{CommandId, CommandInput, PrincipalId, SurfaceRef};
-use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ControlError, ErrorCode, ServerMessage, TaskId, TaskSpec, control_log,
+    ControlError, ServerMessage, TaskId, TaskSpec, control_log,
     coordinator::CoordinatorState,
     device_admin::{self, SurfaceSession},
     host_calls::HostRequest,
-    host_control_rcp, live_activity,
+    host_control_rcp,
     operations::SurfaceOperation,
     store::CommandAdmission,
-    wire::{publish_task_event, send_control_error, send_error, send_reply, task_sender},
+    task_attachment::{AttachRequest, attach_surface},
+    wire::{Outgoing, publish_task_event, send_control_error, send_reply},
 };
 
 #[expect(
@@ -23,7 +23,7 @@ use crate::{
 )]
 pub(crate) async fn handle_surface_operation(
     state: Arc<CoordinatorState>,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     connection_cancelled: &CancellationToken,
     session: SurfaceSession,
     request_id: u64,
@@ -92,11 +92,13 @@ pub(crate) async fn handle_surface_operation(
                 state,
                 outgoing.clone(),
                 connection_cancelled.child_token(),
-                request_id,
-                task_id,
-                after_sequence,
-                principal_id,
-                live,
+                AttachRequest {
+                    request_id,
+                    task_id,
+                    after_sequence,
+                    principal_id,
+                    live_activity: live,
+                },
             )
             .await
             {
@@ -135,95 +137,6 @@ pub(crate) async fn handle_surface_operation(
             send_reply(outgoing, request_id, result).await;
         }
     }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "these values are the complete authenticated attachment request"
-)]
-pub(crate) async fn attach_surface(
-    state: Arc<CoordinatorState>,
-    outgoing: mpsc::Sender<ServerMessage>,
-    cancelled: CancellationToken,
-    request_id: u64,
-    task_id: TaskId,
-    after_sequence: Option<u64>,
-    principal_id: PrincipalId,
-    wants_live_activity: bool,
-) -> Result<(), ControlError> {
-    // Reject unknown tasks before allocating their long-lived broadcaster. The
-    // suffix is read after subscription to preserve the replay-to-live boundary.
-    let task = state
-        .store
-        .load_task_for_principal(task_id, principal_id)
-        .await?;
-    let mut live = task_sender(&state, task_id).await.subscribe();
-    let suffix = state
-        .store
-        .load_suffix(task_id, principal_id, after_sequence)
-        .await?;
-    // Live frames are subscribed after the suffix is read. A frame published
-    // before a replayed record was published before this point and is never
-    // received, and every record committed from here on is forwarded live,
-    // after the frames that preceded it.
-    let mut live_frames = if wants_live_activity {
-        Some(live_activity::subscribe(&state, task_id, task.node_id).await)
-    } else {
-        None
-    };
-    outgoing
-        .send(ServerMessage::Attached {
-            request_id,
-            task_id,
-            through_sequence: suffix.through_sequence,
-        })
-        .await
-        .map_err(|_| ControlError::invalid("surface disconnected during attachment"))?;
-    for event in suffix.events {
-        outgoing
-            .send(ServerMessage::TaskEvent { event })
-            .await
-            .map_err(|_| ControlError::invalid("surface disconnected during replay"))?;
-    }
-    let through_sequence = suffix.through_sequence;
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = cancelled.cancelled() => return,
-                frame = live_activity::next_frame(&mut live_frames) => match frame {
-                    // Live frames are best effort: a full queue drops a frame,
-                    // and a receiver that fell behind skips ahead without
-                    // asking the surface to replay. The surface sees the gap
-                    // in the frames' sequence.
-                    Ok(frame) => live_activity::forward(&outgoing, task_id, frame),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => live_frames = None,
-                },
-                event = live.recv() => match event {
-                    Ok(event) if through_sequence.is_none_or(|sequence| event.sequence > sequence) => {
-                        // Frames the node published before this record go first.
-                        live_activity::forward_waiting(&mut live_frames, &outgoing, task_id);
-                        if outgoing.send(ServerMessage::TaskEvent { event }).await.is_err() {
-                            return;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        send_error(
-                            &outgoing,
-                            None,
-                            ErrorCode::ReplayRequired,
-                            "surface fell behind; reconnect with its last task sequence",
-                        )
-                        .await;
-                        return;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                }
-            }
-        }
-    });
-    Ok(())
 }
 
 async fn list_tasks(
@@ -288,7 +201,7 @@ async fn stop_command(
 )]
 async fn submit_command(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     task_id: TaskId,
     command_id: CommandId,

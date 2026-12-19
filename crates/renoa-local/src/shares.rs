@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::{
     host::catalog::{self, HostCatalogError},
     uploads::{MAX_UPLOAD_BYTES, UPLOAD_PART_BYTES},
-    workspace::hex_sha256,
+    workspace::stream_sha256,
 };
 
 /// The largest file an agent may share: the most a person may upload, so a
@@ -210,10 +210,8 @@ impl Shares {
             if size > MAX_SHARE_BYTES {
                 return Err(ShareError::TooLarge { size });
             }
-            let mut bytes = Vec::new();
             // A file that grew since it was measured is read only to the limit.
-            opened.take(MAX_SHARE_BYTES + 1).read_to_end(&mut bytes)?;
-            let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            let (size, sha256) = stream_sha256(opened.take(MAX_SHARE_BYTES + 1))?;
             if size > MAX_SHARE_BYTES {
                 return Err(ShareError::TooLarge { size });
             }
@@ -221,7 +219,7 @@ impl Shares {
                 media_type: media_type(&name),
                 name,
                 size,
-                sha256: hex_sha256(&bytes),
+                sha256,
                 part_bytes: PART,
                 parts: size.div_ceil(PART),
             })

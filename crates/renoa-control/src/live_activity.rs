@@ -9,10 +9,14 @@
 //! durable `assistant_message` record supersedes whatever live text a surface
 //! showed.
 
-use renoa_protocol::{CommandId, LiveActivity};
-use tokio::sync::{broadcast, mpsc};
+use std::sync::Arc;
 
-use crate::{NodeId, ServerMessage, TaskId, control_log, coordinator::CoordinatorState};
+use renoa_protocol::{CommandId, LiveActivity};
+use tokio::sync::broadcast;
+
+use crate::{
+    NodeId, ServerMessage, TaskId, control_log, coordinator::CoordinatorState, wire::Outgoing,
+};
 
 pub(crate) const LIVE_BROADCAST_CAPACITY: usize = 256;
 // A broadcast channel rounds its capacity up to a power of two, and
@@ -31,14 +35,52 @@ pub(crate) struct LiveFrame {
     pub(crate) activity: LiveActivity,
 }
 
+/// Active subscription to a task's live activity that prunes `live_channels`
+/// once the last subscriber detaches.
+pub(crate) struct LiveSubscription {
+    state: Arc<CoordinatorState>,
+    task_id: TaskId,
+    receiver: Option<broadcast::Receiver<LiveFrame>>,
+}
+
+impl LiveSubscription {
+    /// Drops the receiver and removes the live channel if no receivers remain.
+    pub(crate) async fn close(mut self) {
+        drop(self.receiver.take());
+        prune_live_channel(&self.state, self.task_id).await;
+    }
+}
+
+impl Drop for LiveSubscription {
+    fn drop(&mut self) {
+        if let Some(receiver) = self.receiver.take() {
+            drop(receiver);
+            if let Ok(mut channels) = self.state.live_channels.try_lock() {
+                if channels
+                    .get(&self.task_id)
+                    .is_some_and(|channel| channel.sender.receiver_count() == 0)
+                {
+                    channels.remove(&self.task_id);
+                }
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let state = Arc::clone(&self.state);
+                let task_id = self.task_id;
+                handle.spawn(async move {
+                    prune_live_channel(&state, task_id).await;
+                });
+            }
+        }
+    }
+}
+
 /// Subscribes to `task_id`'s live activity. `node_id` is the task's bound
 /// node, which only an authorized attachment knows.
 pub(crate) async fn subscribe(
-    state: &CoordinatorState,
+    state: &Arc<CoordinatorState>,
     task_id: TaskId,
     node_id: NodeId,
-) -> broadcast::Receiver<LiveFrame> {
-    state
+) -> LiveSubscription {
+    let receiver = state
         .live_channels
         .lock()
         .await
@@ -48,7 +90,22 @@ pub(crate) async fn subscribe(
             sender: broadcast::channel(LIVE_BROADCAST_CAPACITY).0,
         })
         .sender
-        .subscribe()
+        .subscribe();
+    LiveSubscription {
+        state: Arc::clone(state),
+        task_id,
+        receiver: Some(receiver),
+    }
+}
+
+async fn prune_live_channel(state: &CoordinatorState, task_id: TaskId) {
+    let mut channels = state.live_channels.lock().await;
+    if channels
+        .get(&task_id)
+        .is_some_and(|channel| channel.sender.receiver_count() == 0)
+    {
+        channels.remove(&task_id);
+    }
 }
 
 /// Relays a frame a node published. With no live subscriber the frame goes
@@ -73,7 +130,9 @@ pub(crate) async fn relay(
         );
         return;
     }
-    // No receiver left is the same as no subscriber.
+    if channel.sender.receiver_count() == 0 {
+        return;
+    }
     let _ = channel.sender.send(LiveFrame {
         command_id,
         activity,
@@ -82,17 +141,17 @@ pub(crate) async fn relay(
 
 /// The next live frame, or never when the attachment did not ask for them.
 pub(crate) async fn next_frame(
-    frames: &mut Option<broadcast::Receiver<LiveFrame>>,
+    frames: &mut Option<LiveSubscription>,
 ) -> Result<LiveFrame, broadcast::error::RecvError> {
-    match frames {
-        Some(frames) => frames.recv().await,
+    match frames.as_mut().and_then(|sub| sub.receiver.as_mut()) {
+        Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
     }
 }
 
 /// Hands a frame to a surface's connection without waiting for room: a full
 /// queue drops it.
-pub(crate) fn forward(outgoing: &mpsc::Sender<ServerMessage>, task_id: TaskId, frame: LiveFrame) {
+pub(crate) fn forward(outgoing: &Outgoing, task_id: TaskId, frame: LiveFrame) {
     let LiveFrame {
         command_id,
         activity,
@@ -110,11 +169,11 @@ pub(crate) fn forward(outgoing: &mpsc::Sender<ServerMessage>, task_id: TaskId, f
 /// every frame published before the record is waiting by then. A frame
 /// published right after the record may go first as well.
 pub(crate) fn forward_waiting(
-    frames: &mut Option<broadcast::Receiver<LiveFrame>>,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    frames: &mut Option<LiveSubscription>,
+    outgoing: &Outgoing,
     task_id: TaskId,
 ) {
-    let Some(receiver) = frames.as_mut() else {
+    let Some(receiver) = frames.as_mut().and_then(|sub| sub.receiver.as_mut()) else {
         return;
     };
     // Bounded by what the channel holds (and the lag report that may precede

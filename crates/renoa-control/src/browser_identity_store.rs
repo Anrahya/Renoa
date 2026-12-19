@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use renoa_protocol::{PrincipalId, SurfaceRef};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -7,12 +7,11 @@ use webauthn_rs::prelude::{Passkey, PasskeyAuthentication, PasskeyRegistration};
 
 use crate::{
     ControlError, PasskeyBootstrapToken,
-    control_schema::open_connection,
     device_key::DeviceRegistration,
     device_store::{save_sign_in, take_sign_in},
     identity::Secret as _,
     identity_store::timestamp_millis,
-    store::{ControlStore, blocking, id_error, json_error, sqlite_error},
+    store::{ControlStore, id_error, json_error, sqlite_error},
 };
 
 pub(crate) const MAX_ACTIVE_CEREMONIES: i64 = 64;
@@ -48,9 +47,7 @@ impl ControlStore {
             .digest()
             .ok_or_else(|| ControlError::store("generated an invalid passkey bootstrap token"))?;
         let expires_at_ms = timestamp_millis(expires_at)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             connection
                 .execute(
                     "INSERT INTO passkey_bootstraps (token_hash, principal_id, expires_at_ms)
@@ -77,9 +74,7 @@ impl ControlStore {
             .digest()
             .ok_or_else(ControlError::authentication_failed)?;
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let principal_id = connection
                 .query_row(
                     "SELECT principal_id FROM passkey_bootstraps
@@ -93,7 +88,7 @@ impl ControlStore {
             let principal_id = parse_principal(&principal_id)?;
             Ok(RegistrationBootstrap {
                 principal_id,
-                passkeys: load_passkeys(&connection, principal_id)?,
+                passkeys: load_passkeys(connection, principal_id)?,
             })
         })
         .await
@@ -120,9 +115,7 @@ impl ControlStore {
         let state_json = serde_json::to_string(&state).map_err(json_error)?;
         let expires_at_ms = timestamp_millis(expires_at)?;
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -179,9 +172,7 @@ impl ControlStore {
         now: SystemTime,
     ) -> Result<RegistrationCeremony, ControlError> {
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -225,10 +216,8 @@ impl ControlStore {
         &self,
         principal_id: PrincipalId,
     ) -> Result<Vec<Passkey>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
-            let passkeys = load_passkeys(&connection, principal_id)?;
+        self.with_connection(move |connection| {
+            let passkeys = load_passkeys(connection, principal_id)?;
             if passkeys.is_empty() {
                 return Err(ControlError::authentication_failed());
             }
@@ -254,9 +243,7 @@ impl ControlStore {
         let state_json = serde_json::to_string(&state).map_err(json_error)?;
         let expires_at_ms = timestamp_millis(expires_at)?;
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -290,9 +277,7 @@ impl ControlStore {
         now: SystemTime,
     ) -> Result<AuthenticationCeremony, ControlError> {
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

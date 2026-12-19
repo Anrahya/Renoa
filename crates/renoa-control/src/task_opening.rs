@@ -5,22 +5,20 @@
 //! A task opening is durable and idempotent on its task identity: an exact
 //! retry converges on the original task even after its node goes offline.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 use renoa_protocol::{PrincipalId, TargetCard};
 use rusqlite::{OptionalExtension, TransactionBehavior};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
     ControlError, ErrorCode, NodeId, PeerIdentity, ServerMessage, TargetSummary, TaskId, TaskSpec,
     control_log,
-    control_schema::open_connection,
     coordinator::CoordinatorState,
     node_messages::node_connection_is_current,
     node_ownership::node_owner,
-    store::{ControlStore, blocking, id_error, insert_task, json_error, sqlite_error},
-    wire::{send_control_error, send_error},
+    store::{ControlStore, id_error, insert_task, json_error, sqlite_error},
+    wire::{Outgoing, send_control_error, send_error},
 };
 
 const MAX_ADVERTISED_TARGETS: usize = 256;
@@ -118,7 +116,7 @@ fn validate_targets(targets: Vec<TargetCard>) -> Result<Vec<TargetCard>, Control
 /// agent finds the other agents it may message.
 pub(crate) async fn handle_list_targets(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     peer: &PeerIdentity,
     connection_id: Uuid,
     request_id: u64,
@@ -236,9 +234,7 @@ impl ControlStore {
         &self,
         principal_id: PrincipalId,
     ) -> Result<Vec<NodeId>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let mut statement = connection
                 .prepare("SELECT node_id FROM node_owners WHERE principal_id = ?1")
                 .map_err(sqlite_error)?;
@@ -261,9 +257,7 @@ impl ControlStore {
         task: TaskSpec,
         availability: Availability,
     ) -> Result<Opening, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

@@ -166,3 +166,73 @@ fn event(execution_id: ExecutionId, sequence: u64, kind: ExecutionEventKind) -> 
         kind,
     }
 }
+
+#[test]
+fn incremental_publication_batch_matches_exact_wire_byte_boundary() {
+    let task_id = TaskId::new();
+    let command_id = CommandId::new();
+    let execution_id = ExecutionId::from_uuid(Uuid::new_v4());
+
+    // Empty input stays empty.
+    assert!(
+        publication_batch(task_id, command_id, Vec::new())
+            .expect("empty batch")
+            .is_empty()
+    );
+
+    // Multi-event batch with quotes and multi-byte UTF-8: verify exact byte
+    // agreement between incremental sizing and full serde_json::to_vec.
+    let first = event(
+        execution_id,
+        0,
+        ExecutionEventKind::AssistantMessage {
+            text: "héllo \"world\" 😀".to_owned(),
+        },
+    );
+    let empty_second = event(
+        execution_id,
+        1,
+        ExecutionEventKind::AssistantMessage {
+            text: String::new(),
+        },
+    );
+    let two_len = serde_json::to_vec(&ClientMessage::PublishExecutionEvents {
+        task_id,
+        command_id,
+        events: vec![first.clone(), empty_second],
+    })
+    .expect("encode")
+    .len();
+    let remaining_for_exact_fit = MAX_APPLICATION_MESSAGE_BYTES - two_len;
+
+    // Case 1: second event lands on EXACTLY MAX_APPLICATION_MESSAGE_BYTES -> both fit!
+    let exact_second = event(
+        execution_id,
+        1,
+        ExecutionEventKind::AssistantMessage {
+            text: "a".repeat(remaining_for_exact_fit),
+        },
+    );
+    let exact_batch = publication_batch(task_id, command_id, vec![first.clone(), exact_second])
+        .expect("exact fit");
+    assert_eq!(exact_batch.len(), 2);
+    let exact_wire = serde_json::to_vec(&ClientMessage::PublishExecutionEvents {
+        task_id,
+        command_id,
+        events: exact_batch,
+    })
+    .expect("encode exact");
+    assert_eq!(exact_wire.len(), MAX_APPLICATION_MESSAGE_BYTES);
+
+    // Case 2: one extra byte crosses MAX_APPLICATION_MESSAGE_BYTES -> splits to 1 event!
+    let over_by_one = event(
+        execution_id,
+        1,
+        ExecutionEventKind::AssistantMessage {
+            text: "a".repeat(remaining_for_exact_fit + 1),
+        },
+    );
+    let split_batch =
+        publication_batch(task_id, command_id, vec![first, over_by_one]).expect("split at +1 byte");
+    assert_eq!(split_batch.len(), 1);
+}

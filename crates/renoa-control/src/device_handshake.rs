@@ -4,13 +4,12 @@
 
 use axum::extract::ws::WebSocket;
 use futures_util::stream::SplitStream;
-use tokio::sync::mpsc;
 
 use crate::{
     ClientMessage, DeviceId, ErrorCode, ServerMessage, control_log,
     device_key::{DevicePublicKey, DeviceSignature},
     identity::random_nonce,
-    wire::{next_application_message, send_control_error, send_error},
+    wire::{Outgoing, next_application_message, send_control_error, send_error},
 };
 
 /// Challenges the connection of `device_id` and waits for its proof. Returns
@@ -18,7 +17,7 @@ use crate::{
 /// been answered and must be closed.
 pub(crate) async fn prove_possession(
     receiver: &mut SplitStream<WebSocket>,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     device_id: DeviceId,
     key: &DevicePublicKey,
 ) -> bool {

@@ -5,12 +5,12 @@
 use std::{sync::Arc, time::SystemTime};
 
 use renoa_protocol::{PrincipalId, SurfaceRef};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 use crate::{
     DeviceCode, DeviceId, ErrorCode, ServerMessage, control_log,
     coordinator::CoordinatorState,
-    wire::{send_control_error, send_error, send_reply},
+    wire::{Outgoing, send_control_error, send_error, send_reply},
 };
 
 /// How a surface connection proved itself. It decides whether the connection
@@ -80,7 +80,7 @@ pub(crate) struct SurfaceSession {
 
 pub(crate) async fn list_devices(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
 ) {
@@ -100,7 +100,7 @@ pub(crate) async fn list_devices(
 
 pub(crate) async fn revoke_device(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
     device_id: DeviceId,
@@ -143,7 +143,7 @@ pub(crate) async fn revoke_device(
 /// as this connection's principal once it collects.
 pub(crate) async fn approve_device(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
     code: &DeviceCode,
@@ -188,11 +188,7 @@ pub(crate) async fn approve_device(
     }
 }
 
-async fn allowed(
-    outgoing: &mpsc::Sender<ServerMessage>,
-    request_id: u64,
-    authority: Authority,
-) -> bool {
+async fn allowed(outgoing: &Outgoing, request_id: u64, authority: Authority) -> bool {
     if authority.is_person_bound() {
         return true;
     }

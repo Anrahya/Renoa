@@ -24,8 +24,8 @@ use crate::{
     session_registry::{DeviceLogin, activate_device, activate_ticket_peer, cleanup_session},
     surface_operations::handle_surface_operation,
     wire::{
-        InboundMessage, classify_message, cleanup_connection, next_application_message,
-        send_control_error, send_error,
+        InboundMessage, OutboundFrame, Outgoing, classify_message, cleanup_connection,
+        next_application_message, send_control_error, send_error,
     },
 };
 
@@ -63,7 +63,7 @@ pub(crate) async fn upgrade_connection(
 async fn serve_connection(state: Arc<CoordinatorState>, socket: axum::extract::ws::WebSocket) {
     let connection_id = Uuid::new_v4();
     let (wire_sender, mut wire_receiver) = socket.split();
-    let (outgoing, outbound) = mpsc::channel::<ServerMessage>(OUTBOUND_CAPACITY);
+    let (outgoing, outbound) = Outgoing::channel(OUTBOUND_CAPACITY);
     let connection_cancelled = CancellationToken::new();
     let writer = spawn_writer(wire_sender, outbound, connection_cancelled.clone());
     let Ok(Some(authenticated)) = timeout(
@@ -125,7 +125,7 @@ async fn serve_connection(state: Arc<CoordinatorState>, socket: axum::extract::w
 async fn serve_messages(
     state: Arc<CoordinatorState>,
     receiver: &mut futures_util::stream::SplitStream<axum::extract::ws::WebSocket>,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     cancelled: &CancellationToken,
     peer: &PeerIdentity,
     authority: Authority,
@@ -230,7 +230,7 @@ async fn serve_messages(
 
 fn spawn_writer(
     mut wire_sender: futures_util::stream::SplitSink<axum::extract::ws::WebSocket, Message>,
-    mut outbound: mpsc::Receiver<ServerMessage>,
+    mut outbound: mpsc::Receiver<OutboundFrame>,
     cancelled: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -239,7 +239,7 @@ fn spawn_writer(
             TRANSPORT_KEEPALIVE_INTERVAL,
         );
         keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
+        'writer: loop {
             tokio::select! {
                 biased;
                 () = cancelled.cancelled() => {
@@ -250,24 +250,57 @@ fn spawn_writer(
                     // task cannot keep a cancelled connection open.
                     outbound.close();
                     let _ = timeout(CLOSE_FLUSH_DEADLINE, async {
-                        while let Ok(message) = outbound.try_recv() {
-                            if !write_frame(&mut wire_sender, &message).await {
-                                break;
+                        while let Ok(frame) = outbound.try_recv() {
+                            match frame {
+                                OutboundFrame::Message(message) => {
+                                    if !write_frame(&mut wire_sender, &message).await {
+                                        break;
+                                    }
+                                }
+                                OutboundFrame::PreSerialized(json) => {
+                                    if wire_sender.send(Message::Text(json.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                // Do not flush activation bursts or anything queued behind
+                                // an unsent activation burst to a cancelled/revoked peer.
+                                OutboundFrame::Batch(_) => break,
                             }
                         }
                     })
                     .await;
-                    break;
+                    break 'writer;
                 }
-                message = outbound.recv() => {
-                    let Some(message) = message else { break };
-                    if !write_frame(&mut wire_sender, &message).await {
-                        break;
+                frame = outbound.recv() => {
+                    let Some(frame) = frame else { break 'writer };
+                    match frame {
+                        OutboundFrame::Message(message) => {
+                            if !write_frame(&mut wire_sender, &message).await {
+                                break 'writer;
+                            }
+                        }
+                        OutboundFrame::PreSerialized(json) => {
+                            if wire_sender.send(Message::Text(json.into())).await.is_err() {
+                                break 'writer;
+                            }
+                        }
+                        OutboundFrame::Batch(messages) => {
+                            for message in messages {
+                                let ok = tokio::select! {
+                                    biased;
+                                    () = cancelled.cancelled() => break 'writer,
+                                    ok = write_frame(&mut wire_sender, &message) => ok,
+                                };
+                                if !ok {
+                                    break 'writer;
+                                }
+                            }
+                        }
                     }
                 }
                 _ = keepalive.tick() => {
                     if wire_sender.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
+                        break 'writer;
                     }
                 }
             }
@@ -307,7 +340,7 @@ async fn write_frame(
 async fn read_peer(
     state: &CoordinatorState,
     receiver: &mut futures_util::stream::SplitStream<axum::extract::ws::WebSocket>,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
 ) -> Option<AuthenticatedPeer> {
     let message = next_application_message(receiver, outgoing).await?;
     let authenticated = match message {
@@ -414,7 +447,7 @@ async fn read_peer(
 /// connects again with its credentials.
 async fn enroll(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     version: u32,
     token: EnrollmentToken,
 ) {
@@ -434,7 +467,7 @@ async fn enroll(
     }
 }
 
-async fn check_version(outgoing: &mpsc::Sender<ServerMessage>, version: u32) -> bool {
+async fn check_version(outgoing: &Outgoing, version: u32) -> bool {
     if version != JSON_WS_VERSION {
         send_error(
             outgoing,
@@ -447,3 +480,6 @@ async fn check_version(outgoing: &mpsc::Sender<ServerMessage>, version: u32) -> 
     }
     true
 }
+
+#[cfg(test)]
+mod tests;

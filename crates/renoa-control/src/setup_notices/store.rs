@@ -1,6 +1,6 @@
 //! Where the coordinator keeps notice keys and sealed notices.
 
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use renoa_protocol::PrincipalId;
@@ -11,10 +11,9 @@ use super::{MAX_LISTED_NOTICES, MAX_SEALED_NOTICE_BYTES};
 use crate::{
     ControlError, DeviceId, DeviceNoticeKey, HeldNotice, NodeId, NoticeKey, PeerIdentity,
     SealedNotice,
-    control_schema::open_connection,
     identity_store::timestamp_millis,
     node_ownership::node_owner,
-    store::{ControlStore, blocking, id_error, json_error, sqlite_error},
+    store::{ControlStore, id_error, json_error, sqlite_error},
 };
 
 /// Keys and notices, keyed by device. `principal_id` is the device's
@@ -94,9 +93,7 @@ impl ControlStore {
         device_id: DeviceId,
         key: NoticeKey,
     ) -> Result<(), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -125,10 +122,8 @@ impl ControlStore {
         &self,
         device_id: DeviceId,
     ) -> Result<Vec<HeldNotice>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
+        self.with_connection(move |connection| {
             let now_ms = now_ms()?;
-            let connection = open_connection(&path)?;
             connection
                 .execute(
                     "DELETE FROM setup_notices WHERE expires_at_ms <= ?1",
@@ -171,9 +166,8 @@ impl ControlStore {
         device_id: DeviceId,
         notice_id: Uuid,
     ) -> Result<(), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            open_connection(&path)?
+        self.with_connection(move |connection| {
+            connection
                 .execute(
                     "DELETE FROM setup_notices WHERE notice_id = ?1 AND device_id = ?2",
                     params![notice_id.to_string(), device_id.to_string()],
@@ -189,10 +183,8 @@ impl ControlStore {
         &self,
         node_id: NodeId,
     ) -> Result<Vec<DeviceNoticeKey>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
-            let principal_id = owner(&connection, node_id)?;
+        self.with_connection(move |connection| {
+            let principal_id = owner(connection, node_id)?;
             let mut statement = connection
                 .prepare(
                     "SELECT k.device_id, k.public_key
@@ -227,9 +219,7 @@ impl ControlStore {
         node_id: NodeId,
         notice: SealedNotice,
     ) -> Result<Option<PrincipalId>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -294,9 +284,7 @@ impl ControlStore {
         node_id: NodeId,
         notice_ids: Vec<Uuid>,
     ) -> Result<(), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection.transaction().map_err(sqlite_error)?;
             for notice_id in notice_ids {
                 transaction
