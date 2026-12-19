@@ -4,16 +4,15 @@
 //! recorded owner keeps serving the tasks an operator created for it, but no
 //! surface can open another task there.
 
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use renoa_protocol::PrincipalId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     ControlError, EnrollmentToken, NodeId, PeerIdentity,
-    control_schema::open_connection,
     identity_store::PendingEnrollment,
-    store::{ControlStore, blocking, id_error, sqlite_error},
+    store::{ControlStore, id_error, sqlite_error},
 };
 
 pub(crate) fn create_schema(connection: &Connection) -> Result<(), ControlError> {
@@ -63,8 +62,8 @@ impl ControlStore {
         &self,
         node_id: NodeId,
     ) -> Result<Option<PrincipalId>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || node_owner(&open_connection(&path)?, node_id)).await
+        self.with_connection(move |connection| node_owner(connection, node_id))
+            .await
     }
 
     /// The one principal that owns every enrolled node: the Host owner a login
@@ -73,9 +72,7 @@ impl ControlStore {
     /// of a revoked node names no one. `None` when no node is enrolled or
     /// several principals own one.
     pub(crate) async fn sole_node_owner(&self) -> Result<Option<PrincipalId>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let mut statement = connection
                 .prepare(
                     "SELECT DISTINCT owner.principal_id FROM node_owners owner
@@ -113,9 +110,7 @@ impl ControlStore {
     ) -> Result<EnrollmentToken, ControlError> {
         let (token, enrollment) =
             PendingEnrollment::new(&PeerIdentity::Node { node_id }, expires_at)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

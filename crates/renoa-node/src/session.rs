@@ -168,7 +168,7 @@ async fn serve_session_inner(
             _ = agent_refresh.tick() => advertise(&mut socket, &runtime, &mut advertised).await?,
             answer = host_calls.finished(), if !host_calls.is_idle() => {
                 if let Some(answer) = answer {
-                    send_client(&mut socket, &answer).await?;
+                    send_text(&mut socket, answer).await?;
                 }
             }
             message = receive_server(&mut socket) => {
@@ -449,7 +449,10 @@ async fn handle_execute(
 }
 
 async fn send_client(socket: &mut Socket, message: &ClientMessage) -> Result<(), NodeError> {
-    let json = serde_json::to_string(message)?;
+    send_text(socket, serde_json::to_string(message)?).await
+}
+
+async fn send_text(socket: &mut Socket, json: String) -> Result<(), NodeError> {
     socket
         .send(Message::Text(json.into()))
         .await

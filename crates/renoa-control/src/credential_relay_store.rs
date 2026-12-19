@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use renoa_credential_relay_protocol::{
     CREDENTIAL_RELAY_VERSION, CredentialRelayForm, CredentialRelayId, CredentialRelayKind,
@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     ControlError, DeviceId,
     identity_store::timestamp_millis,
-    store::{ControlStore, blocking, sqlite_error},
+    store::{ControlStore, sqlite_error},
 };
 
 pub(crate) const MAX_ACTIVE_RELAYS_PER_DEVICE: i64 = 8;
@@ -35,9 +35,7 @@ impl ControlStore {
         let expires_at_ms = timestamp_millis(expires_at)?;
         validate_reservation(&credential_id, &capability_digest, now_ms, expires_at_ms)?;
         let kind = kind_name(kind);
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -114,9 +112,7 @@ impl ControlStore {
         relay_id: CredentialRelayId,
     ) -> Result<CredentialRelayForm, ControlError> {
         let now_ms = timestamp_millis(SystemTime::now())?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let row = connection
                 .query_row(
                     "SELECT relay.credential_id, relay.kind, relay.expires_at_ms
@@ -153,9 +149,7 @@ impl ControlStore {
         relay_id: CredentialRelayId,
     ) -> Result<CredentialRelayStatus, ControlError> {
         let now_ms = timestamp_millis(SystemTime::now())?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let row = connection
                 .query_row(
                     "SELECT relay.phase, relay.nonce, relay.ciphertext
@@ -208,9 +202,7 @@ impl ControlStore {
         let now_ms = timestamp_millis(SystemTime::now())?;
         let capability_digest = hex_sha256(capability.as_bytes());
         let result_digest = submission_digest(&nonce, &ciphertext);
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -273,9 +265,7 @@ impl ControlStore {
         relay_id: CredentialRelayId,
     ) -> Result<(), ControlError> {
         let now_ms = timestamp_millis(SystemTime::now())?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

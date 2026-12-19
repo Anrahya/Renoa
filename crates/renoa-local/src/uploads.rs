@@ -19,7 +19,7 @@ use std::{
 
 use renoa_home::RenoaHome;
 
-use crate::workspace::hex_sha256;
+use crate::workspace::stream_sha256;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -340,11 +340,10 @@ fn finish(
     record: &Record,
     mut partial: File,
 ) -> Result<UploadStatus, UploadError> {
-    let mut bytes = Vec::new();
     partial.seek(SeekFrom::Start(0))?;
-    partial.read_to_end(&mut bytes)?;
+    let (hashed_bytes, digest) = stream_sha256(&mut partial)?;
     drop(partial);
-    if hex_sha256(&bytes) != record.sha256 {
+    if hashed_bytes != record.size || digest != record.sha256 {
         fs::remove_dir_all(directory)?;
         return Err(UploadError::Invalid(
             "The file's SHA-256 does not match the one the upload started with; start again with a new id."

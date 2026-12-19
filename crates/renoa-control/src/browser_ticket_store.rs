@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use renoa_protocol::{PrincipalId, SurfaceRef};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -6,10 +6,9 @@ use webauthn_rs::prelude::{AuthenticationResult, Passkey};
 
 use crate::{
     ConnectionTicket, ControlError, PeerIdentity,
-    control_schema::open_connection,
     identity::Secret as _,
     identity_store::timestamp_millis,
-    store::{ControlStore, blocking, id_error, json_error, sqlite_error},
+    store::{ControlStore, id_error, json_error, sqlite_error},
 };
 use crate::{browser_identity::TicketGrant, browser_sessions::insert_session};
 
@@ -29,9 +28,7 @@ impl ControlStore {
             .ok_or_else(|| ControlError::store("generated an invalid connection ticket"))?;
         let ticket_expires_at_ms = timestamp_millis(grant.expires_at)?;
         let created_at_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -64,9 +61,7 @@ impl ControlStore {
             .ok_or_else(|| ControlError::store("generated an invalid connection ticket"))?;
         let ticket_expires_at_ms = timestamp_millis(grant.expires_at)?;
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -94,9 +89,7 @@ impl ControlStore {
             .digest()
             .ok_or_else(ControlError::authentication_failed)?;
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

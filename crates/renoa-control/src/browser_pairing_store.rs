@@ -1,18 +1,19 @@
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use renoa_protocol::PrincipalId;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     BrowserPairingToken, ControlError,
-    browser_sessions::{SESSION_LIFETIME, existing_connection},
+    browser_sessions::SESSION_LIFETIME,
+    db_pool::ControlDb,
     identity::{BrowserSessionToken, Secret as _},
     identity_store::timestamp_millis,
-    store::{blocking, id_error, sqlite_error},
+    store::{id_error, sqlite_error},
 };
 
 pub(crate) async fn create(
-    path: Arc<PathBuf>,
+    db: &ControlDb,
     principal: PrincipalId,
     expires_at: SystemTime,
 ) -> Result<BrowserPairingToken, ControlError> {
@@ -27,8 +28,7 @@ pub(crate) async fn create(
     let hash = token
         .digest()
         .ok_or_else(ControlError::authentication_failed)?;
-    blocking(move || {
-        let mut db = existing_connection(&path)?;
+    db.with_connection(move |db| {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_error)?;
@@ -49,7 +49,7 @@ pub(crate) async fn create(
 }
 
 pub(crate) async fn redeem(
-    path: Arc<PathBuf>,
+    db: &ControlDb,
     token: BrowserPairingToken,
     session: BrowserSessionToken,
     now: SystemTime,
@@ -65,8 +65,7 @@ pub(crate) async fn redeem(
         now.checked_add(SESSION_LIFETIME)
             .ok_or_else(|| ControlError::store("browser session expiry overflow"))?,
     )?;
-    blocking(move || {
-        let mut db = existing_connection(&path)?;
+    db.with_connection(move |db| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_error)?;
         let grant: Option<(String, Option<Vec<u8>>)> = tx.query_row(
             "SELECT principal_id,claimed_session_hash FROM browser_pairings WHERE token_hash=?1 AND expires_at_ms>?2",

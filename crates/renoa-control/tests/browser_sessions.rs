@@ -40,7 +40,7 @@ async fn schema_ten_migration_preserves_existing_passkey_logins() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .expect("version"),
-        18
+        19
     );
     server.stop().await;
 }
@@ -324,5 +324,77 @@ async fn invalid_credentials_and_storage_failure_are_distinct() {
             .authenticate(&headers, SystemTime::now())
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn read_only_authenticate_does_not_block_behind_a_write_transaction() {
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("identity.sqlite");
+    let principal = PrincipalId::from_uuid(Uuid::new_v4());
+    let (_client, server, cookie, _verification) = register_browser(&path, principal).await;
+    server.stop().await;
+
+    let sessions = BrowserSessions::open(&path).expect("session reader");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&cookie).expect("cookie header"),
+    );
+    let now = SystemTime::now();
+
+    // Hold a SQLite write lock (BEGIN IMMEDIATE) on a separate connection.
+    // A read-only authenticate on a fresh 180-day session must NOT wait for it.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        let mut conn = rusqlite::Connection::open(&writer_path).expect("open writer");
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin immediate");
+        locked_tx.send(()).expect("notify locked");
+        release_rx.recv().expect("wait release");
+        tx.commit().expect("commit");
+    });
+    locked_rx.recv().expect("writer holds IMMEDIATE lock");
+
+    let auth = tokio::time::timeout(
+        Duration::from_millis(250),
+        sessions.authenticate(&headers, now),
+    )
+    .await
+    .expect("read-only authenticate must not block behind a SQLite write lock")
+    .expect("authenticate succeeds")
+    .expect("session is active");
+    assert_eq!(auth.principal_id(), principal);
+
+    release_tx.send(()).expect("release writer");
+    writer.join().expect("join writer");
+
+    // Once past half the 180-day lifetime, renewal still updates expires_at_ms,
+    // and logout immediately invalidates the session without resurrection.
+    let later = now + Duration::from_hours(100 * 24);
+    let renewed = sessions
+        .authenticate(&headers, later)
+        .await
+        .expect("renew")
+        .expect("active session renewed");
+    let renewed_cookie = renewed.cookie(later).expect("renewed cookie");
+    assert!(
+        renewed_cookie
+            .to_str()
+            .expect("str")
+            .contains("Max-Age=15552000"),
+        "renewed cookie must carry a full 180-day lifetime: {renewed_cookie:?}"
+    );
+    sessions.logout(&headers).await.expect("logout");
+    assert!(
+        sessions
+            .authenticate(&headers, later)
+            .await
+            .expect("post-logout check")
+            .is_none(),
+        "logged-out session must not authenticate or renew"
     );
 }

@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use renoa_oauth_relay_protocol::{OAUTH_RELAY_VERSION, OAuthRelayId, OAuthRelayStatus};
 use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     ControlError, DeviceId,
     identity_store::timestamp_millis,
-    store::{ControlStore, blocking, sqlite_error},
+    store::{ControlStore, sqlite_error},
 };
 
 pub(crate) const MAX_ACTIVE_RELAYS_PER_DEVICE: i64 = 8;
@@ -49,9 +49,7 @@ impl ControlStore {
                 "OAuth relay expiry must be in the future",
             ));
         }
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -135,9 +133,7 @@ impl ControlStore {
         relay_id: OAuthRelayId,
     ) -> Result<OAuthRelayStatus, ControlError> {
         let now_ms = timestamp_millis(SystemTime::now())?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let row = connection
                 .query_row(
                     "SELECT relay.phase, relay.authorization_code, relay.issuer, relay.oauth_error
@@ -192,9 +188,7 @@ impl ControlStore {
         relay_id: OAuthRelayId,
     ) -> Result<(), ControlError> {
         let now_ms = timestamp_millis(SystemTime::now())?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -260,9 +254,7 @@ impl ControlStore {
                 OAuthCallbackAdmission::Rejected,
             ),
         };
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

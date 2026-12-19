@@ -431,7 +431,7 @@ fn a_schema_17_database_gains_an_empty_request_table() {
     drop(connection);
     let reopened = ControlStore::open(directory.path().join("control.sqlite3")).expect("reopen");
     assert_eq!(count(&reopened, "SELECT COUNT(*) FROM device_requests"), 0);
-    assert_eq!(count(&reopened, "PRAGMA user_version"), 18);
+    assert_eq!(count(&reopened, "PRAGMA user_version"), 19);
 }
 
 #[tokio::test]

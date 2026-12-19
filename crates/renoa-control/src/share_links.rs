@@ -4,25 +4,20 @@
 //! coordinator keeps only the ticket's digest, until it is used or, once
 //! expired, until the next link is issued.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 
 use renoa_protocol::PrincipalId;
 use rusqlite::{Connection, OptionalExtension as _, params};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
     ControlError, ErrorCode, ServerMessage, ShareLink,
-    control_schema::open_connection,
     coordinator::CoordinatorState,
     device_admin::SurfaceSession,
     identity::{Secret as _, ShareTicket},
     identity_store::timestamp_millis,
-    store::{ControlStore, blocking, id_error, sqlite_error},
-    wire::{send_control_error, send_error},
+    store::{ControlStore, id_error, sqlite_error},
+    wire::{Outgoing, send_control_error, send_error},
 };
 
 /// How long a link works once issued: the app opens it as soon as it has it,
@@ -48,7 +43,7 @@ pub(crate) fn create_schema(connection: &Connection) -> Result<(), ControlError>
 /// that proved its key.
 pub(crate) async fn issue(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
     share_id: Uuid,
@@ -92,9 +87,7 @@ impl ControlStore {
             .ok_or_else(|| ControlError::store("generated an invalid share ticket"))?;
         let now_ms = timestamp_millis(now)?;
         let expires_at_ms = timestamp_millis(now + SHARE_TICKET_LIFETIME)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             connection
                 .execute(
                     "DELETE FROM share_tickets WHERE expires_at_ms <= ?1",
@@ -169,9 +162,7 @@ impl ControlStore {
             return Ok(None);
         };
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let principal: Option<String> = connection
                 .query_row(
                     statement,

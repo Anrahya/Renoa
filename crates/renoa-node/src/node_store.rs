@@ -18,7 +18,9 @@ mod schema;
 mod stops;
 
 pub(crate) use delivery::CommandOutcome;
+#[cfg(test)]
 pub(crate) use frame::fits_one_message;
+pub(crate) use frame::{json_byte_len, publish_envelope_overhead};
 pub(crate) use progress::LiveLedger;
 pub(crate) use stops::StopRecord;
 

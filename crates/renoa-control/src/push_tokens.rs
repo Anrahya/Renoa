@@ -5,20 +5,16 @@
 //! token is opaque to RCP: it is stored to be sent to the push provider and is
 //! never logged or echoed in an error.
 
-use std::sync::Arc;
-
 use renoa_protocol::PrincipalId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use tokio::sync::mpsc;
 
 use crate::{
     ControlError, DeviceId, ErrorCode, PeerIdentity, PushToken, ServerMessage, control_log,
-    control_schema::open_connection,
     coordinator::CoordinatorState,
     device_admin::SurfaceSession,
     operations::PushOperation,
-    store::{ControlStore, blocking, id_error, json_error, sqlite_error},
-    wire::{send_control_error, send_error},
+    store::{ControlStore, id_error, json_error, sqlite_error},
+    wire::{Outgoing, send_control_error, send_error},
 };
 
 const MAX_TOKEN_BYTES: usize = 4096;
@@ -90,9 +86,7 @@ impl ControlStore {
         provider: PushProvider,
         token: PushToken,
     ) -> Result<(PrincipalId, Registration), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -144,10 +138,8 @@ impl ControlStore {
 
     /// Removes the device's token. Returns whether it held one.
     async fn clear_push_token(&self, device_id: DeviceId) -> Result<bool, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
-            forget_device_token(&connection, device_id).map(|removed| removed > 0)
+        self.with_connection(move |connection| {
+            forget_device_token(connection, device_id).map(|removed| removed > 0)
         })
         .await
     }
@@ -157,9 +149,7 @@ impl ControlStore {
         &self,
         principal_id: PrincipalId,
     ) -> Result<Vec<PushTarget>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let mut statement = connection
                 .prepare(
                     "SELECT t.device_id, t.token
@@ -189,9 +179,8 @@ impl ControlStore {
     /// Deletes a token the push provider called dead, only while the device
     /// still holds that same token: one it registered since is kept.
     pub(crate) async fn drop_push_token(&self, target: PushTarget) -> Result<bool, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            open_connection(&path)?
+        self.with_connection(move |connection| {
+            connection
                 .execute(
                     "DELETE FROM push_tokens WHERE device_id = ?1 AND token = ?2",
                     params![target.device_id.to_string(), target.token.expose()],
@@ -241,7 +230,7 @@ fn active_device_principal(
 /// The device a surface connection authenticated as. A browser ticket
 /// connection has none, so it cannot hold a token.
 async fn connection_device(
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
 ) -> Option<DeviceId> {
@@ -261,7 +250,7 @@ async fn connection_device(
 
 pub(crate) async fn handle(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
     operation: PushOperation,
@@ -276,7 +265,7 @@ pub(crate) async fn handle(
 
 async fn set_push_token(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
     provider: &str,
@@ -330,7 +319,7 @@ async fn set_push_token(
 
 async fn clear_push_token(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
 ) {

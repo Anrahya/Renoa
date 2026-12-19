@@ -1,22 +1,12 @@
-use std::sync::Arc;
-
 use renoa_protocol::{CommandId, ExecutionEvent, ExecutionEventKind, ExecutionId, PrincipalId};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
     ControlError, TaskEvent, TaskEventId, TaskEventKind, TaskId,
     agent_replies::AgentReply,
-    control_schema::open_connection,
-    store::{
-        ControlStore, blocking, id_error, json_error, sqlite_error, task_not_found, to_sql_integer,
-    },
+    store::{ControlStore, id_error, json_error, sqlite_error, to_sql_integer},
+    task_status::TerminalStatus,
 };
-
-#[derive(Debug)]
-pub(crate) struct TaskSuffix {
-    pub(crate) through_sequence: Option<u64>,
-    pub(crate) events: Vec<TaskEvent>,
-}
 
 #[derive(Debug)]
 pub(crate) struct ExecutionEventAdmission {
@@ -37,9 +27,7 @@ impl ControlStore {
         events: Vec<ExecutionEvent>,
         replier: crate::agent_replies::Replier,
     ) -> Result<ExecutionEventAdmission, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -54,76 +42,6 @@ impl ControlStore {
             )?;
             transaction.commit().map_err(sqlite_error)?;
             Ok(admission)
-        })
-        .await
-    }
-
-    pub(crate) async fn load_suffix(
-        &self,
-        task_id: TaskId,
-        principal_id: PrincipalId,
-        after_sequence: Option<u64>,
-    ) -> Result<TaskSuffix, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Deferred)
-                .map_err(sqlite_error)?;
-            let next_sequence = transaction
-                .query_row(
-                    "SELECT next_sequence FROM tasks
-                     WHERE task_id = ?1 AND principal_id = ?2",
-                    params![task_id.to_string(), principal_id.to_string()],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-                .map_err(sqlite_error)?
-                .ok_or_else(|| task_not_found(task_id))?;
-            let through_sequence = through_sequence(next_sequence)?;
-            if let Some(cursor) = after_sequence
-                && through_sequence.is_none_or(|through| cursor > through)
-            {
-                return Err(ControlError::invalid(format!(
-                    "task cursor {cursor} is ahead of durable task history"
-                )));
-            }
-            let minimum = after_sequence.map_or(0, |sequence| sequence.saturating_add(1));
-            let minimum = to_sql_integer(minimum)?;
-            let mut statement = transaction
-                .prepare(
-                    "SELECT event_id, sequence, kind_json
-                     FROM task_events
-                     WHERE task_id = ?1 AND sequence >= ?2
-                     ORDER BY sequence",
-                )
-                .map_err(sqlite_error)?;
-            let rows = statement
-                .query_map(params![task_id.to_string(), minimum], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(sqlite_error)?;
-            let mut events = Vec::new();
-            for row in rows {
-                let (event_id, sequence, kind_json) = row.map_err(sqlite_error)?;
-                events.push(TaskEvent {
-                    event_id: TaskEventId::from_uuid(event_id.parse().map_err(id_error)?),
-                    task_id,
-                    sequence: u64::try_from(sequence)
-                        .map_err(|_| ControlError::store("negative task event sequence"))?,
-                    kind: serde_json::from_str(&kind_json).map_err(json_error)?,
-                });
-            }
-            drop(statement);
-            transaction.commit().map_err(sqlite_error)?;
-            Ok(TaskSuffix {
-                through_sequence,
-                events,
-            })
         })
         .await
     }
@@ -157,14 +75,14 @@ fn admit_execution_event_batch(
             first.sequence
         )));
     }
-    let mut terminal = stream.is_some_and(|stream| stream.terminal);
+    let mut terminal_status = stream.and_then(|stream| stream.terminal_status);
     let appended = append_contiguous_execution_events(
         transaction,
         task_id,
         command_id,
         events,
         &mut next_sequence,
-        &mut terminal,
+        &mut terminal_status,
     )?;
     store_execution_event_cursor(
         transaction,
@@ -172,7 +90,7 @@ fn admit_execution_event_batch(
         first.execution_id,
         stream.is_some(),
         next_sequence,
-        terminal,
+        terminal_status,
     )?;
     Ok(ExecutionEventAdmission {
         through_execution_sequence: next_sequence
@@ -207,7 +125,7 @@ fn append_contiguous_execution_events(
     command_id: CommandId,
     events: &[ExecutionEvent],
     next_sequence: &mut u64,
-    terminal: &mut bool,
+    terminal_status: &mut Option<TerminalStatus>,
 ) -> Result<Vec<TaskEvent>, ControlError> {
     let mut appended = Vec::with_capacity(events.len());
     for event in events {
@@ -233,7 +151,7 @@ fn append_contiguous_execution_events(
                 event.sequence
             )));
         }
-        if *terminal {
+        if terminal_status.is_some() {
             return Err(ControlError::invalid(format!(
                 "execution {} is already terminal",
                 event.execution_id
@@ -245,7 +163,9 @@ fn append_contiguous_execution_events(
         *next_sequence = next_sequence
             .checked_add(1)
             .ok_or_else(|| ControlError::invalid("execution sequence overflow"))?;
-        *terminal = matches!(&event.kind, ExecutionEventKind::ExecutionTerminated { .. });
+        if let ExecutionEventKind::ExecutionTerminated { terminal } = &event.kind {
+            *terminal_status = Some(TerminalStatus::from_terminal(terminal));
+        }
     }
     Ok(appended)
 }
@@ -270,29 +190,32 @@ fn store_execution_event_cursor(
     execution_id: ExecutionId,
     exists: bool,
     next_sequence: u64,
-    terminal: bool,
+    terminal_status: Option<TerminalStatus>,
 ) -> Result<(), ControlError> {
     let next_sequence = to_sql_integer(next_sequence)?;
+    let terminal = terminal_status.is_some();
+    let status_text = terminal_status.map(TerminalStatus::as_str);
     if exists {
         transaction
             .execute(
                 "UPDATE execution_event_streams
-                 SET next_sequence = ?2, terminal = ?3
+                 SET next_sequence = ?2, terminal = ?3, terminal_status = ?4
                  WHERE command_id = ?1",
-                params![command_id.to_string(), next_sequence, terminal],
+                params![command_id.to_string(), next_sequence, terminal, status_text],
             )
             .map_err(sqlite_error)?;
     } else {
         transaction
             .execute(
                 "INSERT INTO execution_event_streams (
-                    command_id, execution_id, next_sequence, terminal
-                 ) VALUES (?1, ?2, ?3, ?4)",
+                    command_id, execution_id, next_sequence, terminal, terminal_status
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     command_id.to_string(),
                     execution_id.to_string(),
                     next_sequence,
                     terminal,
+                    status_text,
                 ],
             )
             .map_err(sqlite_error)?;
@@ -304,7 +227,7 @@ fn store_execution_event_cursor(
 struct StoredExecutionEventStream {
     execution_id: ExecutionId,
     next_sequence: u64,
-    terminal: bool,
+    terminal_status: Option<TerminalStatus>,
 }
 
 fn load_execution_event_stream(
@@ -313,7 +236,7 @@ fn load_execution_event_stream(
 ) -> Result<Option<StoredExecutionEventStream>, ControlError> {
     let row = transaction
         .query_row(
-            "SELECT execution_id, next_sequence, terminal
+            "SELECT execution_id, next_sequence, terminal, terminal_status
              FROM execution_event_streams WHERE command_id = ?1",
             [command_id.to_string()],
             |row| {
@@ -321,17 +244,32 @@ fn load_execution_event_stream(
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, bool>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             },
         )
         .optional()
         .map_err(sqlite_error)?;
-    row.map(|(execution_id, next_sequence, terminal)| {
+    row.map(|(execution_id, next_sequence, terminal, status_raw)| {
+        let terminal_status = match (terminal, status_raw.as_deref()) {
+            (false, None) => None,
+            (true, Some(value)) => Some(TerminalStatus::from_sql(value)?),
+            (true, None) => {
+                return Err(ControlError::store(format!(
+                    "settled execution stream for command {command_id} has no terminal status"
+                )));
+            }
+            (false, Some(_)) => {
+                return Err(ControlError::store(format!(
+                    "unsettled execution stream for command {command_id} has a terminal status"
+                )));
+            }
+        };
         Ok(StoredExecutionEventStream {
             execution_id: ExecutionId::from_uuid(execution_id.parse().map_err(id_error)?),
             next_sequence: u64::try_from(next_sequence)
                 .map_err(|_| ControlError::store("negative execution event sequence"))?,
-            terminal,
+            terminal_status,
         })
     })
     .transpose()

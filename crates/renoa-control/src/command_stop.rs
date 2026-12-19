@@ -7,16 +7,13 @@
 //! stop is accepted while the node is offline: it can only cancel, and a Host
 //! turn can outlive the node's link to the coordinator.
 
-use std::sync::Arc;
-
 use renoa_protocol::{CommandId, PrincipalId};
-use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
 use crate::{
     ControlError, NodeId, ServerMessage, StopOutcome, TaskId, control_log,
-    control_schema::open_connection,
     coordinator::CoordinatorState,
-    store::{ControlStore, blocking, id_error, sqlite_error},
+    store::{ControlStore, id_error, sqlite_error},
 };
 
 /// What recording a stop found.
@@ -90,9 +87,7 @@ impl ControlStore {
         task_id: TaskId,
         command_id: CommandId,
     ) -> Result<StopAdmission, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -136,43 +131,6 @@ impl ControlStore {
         .await
     }
 
-    /// The stops `node_id` has not acknowledged, in the order they were
-    /// recorded within each task.
-    pub(crate) async fn load_pending_stops(
-        &self,
-        node_id: NodeId,
-    ) -> Result<Vec<PendingStop>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
-            let mut statement = connection
-                .prepare(
-                    "SELECT commands.task_id, stop_requests.command_id
-                     FROM stop_requests
-                     JOIN commands USING (command_id)
-                     JOIN tasks USING (task_id)
-                     WHERE tasks.node_id = ?1 AND stop_requests.delivered = 0
-                     ORDER BY commands.task_id, stop_requests.rowid",
-                )
-                .map_err(sqlite_error)?;
-            let rows = statement
-                .query_map([node_id.to_string()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(sqlite_error)?;
-            let mut pending = Vec::new();
-            for row in rows {
-                let (task_id, command_id) = row.map_err(sqlite_error)?;
-                pending.push(PendingStop {
-                    task_id: TaskId::from_uuid(task_id.parse().map_err(id_error)?),
-                    command_id: CommandId::from_uuid(command_id.parse().map_err(id_error)?),
-                });
-            }
-            Ok(pending)
-        })
-        .await
-    }
-
     /// Marks a stop delivered once its node durably recorded it. The
     /// acknowledgement is idempotent, and one for a task that no longer exists
     /// has nothing left to confirm.
@@ -182,9 +140,7 @@ impl ControlStore {
         task_id: TaskId,
         command_id: CommandId,
     ) -> Result<(), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -216,4 +172,34 @@ impl ControlStore {
         })
         .await
     }
+}
+
+pub(crate) fn load_pending_stops_in(
+    connection: &Connection,
+    node_id: NodeId,
+) -> Result<Vec<PendingStop>, ControlError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT commands.task_id, stop_requests.command_id
+             FROM stop_requests
+             JOIN commands USING (command_id)
+             JOIN tasks USING (task_id)
+             WHERE tasks.node_id = ?1 AND stop_requests.delivered = 0
+             ORDER BY commands.task_id, stop_requests.rowid",
+        )
+        .map_err(sqlite_error)?;
+    let rows = statement
+        .query_map([node_id.to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sqlite_error)?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let (task_id, command_id) = row.map_err(sqlite_error)?;
+        pending.push(PendingStop {
+            task_id: TaskId::from_uuid(task_id.parse().map_err(id_error)?),
+            command_id: CommandId::from_uuid(command_id.parse().map_err(id_error)?),
+        });
+    }
+    Ok(pending)
 }

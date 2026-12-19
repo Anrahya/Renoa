@@ -5,14 +5,14 @@
 use std::collections::{HashMap, HashSet};
 
 use renoa_protocol::{CommandId, ExecutionEvent};
-use renoa_rcp_wire::{ClientMessage, TaskId};
+use renoa_rcp_wire::{ClientMessage, MAX_APPLICATION_MESSAGE_BYTES, TaskId};
 use tokio::sync::broadcast::{self, error::TryRecvError};
 
 use super::{Socket, send_client};
 use crate::{
     bridge::{LIVE_FRAME_CAPACITY, NodeError, NodeRuntime},
     live::LiveFrame,
-    node_store::{ExecutionRecord, NodeStore, fits_one_message},
+    node_store::{ExecutionRecord, NodeStore, json_byte_len, publish_envelope_overhead},
 };
 
 pub(super) struct Publication {
@@ -158,21 +158,29 @@ pub(super) fn publication_batch(
     command_id: CommandId,
     events: Vec<ExecutionEvent>,
 ) -> Result<Vec<ExecutionEvent>, NodeError> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut total_bytes = publish_envelope_overhead(task_id, command_id)?;
     let mut batch = Vec::new();
     for event in events {
-        batch.push(event);
-        if !fits_one_message(task_id, command_id, &batch)? {
-            let oversized = batch.pop().ok_or_else(|| {
-                NodeError::Protocol("publication batch lost its candidate event".to_owned())
-            })?;
+        let separator = usize::from(!batch.is_empty());
+        let event_bytes = json_byte_len(&event)?;
+        let Some(next_total) = total_bytes
+            .checked_add(separator)
+            .and_then(|bytes| bytes.checked_add(event_bytes))
+            .filter(|&bytes| bytes <= MAX_APPLICATION_MESSAGE_BYTES)
+        else {
             if batch.is_empty() {
                 return Err(NodeError::Protocol(format!(
                     "execution event {} exceeds the RCP WebSocket message limit",
-                    oversized.event_id
+                    event.event_id
                 )));
             }
             break;
-        }
+        };
+        total_bytes = next_total;
+        batch.push(event);
     }
     Ok(batch)
 }

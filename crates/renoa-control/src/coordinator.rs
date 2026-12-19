@@ -10,15 +10,16 @@ use renoa_protocol::{PrincipalId, TargetCard, TargetRef};
 use thiserror::Error;
 use tokio::{
     net::TcpListener,
-    sync::{Mutex, Notify, Semaphore, broadcast, mpsc},
+    sync::{Mutex, Notify, Semaphore, broadcast},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    DeviceId, ErrorCode, NodeId, PasskeyBootstrapToken, PeerIdentity, ServerMessage, TaskEvent,
-    TaskId, android_apps::AndroidApps, browser_identity::BrowserIdentity, browser_identity_http,
+    DeviceId, ErrorCode, NodeId, PasskeyBootstrapToken, PeerIdentity, TaskEvent, TaskId,
+    android_apps::AndroidApps, browser_identity::BrowserIdentity, browser_identity_http,
     connection::upgrade_connection, fcm::PushSettings, oauth_relay_http, store::ControlStore,
+    wire::Outgoing,
 };
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
@@ -142,7 +143,7 @@ pub(crate) struct CoordinatorState {
 pub(crate) struct NodeConnection {
     pub(crate) connection_id: Uuid,
     pub(crate) device_id: DeviceId,
-    pub(crate) outgoing: mpsc::Sender<ServerMessage>,
+    pub(crate) outgoing: Outgoing,
     /// The agents this connection advertised; empty until it advertises.
     pub(crate) targets: Vec<TargetCard>,
     /// Whether this connection said it answers Host control calls.
@@ -205,7 +206,7 @@ impl Coordinator {
         android_apps: AndroidApps,
     ) -> Result<Self, ControlError> {
         let store = ControlStore::open(path)?;
-        let browser_sessions = crate::BrowserSessions::open(store.path.as_ref())?;
+        let browser_sessions = crate::BrowserSessions::from_db(store.db.clone());
         Ok(Self {
             control_room: None,
             push: None,

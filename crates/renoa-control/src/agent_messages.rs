@@ -11,8 +11,6 @@
 //! opened it yet, so a refusal leaves no task, command or record. The answer
 //! comes back through [`crate::agent_replies`].
 
-use std::sync::Arc;
-
 use renoa_protocol::{
     AgentMessageKind, AgentOrigin, CommandEnvelope, CommandId, CommandInput, PrincipalId,
     SurfaceRef, TargetCard, TargetRef,
@@ -20,19 +18,16 @@ use renoa_protocol::{
 use renoa_rcp_wire::app_chat_task_id;
 use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
     ControlError, NodeId, ServerMessage, TaskEvent, TaskId, TaskSpec, control_log,
-    control_schema::open_connection,
     coordinator::CoordinatorState,
     node_ownership::node_owner,
     store::{
-        ControlStore, blocking, id_error, insert_command, insert_task, json_error, load_task,
-        sqlite_error,
+        ControlStore, id_error, insert_command, insert_task, json_error, load_task, sqlite_error,
     },
-    wire::{publish_task_event, send_control_error},
+    wire::{Outgoing, publish_task_event, send_control_error},
 };
 
 /// The deepest chain of agent requests. A request is refused beyond it. This
@@ -88,7 +83,7 @@ pub(crate) fn derived_id(value: &str) -> Uuid {
 /// with the reason it was refused.
 pub(crate) async fn send_agent_message(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     node_id: NodeId,
     request_id: u64,
     message: OutgoingMessage,
@@ -197,9 +192,7 @@ impl ControlStore {
         destination: Option<Vec<TargetCard>>,
         message: OutgoingMessage,
     ) -> Result<MessageAdmission, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

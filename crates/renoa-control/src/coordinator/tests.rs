@@ -18,11 +18,13 @@ use crate::{
     host_calls::{HOST_CALL_TIMEOUT, HostCallError, HostReply, HostRequest, call, dispatch},
     live_activity::{self, LIVE_BROADCAST_CAPACITY},
     node_messages::serve_host_control,
-    wire::{TASK_BROADCAST_CAPACITY, cleanup_connection, publish_task_event},
+    wire::{
+        OutboundFrame, Outgoing, TASK_BROADCAST_CAPACITY, cleanup_connection, publish_task_event,
+    },
 };
 
 use super::{Coordinator, NodeConnection, TaskSpec};
-use crate::surface_operations::attach_surface;
+use crate::task_attachment::attach_surface;
 
 #[tokio::test]
 async fn a_lagging_surface_is_told_to_replay() {
@@ -42,7 +44,7 @@ async fn a_lagging_surface_is_told_to_replay() {
         .await
         .expect("create task");
 
-    let (outgoing, mut responses) = mpsc::channel(1);
+    let (outgoing, mut responses) = Outgoing::channel(1);
     let cancelled = CancellationToken::new();
     attach_surface(
         Arc::clone(&coordinator.state),
@@ -57,7 +59,7 @@ async fn a_lagging_surface_is_told_to_replay() {
     .await
     .expect("attach surface");
     assert_eq!(
-        responses.recv().await,
+        responses.recv().await.map(OutboundFrame::into_message),
         Some(ServerMessage::Attached {
             request_id: 1,
             task_id,
@@ -103,7 +105,7 @@ async fn a_lagging_surface_is_told_to_replay() {
             .await
             .expect("coordinator reports a lagging surface")
             .expect("surface response channel remains open");
-        match response {
+        match response.into_message() {
             ServerMessage::TaskEvent { .. } => {}
             ServerMessage::Error {
                 request_id, code, ..
@@ -130,7 +132,7 @@ async fn a_host_call_the_node_never_answers_times_out_and_its_late_answer_is_dro
         .await
         .expect("record the node's owner");
     let connection_id = Uuid::from_u128(6);
-    let (outgoing, mut sent) = mpsc::channel(1);
+    let (outgoing, mut sent) = Outgoing::channel(1);
     coordinator.state.nodes.lock().await.insert(
         node_id,
         NodeConnection {
@@ -156,7 +158,9 @@ async fn a_host_call_the_node_never_answers_times_out_and_its_late_answer_is_dro
     assert!(matches!(outcome, Err(HostCallError::TimedOut)));
     assert!(started.elapsed() >= HOST_CALL_TIMEOUT);
 
-    let Some(ServerMessage::HostCall { call_id, .. }) = sent.recv().await else {
+    let Some(ServerMessage::HostCall { call_id, .. }) =
+        sent.recv().await.map(OutboundFrame::into_message)
+    else {
         panic!("the node was sent the call before it timed out");
     };
     let late = HostReply {
@@ -176,8 +180,8 @@ async fn a_host_call_the_node_never_answers_times_out_and_its_late_answer_is_dro
 fn connection_of_node(
     connection_id: Uuid,
     host_control: bool,
-) -> (NodeConnection, mpsc::Receiver<ServerMessage>) {
-    let (outgoing, sent) = mpsc::channel(1);
+) -> (NodeConnection, mpsc::Receiver<OutboundFrame>) {
+    let (outgoing, sent) = Outgoing::channel(1);
     let connection = NodeConnection {
         connection_id,
         device_id: DeviceId::from_uuid(Uuid::from_u128(7)),
@@ -268,7 +272,7 @@ struct LiveAttachment {
     task_id: TaskId,
     node_id: NodeId,
     command: CommandEnvelope,
-    responses: mpsc::Receiver<ServerMessage>,
+    responses: mpsc::Receiver<OutboundFrame>,
     cancelled: CancellationToken,
 }
 
@@ -290,7 +294,7 @@ impl LiveAttachment {
             })
             .await
             .expect("create task");
-        let (outgoing, responses) = mpsc::channel(queue);
+        let (outgoing, responses) = Outgoing::channel(queue);
         let cancelled = CancellationToken::new();
         attach_surface(
             Arc::clone(&coordinator.state),
@@ -354,6 +358,7 @@ impl LiveAttachment {
             .await
             .expect("the attachment delivers what it holds")
             .expect("surface response channel remains open")
+            .into_message()
     }
 }
 
@@ -495,7 +500,7 @@ fn a_frame_published_before_a_replayed_record_never_follows_it() {
             .await
             .expect("create task");
         let command = write_command(principal_id, target);
-        let (outgoing, mut responses) = mpsc::channel(64);
+        let (outgoing, mut responses) = Outgoing::channel(64);
         let cancelled = CancellationToken::new();
 
         let live_channels = coordinator.state.live_channels.lock().await;
@@ -620,13 +625,14 @@ fn commit_record(database: &Path, task_id: TaskId, command: &CommandEnvelope) ->
 /// What a surface received after `Attached`, in order, up to the record
 /// numbered 1.
 async fn deliveries_before_the_second_record(
-    responses: &mut mpsc::Receiver<ServerMessage>,
+    responses: &mut mpsc::Receiver<OutboundFrame>,
 ) -> Vec<&'static str> {
     let mut next = async || {
         timeout(Duration::from_secs(1), responses.recv())
             .await
             .expect("the attachment delivers what it holds")
             .expect("surface response channel remains open")
+            .into_message()
     };
     assert!(matches!(next().await, ServerMessage::Attached { .. }));
     let mut delivered = Vec::new();
@@ -638,4 +644,690 @@ async fn deliveries_before_the_second_record(
             other => panic!("unexpected surface response: {other:?}"),
         }
     }
+}
+
+async fn seed_task_with_terminal(
+    coordinator: &Coordinator,
+    principal: PrincipalId,
+    node_id: NodeId,
+    target: &TargetRef,
+    terminal: Option<renoa_protocol::ExecutionTerminal>,
+) -> (TaskId, CommandId, Vec<renoa_protocol::ExecutionEvent>) {
+    use crate::agent_replies::Replier;
+    use renoa_protocol::{ExecutionEvent, ExecutionEventId, ExecutionEventKind, ExecutionId};
+
+    let task_id = TaskId::new();
+    coordinator
+        .create_task(TaskSpec {
+            task_id,
+            principal_id: principal,
+            node_id,
+            target: target.clone(),
+        })
+        .await
+        .expect("create task");
+    let command_id = CommandId::new();
+    coordinator
+        .state
+        .store
+        .admit_command(
+            task_id,
+            principal,
+            SurfaceRef::new("test"),
+            command_id,
+            CommandInput::from_text("go"),
+            true,
+        )
+        .await
+        .expect("admit");
+    let exec_id = ExecutionId::new();
+    let mut events = vec![ExecutionEvent {
+        event_id: ExecutionEventId::new(),
+        execution_id: exec_id,
+        sequence: 0,
+        recorded_at_ms: 1,
+        kind: ExecutionEventKind::ExecutionStarted,
+    }];
+    if let Some(term) = terminal {
+        events.push(ExecutionEvent {
+            event_id: ExecutionEventId::new(),
+            execution_id: exec_id,
+            sequence: 1,
+            recorded_at_ms: 2,
+            kind: ExecutionEventKind::ExecutionTerminated { terminal: term },
+        });
+    }
+    coordinator
+        .state
+        .store
+        .append_execution_events(task_id, command_id, events.clone(), Replier::default())
+        .await
+        .expect("append");
+    (task_id, command_id, events)
+}
+
+fn assert_list_tasks_query_plan_uses_indexes(conn: &rusqlite::Connection, principal: PrincipalId) {
+    let mut plan_stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT t.task_id, t.target_json, t.next_sequence,
+                    (SELECT CASE
+                         WHEN settled = 0 THEN 'working'
+                         WHEN terminal_status IS NOT NULL THEN terminal_status
+                         ELSE 'missing'
+                     END
+                     FROM command_states
+                     WHERE task_id = t.task_id
+                     ORDER BY ordinal DESC LIMIT 1)
+             FROM tasks t WHERE t.principal_id = ?1 ORDER BY t.task_id",
+        )
+        .expect("explain");
+    let plan: Vec<String> = plan_stmt
+        .query_map([principal.to_string()], |row| row.get::<_, String>(3))
+        .expect("plan rows")
+        .map(|row| row.expect("detail"))
+        .collect();
+    let plan_text = plan.join("\n");
+    assert!(
+        plan_text.contains("USING INDEX tasks_principal"),
+        "expected tasks_principal index in plan:\n{plan_text}"
+    );
+    assert!(
+        plan_text.contains("USING INDEX commands_task")
+            || plan_text.contains("USING COVERING INDEX commands_task"),
+        "expected commands_task index in plan:\n{plan_text}"
+    );
+    assert!(
+        !plan_text.contains("SCAN tasks") && !plan_text.contains("SCAN commands"),
+        "ListTasks must not full-scan tasks or commands:\n{plan_text}"
+    );
+}
+
+fn rewind_to_schema_18(path: &Path) {
+    crate::control_schema::open_connection(path)
+        .expect("open raw")
+        .execute_batch(
+            "DROP VIEW command_states;
+             ALTER TABLE execution_event_streams DROP COLUMN terminal_status;
+             CREATE VIEW command_states AS
+                 SELECT commands.rowid AS ordinal,
+                        commands.command_id AS command_id,
+                        commands.task_id AS task_id,
+                        COALESCE(execution_event_streams.terminal, 0) AS settled
+                 FROM commands
+                 LEFT JOIN execution_event_streams USING (command_id);
+             DROP INDEX tasks_principal;
+             DROP INDEX commands_task;
+             CREATE INDEX task_events_task_sequence ON task_events(task_id, sequence);
+             PRAGMA user_version = 18;",
+        )
+        .expect("rewind to schema 18");
+}
+
+#[tokio::test]
+async fn schema_18_migration_backfills_terminal_status_and_indexes_list_tasks() {
+    use crate::{TaskStatus, agent_replies::Replier};
+    use renoa_protocol::ExecutionTerminal;
+
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("control.sqlite");
+    let coordinator = Coordinator::open(&path).expect("open coordinator");
+    let principal = PrincipalId::new();
+    let node_id = NodeId::new();
+    let target = TargetRef::new("agent:schema19");
+
+    let (t_completed, _, _) = seed_task_with_terminal(
+        &coordinator,
+        principal,
+        node_id,
+        &target,
+        Some(ExecutionTerminal::Completed),
+    )
+    .await;
+    let (t_cancelled, _, _) = seed_task_with_terminal(
+        &coordinator,
+        principal,
+        node_id,
+        &target,
+        Some(ExecutionTerminal::Cancelled {
+            reason: "stop".to_owned(),
+        }),
+    )
+    .await;
+    let (t_failed, failed_cmd, failed_events) = seed_task_with_terminal(
+        &coordinator,
+        principal,
+        node_id,
+        &target,
+        Some(ExecutionTerminal::Failed {
+            error: "boom".to_owned(),
+        }),
+    )
+    .await;
+    let (t_working, _, _) =
+        seed_task_with_terminal(&coordinator, principal, node_id, &target, None).await;
+    drop(coordinator);
+
+    rewind_to_schema_18(&path);
+
+    let reopened = Coordinator::open(&path).expect("migrate schema 18 -> 19");
+    let conn = crate::control_schema::open_connection(&path).expect("inspect");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("version");
+    assert_eq!(version, 19);
+    let redundant_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'task_events_task_sequence')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("check dropped index");
+    assert!(!redundant_exists, "redundant index must be dropped");
+    assert_list_tasks_query_plan_uses_indexes(&conn, principal);
+
+    let listed = reopened
+        .state
+        .store
+        .list_tasks(principal)
+        .await
+        .expect("list_tasks after migration");
+    let status_of = |id: TaskId| {
+        listed
+            .iter()
+            .find(|summary| summary.task_id == id)
+            .expect("task present")
+            .status
+    };
+    assert_eq!(status_of(t_completed), TaskStatus::Idle);
+    assert_eq!(status_of(t_cancelled), TaskStatus::Idle);
+    assert_eq!(status_of(t_failed), TaskStatus::Failed);
+    assert_eq!(status_of(t_working), TaskStatus::Working);
+
+    // Idempotent retry of a terminal batch must preserve terminal_status.
+    reopened
+        .state
+        .store
+        .append_execution_events(t_failed, failed_cmd, failed_events, Replier::default())
+        .await
+        .expect("idempotent retry of terminal batch");
+    let retried_status = reopened
+        .state
+        .store
+        .list_tasks(principal)
+        .await
+        .expect("list_tasks after retry")
+        .into_iter()
+        .find(|summary| summary.task_id == t_failed)
+        .expect("failed task")
+        .status;
+    assert_eq!(retried_status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn node_activation_enqueues_more_than_128_pending_without_blocking_lifecycle() {
+    use crate::session_registry::{DeviceLogin, activate_device};
+
+    let dir = TempDir::new().expect("tempdir");
+    let coordinator = Coordinator::open(dir.path().join("control.sqlite")).expect("open");
+    let principal = PrincipalId::new();
+    let node_id = NodeId::new();
+    let target = TargetRef::new("agent:burst");
+    let token = coordinator
+        .create_enrollment(
+            PeerIdentity::Node { node_id },
+            SystemTime::now() + Duration::from_secs(300),
+        )
+        .await
+        .expect("enroll");
+    let creds = coordinator
+        .state
+        .store
+        .claim_enrollment(token)
+        .await
+        .expect("claim");
+    let device = coordinator
+        .state
+        .store
+        .authenticate_device(creds)
+        .await
+        .expect("authenticate");
+    let task_id = TaskId::new();
+    coordinator
+        .create_task(TaskSpec {
+            task_id,
+            principal_id: principal,
+            node_id,
+            target,
+        })
+        .await
+        .expect("create task");
+    let mut cmd_ids = Vec::new();
+    for i in 0..160usize {
+        let cmd_id = CommandId::new();
+        coordinator
+            .state
+            .store
+            .admit_command(
+                task_id,
+                principal,
+                SurfaceRef::new("test"),
+                cmd_id,
+                CommandInput::from_text(format!("cmd-{i}")),
+                true,
+            )
+            .await
+            .expect("admit pending");
+        cmd_ids.push(cmd_id);
+    }
+    coordinator
+        .state
+        .store
+        .admit_stop(task_id, cmd_ids[0])
+        .await
+        .expect("admit stop");
+
+    // Capacity 1 channel with NOBODY reading from `rx`: if `activate_device`
+    // awaited per-item channel sends under `connection_lifecycle`, it would
+    // deadlock immediately after the first message!
+    let (outgoing, mut rx) = Outgoing::channel(1);
+    let cancelled = CancellationToken::new();
+    let login = DeviceLogin {
+        device_id: device.device_id,
+        credential_hash: device.credential_hash,
+    };
+    let activated = timeout(
+        Duration::from_millis(500),
+        activate_device(
+            &coordinator.state,
+            &login,
+            &device.peer,
+            Uuid::new_v4(),
+            &outgoing,
+            &cancelled,
+        ),
+    )
+    .await
+    .expect("activate_device must not block on unread outbound channel");
+    assert!(activated);
+    assert!(
+        coordinator.state.connection_lifecycle.try_lock().is_ok(),
+        "connection_lifecycle must be released immediately after activation"
+    );
+
+    let Some(OutboundFrame::Batch(frames)) = rx.recv().await else {
+        panic!("expected one OutboundFrame::Batch");
+    };
+    assert_eq!(frames.len(), 1 + 160 + 1);
+    assert!(matches!(frames[0], ServerMessage::Authenticated { .. }));
+    for (idx, frame) in frames[1..=160].iter().enumerate() {
+        assert!(
+            matches!(frame, ServerMessage::Execute { command, .. } if command.command_id == cmd_ids[idx]),
+            "pending execution {idx} must preserve exact order"
+        );
+    }
+    assert!(
+        matches!(&frames[161], ServerMessage::Stop { command_id, .. } if *command_id == cmd_ids[0]),
+        "pending stop must follow all pending executions"
+    );
+}
+
+async fn seed_replay_task(
+    coordinator: &Coordinator,
+    spec: TaskSpec,
+    event_count: u64,
+    label: &str,
+    settled: bool,
+) {
+    use crate::agent_replies::Replier;
+    use renoa_protocol::{
+        ExecutionEvent, ExecutionEventId, ExecutionEventKind, ExecutionId, ExecutionTerminal,
+    };
+
+    let task_id = spec.task_id;
+    let principal = spec.principal_id;
+    coordinator.create_task(spec).await.expect("create task");
+    let cmd_id = CommandId::new();
+    coordinator
+        .state
+        .store
+        .admit_command(
+            task_id,
+            principal,
+            SurfaceRef::new("test"),
+            cmd_id,
+            CommandInput::from_text(format!("{label}-prompt")),
+            true,
+        )
+        .await
+        .expect("admit");
+    let exec_id = ExecutionId::new();
+    let mut events = vec![ExecutionEvent {
+        event_id: ExecutionEventId::new(),
+        execution_id: exec_id,
+        sequence: 0,
+        recorded_at_ms: 1,
+        kind: ExecutionEventKind::ExecutionStarted,
+    }];
+    let last_mid = if settled {
+        event_count - 1
+    } else {
+        event_count
+    };
+    for seq in 1..last_mid {
+        events.push(ExecutionEvent {
+            event_id: ExecutionEventId::new(),
+            execution_id: exec_id,
+            sequence: seq,
+            recorded_at_ms: 1 + seq.cast_signed(),
+            kind: ExecutionEventKind::AssistantMessage {
+                text: format!("{label}-{seq}"),
+            },
+        });
+    }
+    if settled {
+        events.push(ExecutionEvent {
+            event_id: ExecutionEventId::new(),
+            execution_id: exec_id,
+            sequence: last_mid,
+            recorded_at_ms: 1 + last_mid.cast_signed(),
+            kind: ExecutionEventKind::ExecutionTerminated {
+                terminal: ExecutionTerminal::Completed,
+            },
+        });
+    }
+    coordinator
+        .state
+        .store
+        .append_execution_events(task_id, cmd_id, events, Replier::default())
+        .await
+        .expect("append execution events");
+}
+
+async fn wait_channels_pruned(coordinator: &Coordinator) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let task_len = coordinator.state.task_senders.lock().await.len();
+        let live_len = coordinator.state.live_channels.lock().await.len();
+        if task_len == 0 && live_len == 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "channels were not pruned on detach: task_senders={task_len} live_channels={live_len}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn attach_streams_large_suffix_asynchronously_and_prunes_channels_on_detach() {
+    let dir = TempDir::new().expect("tempdir");
+    let coordinator = Coordinator::open(dir.path().join("control.sqlite")).expect("open");
+    let principal = PrincipalId::new();
+    let node_id = NodeId::new();
+    let target = TargetRef::new("agent:replay");
+    let task_id = TaskId::new();
+    seed_replay_task(
+        &coordinator,
+        TaskSpec {
+            task_id,
+            principal_id: principal,
+            node_id,
+            target: target.clone(),
+        },
+        300,
+        "msg",
+        false,
+    )
+    .await;
+
+    // Publishing to an unattached task must not allocate a broadcast channel.
+    assert_eq!(
+        coordinator.state.task_senders.lock().await.len(),
+        0,
+        "unattached publish must not retain task_senders"
+    );
+
+    // Channel capacity 2 with nobody draining yet: attach_surface must return
+    // immediately after queueing Attached (zero head-of-line blocking!).
+    let (outgoing, mut responses) = Outgoing::channel(2);
+    let cancelled = CancellationToken::new();
+    timeout(
+        Duration::from_millis(500),
+        attach_surface(
+            Arc::clone(&coordinator.state),
+            outgoing,
+            cancelled.clone(),
+            7,
+            task_id,
+            None,
+            principal,
+            true,
+        ),
+    )
+    .await
+    .expect("attach_surface must not block waiting for 301 replay frames to drain")
+    .expect("attach succeeds");
+
+    let first = responses.recv().await.expect("attached").into_message();
+    assert_eq!(
+        first,
+        ServerMessage::Attached {
+            request_id: 7,
+            task_id,
+            through_sequence: Some(300),
+        }
+    );
+    for expected_seq in 0..=300u64 {
+        let msg = timeout(Duration::from_secs(2), responses.recv())
+            .await
+            .expect("replay frame arrives")
+            .expect("channel open")
+            .into_message();
+        match msg {
+            ServerMessage::TaskEvent { event } => assert_eq!(event.sequence, expected_seq),
+            other => panic!("expected TaskEvent seq {expected_seq}, got {other:?}"),
+        }
+    }
+
+    // Live event 301 arrives seamlessly after chunked replay finishes.
+    let live_event = TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: 301,
+        kind: TaskEventKind::CommandSubmitted {
+            command: write_command(principal, target),
+        },
+    };
+    publish_task_event(&coordinator.state, live_event).await;
+    let live_msg = timeout(Duration::from_secs(1), responses.recv())
+        .await
+        .expect("live event arrives")
+        .expect("channel open")
+        .into_message();
+    assert!(matches!(
+        live_msg,
+        ServerMessage::TaskEvent { event } if event.sequence == 301
+    ));
+
+    cancelled.cancel();
+    wait_channels_pruned(&coordinator).await;
+}
+
+#[tokio::test]
+async fn attach_replay_blocks_cross_principal_recreation_and_mid_replay_deletion() {
+    let dir = TempDir::new().expect("tempdir");
+    let coordinator = Coordinator::open(dir.path().join("control.sqlite")).expect("open");
+    let principal_a = PrincipalId::new();
+    let principal_b = PrincipalId::new();
+    let node_id = NodeId::new();
+    let target = TargetRef::new("agent:isolated");
+    let task_id = TaskId::new();
+    // 200 execution events + 1 CommandSubmitted = sequences 0..=200 (> 128 page size).
+    seed_replay_task(
+        &coordinator,
+        TaskSpec {
+            task_id,
+            principal_id: principal_a,
+            node_id,
+            target: target.clone(),
+        },
+        200,
+        "secret-a",
+        true,
+    )
+    .await;
+
+    // Attach Principal A with a tiny 2-slot queue and pause BEFORE draining
+    // page 1 so page 2 has not been fetched yet.
+    let (outgoing, mut responses) = Outgoing::channel(2);
+    let cancelled = CancellationToken::new();
+    attach_surface(
+        Arc::clone(&coordinator.state),
+        outgoing,
+        cancelled.clone(),
+        1,
+        task_id,
+        None,
+        principal_a,
+        false,
+    )
+    .await
+    .expect("attach A");
+
+    // Principal A deletes the settled task, and Principal B creates a new task
+    // reusing the same task_id with Principal B's private events.
+    crate::task_deletion::delete_task(&coordinator.state, principal_a, task_id)
+        .await
+        .expect("delete A's task");
+    seed_replay_task(
+        &coordinator,
+        TaskSpec {
+            task_id,
+            principal_id: principal_b,
+            node_id,
+            target,
+        },
+        200,
+        "secret-b",
+        true,
+    )
+    .await;
+
+    // Drain Principal A's channel: page 1 (0..=127) came from A's snapshot,
+    // then page 2 MUST fail with NotFound and NEVER emit any secret-b event!
+    let mut saw_error = false;
+    while let Some(frame) = timeout(Duration::from_secs(2), responses.recv())
+        .await
+        .expect("response arrives")
+    {
+        match frame.into_message() {
+            ServerMessage::Attached { .. } => {}
+            ServerMessage::TaskEvent { event } => {
+                let json = serde_json::to_string(&event).expect("json");
+                assert!(
+                    !json.contains("secret-b"),
+                    "Principal A received Principal B's private event: {json}"
+                );
+                assert!(
+                    event.sequence < 128,
+                    "replay must stop after page 1 once task lifetime changed"
+                );
+            }
+            ServerMessage::Error {
+                request_id: None,
+                code,
+                ..
+            } => {
+                assert_eq!(code, ErrorCode::NotFound);
+                saw_error = true;
+                break;
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+    assert!(
+        saw_error,
+        "mid-replay deletion/recreation must report NotFound, never truncate or leak"
+    );
+    wait_channels_pruned(&coordinator).await;
+}
+
+#[tokio::test]
+async fn host_call_dispatch_pre_serializes_once_and_rejects_oversized_payloads() {
+    let dir = TempDir::new().expect("tempdir");
+    let coordinator = Coordinator::open(dir.path().join("control.sqlite")).expect("open");
+    let owner = PrincipalId::new();
+    let node_id = NodeId::new();
+    let connection_id = Uuid::new_v4();
+    let (connection, mut sent) = connection_of_node(connection_id, true);
+    coordinator
+        .state
+        .nodes
+        .lock()
+        .await
+        .insert(node_id, connection);
+
+    // Oversized body fails before touching the node channel.
+    let too_big = dispatch(
+        &coordinator.state,
+        &[node_id],
+        owner,
+        HostRequest {
+            method: HostMethod::Post,
+            path: "/v1/host/upload".to_owned(),
+            body: Some("x".repeat(crate::MAX_APPLICATION_MESSAGE_BYTES)),
+        },
+    )
+    .await;
+    assert!(matches!(too_big, Err(HostCallError::TooLarge)));
+    assert!(sent.try_recv().is_err());
+
+    // Fitting body enqueues OutboundFrame::PreSerialized with valid wire JSON.
+    let state = Arc::clone(&coordinator.state);
+    let calling = tokio::spawn(async move {
+        dispatch(
+            &state,
+            &[node_id],
+            owner,
+            HostRequest {
+                method: HostMethod::Post,
+                path: "/v1/host/ping".to_owned(),
+                body: Some("{\"ok\":true}".to_owned()),
+            },
+        )
+        .await
+    });
+    let frame = timeout(Duration::from_secs(1), sent.recv())
+        .await
+        .expect("frame sent")
+        .expect("channel open");
+    let OutboundFrame::PreSerialized(json) = frame else {
+        panic!("expected HostCall to be pre-serialized once, got {frame:?}");
+    };
+    let ServerMessage::HostCall {
+        call_id,
+        path,
+        body,
+        ..
+    } = serde_json::from_str(&json).expect("valid wire JSON")
+    else {
+        panic!("expected ServerMessage::HostCall");
+    };
+    assert_eq!(path, "/v1/host/ping");
+    assert_eq!(body.as_deref(), Some("{\"ok\":true}"));
+    assert!(coordinator.state.host_calls.complete(
+        connection_id,
+        call_id,
+        HostReply {
+            status: 200,
+            body: "pong".to_owned(),
+        },
+    ));
+    let Ok(reply) = calling.await.expect("join") else {
+        panic!("expected HostCall reply");
+    };
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, "pong");
 }

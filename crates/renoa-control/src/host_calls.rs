@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     ControlError, HostMethod, MAX_APPLICATION_MESSAGE_BYTES, NodeId, ServerMessage, control_log,
-    coordinator::CoordinatorState,
+    coordinator::CoordinatorState, wire::OutboundFrame,
 };
 
 pub(crate) const HOST_CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -202,9 +202,9 @@ pub(crate) async fn dispatch(
         path: request.path,
         body: request.body,
     };
-    if !fits(&message) {
+    let Some(frame) = OutboundFrame::pre_serialize(&message, MAX_APPLICATION_MESSAGE_BYTES) else {
         return Err(HostCallError::TooLarge);
-    }
+    };
     let (reply, answer) = oneshot::channel();
     let (node_id, outgoing, _registration) = {
         let nodes = state.nodes.lock().await;
@@ -235,19 +235,13 @@ pub(crate) async fn dispatch(
     );
     let outcome = timeout(HOST_CALL_TIMEOUT, async {
         outgoing
-            .send(message)
+            .send_frame(frame)
             .await
             .map_err(|_| HostCallError::Disconnected)?;
         answer.await.map_err(|_| HostCallError::Disconnected)
     })
     .await;
     outcome.unwrap_or(Err(HostCallError::TimedOut))
-}
-
-/// Whether `message` fits one application message, as the node's connection
-/// reads it.
-fn fits(message: &ServerMessage) -> bool {
-    serde_json::to_vec(message).is_ok_and(|frame| frame.len() <= MAX_APPLICATION_MESSAGE_BYTES)
 }
 
 #[cfg(test)]

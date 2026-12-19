@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use renoa_protocol::PrincipalId;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     host_calls::{
         HOST_UNREACHABLE, HostCallError, HostReply, HostRequest, INVALID_REPLY, call, relayable,
     },
-    wire::send_error,
+    wire::{Outgoing, send_error},
 };
 
 /// How many calls one connection may have waiting on its Host at once.
@@ -36,7 +36,7 @@ pub(crate) fn call_slots() -> Arc<Semaphore> {
 /// connection's other requests and ends with the connection.
 pub(crate) async fn call_host(
     state: Arc<CoordinatorState>,
-    outgoing: mpsc::Sender<ServerMessage>,
+    outgoing: Outgoing,
     cancelled: CancellationToken,
     session: &SurfaceSession,
     request_id: u64,
@@ -113,7 +113,7 @@ fn check(request: &HostRequest) -> Result<(), &'static str> {
 }
 
 async fn answer(
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     principal_id: PrincipalId,
     outcome: Result<HostReply, HostCallError>,

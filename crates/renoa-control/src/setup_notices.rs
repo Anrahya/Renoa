@@ -15,7 +15,6 @@
 
 mod store;
 
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
@@ -23,7 +22,7 @@ use crate::{
     ServerMessage, control_log,
     coordinator::CoordinatorState,
     device_admin::{Authority, SurfaceSession},
-    wire::{send_control_error, send_error},
+    wire::{Outgoing, send_control_error, send_error},
 };
 pub(crate) use store::{create_schema, forget_device};
 use store::{now_ms, validate};
@@ -63,7 +62,7 @@ pub(crate) enum NodeNoticeOperation {
 /// not.
 pub(crate) async fn handle(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     request_id: u64,
     session: &SurfaceSession,
     operation: NoticeOperation,
@@ -120,7 +119,7 @@ pub(crate) async fn handle(
 /// Answers a node's notice operation.
 pub(crate) async fn handle_node(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     node_id: NodeId,
     request_id: u64,
     operation: NodeNoticeOperation,

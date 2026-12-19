@@ -16,21 +16,19 @@
 //! at, so the ring stays owed until every device had one, whatever wakes
 //! follow.
 
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use renoa_protocol::{CommandEnvelope, ExecutionEventKind, ExecutionTerminal, PrincipalId};
 use rusqlite::{OptionalExtension as _, Transaction, TransactionBehavior, params};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
     ControlError, NodeId, ServerMessage, TaskEventKind, WakeUrgency, control_log,
-    control_schema::open_connection,
     coordinator::CoordinatorState,
     identity_store::timestamp_millis,
     node_ownership::node_owner,
-    store::{ControlStore, blocking, id_error, json_error, sqlite_error},
-    wire::send_control_error,
+    store::{ControlStore, id_error, json_error, sqlite_error},
+    wire::{Outgoing, send_control_error},
 };
 
 /// The reason a requested wake is recorded under.
@@ -127,7 +125,7 @@ pub(crate) fn record(
 /// acknowledges once that is durable. A node without an owner is refused.
 pub(crate) async fn request(
     state: &CoordinatorState,
-    outgoing: &mpsc::Sender<ServerMessage>,
+    outgoing: &Outgoing,
     node_id: NodeId,
     request_id: u64,
     wake_id: Uuid,
@@ -192,9 +190,7 @@ impl ControlStore {
         urgency: WakeUrgency,
         now_ms: i64,
     ) -> Result<Option<PrincipalId>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -227,9 +223,7 @@ impl ControlStore {
     }
 
     pub(crate) async fn owed_wakes(&self) -> Result<Vec<OwedWake>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let mut statement = connection
                 .prepare(&format!(
                     "SELECT principal_id, generation,
@@ -269,9 +263,8 @@ impl ControlStore {
         principal_id: PrincipalId,
         generation: i64,
     ) -> Result<bool, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            open_connection(&path)?
+        self.with_connection(move |connection| {
+            connection
                 .execute(
                     &format!(
                         "UPDATE push_wakes SET settled = generation

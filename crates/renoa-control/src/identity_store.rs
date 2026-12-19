@@ -1,12 +1,15 @@
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    ControlError, DeviceCredential, DeviceCredentials, DeviceId, EnrollmentToken, PeerIdentity,
+    ControlError, DeviceCredential, DeviceCredentials, DeviceId, EnrollmentToken, NodeId,
+    PeerIdentity,
+    command_stop::{PendingStop, load_pending_stops_in},
     device_key::DevicePublicKey,
+    dispatch_store::{PendingExecution, load_pending_executions_in},
     identity::Secret as _,
-    store::{ControlStore, blocking, json_error, sqlite_error},
+    store::{ControlStore, json_error, sqlite_error},
 };
 
 /// A device whose bearer credential checked out. When it registered a key, the
@@ -29,12 +32,8 @@ impl ControlStore {
         expires_at: SystemTime,
     ) -> Result<EnrollmentToken, ControlError> {
         let (token, enrollment) = PendingEnrollment::new(&peer, expires_at)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = crate::control_schema::open_connection(&path)?;
-            enrollment.insert(&connection)
-        })
-        .await?;
+        self.with_connection(move |connection| enrollment.insert(connection))
+            .await?;
         Ok(token)
     }
 
@@ -51,9 +50,7 @@ impl ControlStore {
             .ok_or_else(|| ControlError::store("generated an invalid device credential"))?;
         let device_id = DeviceId::new();
         let now_ms = timestamp_millis(SystemTime::now())?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -102,9 +99,7 @@ impl ControlStore {
             .digest()
             .ok_or_else(ControlError::authentication_failed)?;
         let device_id = credentials.device_id;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let (peer_json, public_key) = connection
                 .query_row(
                     "SELECT d.peer_json, k.public_key
@@ -133,9 +128,7 @@ impl ControlStore {
     }
 
     pub(crate) async fn revoke_device(&self, device_id: DeviceId) -> Result<(), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = crate::control_schema::open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -149,29 +142,63 @@ impl ControlStore {
         .await
     }
 
+    /// Atomically verifies device credentials and (for a node) loads its pending
+    /// executions and pending stops from one SQLite read snapshot.
+    pub(crate) async fn load_activation_snapshot(
+        &self,
+        device_id: DeviceId,
+        credential_hash: [u8; 32],
+        node_id: Option<NodeId>,
+    ) -> Result<Option<(Vec<PendingExecution>, Vec<PendingStop>)>, ControlError> {
+        self.with_connection(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(sqlite_error)?;
+            if !device_accepts_in(&transaction, device_id, credential_hash)? {
+                return Ok(None);
+            }
+            let snapshot = match node_id {
+                Some(node_id) => (
+                    load_pending_executions_in(&transaction, node_id)?,
+                    load_pending_stops_in(&transaction, node_id)?,
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
+            Ok(Some(snapshot))
+        })
+        .await
+    }
+
     /// Whether the device is not revoked and still holds the credential with
     /// this digest.
+    #[cfg(test)]
     pub(crate) async fn device_accepts(
         &self,
         device_id: DeviceId,
         credential_hash: [u8; 32],
     ) -> Result<bool, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = crate::control_schema::open_connection(&path)?;
-            connection
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM devices
-                        WHERE device_id = ?1 AND credential_hash = ?2 AND revoked = 0
-                     )",
-                    params![device_id.to_string(), credential_hash.as_slice()],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(sqlite_error)
+        self.with_connection(move |connection| {
+            device_accepts_in(connection, device_id, credential_hash)
         })
         .await
     }
+}
+
+pub(crate) fn device_accepts_in(
+    connection: &Connection,
+    device_id: DeviceId,
+    credential_hash: [u8; 32],
+) -> Result<bool, ControlError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM devices
+                WHERE device_id = ?1 AND credential_hash = ?2 AND revoked = 0
+             )",
+            params![device_id.to_string(), credential_hash.as_slice()],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(sqlite_error)
 }
 
 /// What revoking a device writes, for every path that revokes one: the device

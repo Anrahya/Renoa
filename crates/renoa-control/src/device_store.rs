@@ -1,7 +1,7 @@
 //! Devices that hold a registered key: the schema, sign-in, listing and the
 //! owner's revocation. The device row itself stays in `identity_store`.
 
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use renoa_protocol::{PrincipalId, SurfaceRef};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -11,11 +11,10 @@ use webauthn_rs::prelude::{AuthenticationResult, Passkey};
 use crate::{
     ControlError, DeviceCredential, DeviceCredentials, DeviceId, DeviceSummary, PeerIdentity,
     browser_ticket_store::{advance_passkey, insert_passkey},
-    control_schema::open_connection,
     device_key::{DevicePublicKey, DeviceRegistration},
     identity::Secret as _,
     identity_store::timestamp_millis,
-    store::{ControlStore, blocking, id_error, json_error, sqlite_error},
+    store::{ControlStore, id_error, json_error, sqlite_error},
 };
 
 /// Active key-bound devices one principal may hold at once.
@@ -263,10 +262,8 @@ impl ControlStore {
         surface: SurfaceRef,
         registration: DeviceRegistration,
     ) -> Result<(), ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
-            check_sign_in(&connection, principal_id, &surface, &registration)
+        self.with_connection(move |connection| {
+            check_sign_in(connection, principal_id, &surface, &registration)
         })
         .await
     }
@@ -280,9 +277,7 @@ impl ControlStore {
         now: SystemTime,
     ) -> Result<SignedInDevice, ControlError> {
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -304,9 +299,7 @@ impl ControlStore {
         now: SystemTime,
     ) -> Result<SignedInDevice, ControlError> {
         let now_ms = timestamp_millis(now)?;
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;
@@ -326,9 +319,7 @@ impl ControlStore {
         principal_id: PrincipalId,
         current: Option<DeviceId>,
     ) -> Result<Vec<DeviceSummary>, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let mut statement = connection
                 .prepare(
                     "SELECT d.device_id, d.peer_json, k.label, k.created_at_ms
@@ -377,9 +368,7 @@ impl ControlStore {
         principal_id: PrincipalId,
         device_id: DeviceId,
     ) -> Result<bool, ControlError> {
-        let path = Arc::clone(&self.path);
-        blocking(move || {
-            let mut connection = open_connection(&path)?;
+        self.with_connection(move |connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_error)?;

@@ -191,9 +191,37 @@ enum LocalRecovery {
 }
 
 pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
+    encode_sha256_hex(&Sha256::digest(bytes))
+}
+
+/// Streams SHA-256 over `reader` using a fixed 64 KiB buffer, returning
+/// `(bytes_read, lowercase_hex_digest)` without buffering whole files in RAM.
+pub(crate) fn stream_sha256(mut reader: impl io::Read) -> io::Result<(u64, String)> {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(&buffer[..read]);
+        let read_u64 =
+            u64::try_from(read).map_err(|_| io::Error::other("hashed stream chunk exceeds u64"))?;
+        total = total
+            .checked_add(read_u64)
+            .ok_or_else(|| io::Error::other("hashed stream length overflow"))?;
+    }
+    Ok((total, encode_sha256_hex(&hasher.finalize())))
+}
+
+fn encode_sha256_hex(digest: &[u8]) -> String {
     use std::fmt::Write as _;
 
-    Sha256::digest(bytes)
+    digest
         .iter()
         .fold(String::with_capacity(64), |mut output, byte| {
             write!(output, "{byte:02x}").expect("writing to String cannot fail");
@@ -290,4 +318,39 @@ pub(crate) fn relative_path(requested: &str) -> Result<&Path, ToolError> {
         ));
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_sha256_matches_hex_sha256_across_chunk_boundaries() {
+        struct InterruptOnce<'a> {
+            inner: io::Cursor<&'a [u8]>,
+            interrupted: bool,
+        }
+        impl io::Read for InterruptOnce<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        for len in [0usize, 1, 65_535, 65_536, 65_537, 200_000] {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 37 + 13) & 0xff).expect("masked byte fits u8"))
+                .collect();
+            let (read, digest) = stream_sha256(InterruptOnce {
+                inner: io::Cursor::new(&payload),
+                interrupted: false,
+            })
+            .expect("stream_sha256");
+            assert_eq!(read, len as u64, "byte count for len={len}");
+            assert_eq!(digest, hex_sha256(&payload), "digest for len={len}");
+        }
+    }
 }
