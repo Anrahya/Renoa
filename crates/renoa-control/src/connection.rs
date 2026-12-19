@@ -14,35 +14,31 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    ClientMessage, EnrollmentToken, ErrorCode, JSON_WS_VERSION, MAX_APPLICATION_MESSAGE_BYTES,
-    PeerIdentity, ServerMessage,
+    ErrorCode, MAX_APPLICATION_MESSAGE_BYTES, PeerIdentity, ServerMessage, control_log,
     coordinator::CoordinatorState,
     device_admin::{Authority, SurfaceSession},
-    device_handshake::prove_possession,
+    device_handshake::{AuthenticatedPeer, read_peer},
     json_ws::JsonOperation,
     node_messages::handle_node_operation,
-    session_registry::{DeviceLogin, activate_device, activate_ticket_peer, cleanup_session},
+    session_registry::{activate_device, activate_ticket_peer, cleanup_session},
     surface_operations::handle_surface_operation,
     wire::{
-        InboundMessage, OutboundFrame, Outgoing, classify_message, cleanup_connection,
-        next_application_message, send_control_error, send_error,
+        InboundMessage, OutboundFrame, Outgoing, classify_message, cleanup_connection, send_error,
     },
 };
 
 const OUTBOUND_CAPACITY: usize = 128;
 /// How long a cancelled connection may spend sending what was already queued.
-/// It bounds only that final flush: a write already blocked on a peer that is
-/// not reading is not interrupted by it.
 const CLOSE_FLUSH_DEADLINE: Duration = Duration::from_secs(2);
+const WRITER_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const AUTHENTICATION_DEADLINE: Duration = Duration::from_secs(10);
 const TRANSPORT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-
-struct AuthenticatedPeer {
-    authority: Authority,
-    peer: PeerIdentity,
-    /// Set for a device login: what activation re-checks under the lifecycle lock.
-    device: Option<DeviceLogin>,
-}
+/// Maximum silence from an authenticated peer before the coordinator closes
+/// the connection (3x `TRANSPORT_KEEPALIVE_INTERVAL`). Any inbound frame,
+/// including a `Pong` to the coordinator's keepalive `Ping`, resets this
+/// deadline.
+const TRANSPORT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(crate) async fn upgrade_connection(
     State(state): State<Arc<CoordinatorState>>,
@@ -73,7 +69,7 @@ async fn serve_connection(state: Arc<CoordinatorState>, socket: axum::extract::w
     .await
     else {
         drop(outgoing);
-        let _ = writer.await;
+        await_writer_bounded(writer).await;
         connection_cancelled.cancel();
         return;
     };
@@ -99,7 +95,7 @@ async fn serve_connection(state: Arc<CoordinatorState>, socket: axum::extract::w
     if !activated {
         connection_cancelled.cancel();
         drop(outgoing);
-        let _ = writer.await;
+        await_writer_bounded(writer).await;
         return;
     }
     serve_messages(
@@ -119,7 +115,23 @@ async fn serve_connection(state: Arc<CoordinatorState>, socket: axum::extract::w
     }
     connection_cancelled.cancel();
     drop(outgoing);
-    let _ = writer.await;
+    await_writer_bounded(writer).await;
+}
+
+/// Bounds waiting on the writer task so a half-open dead peer with a full TCP
+/// send buffer cannot hold a connection slot past shutdown grace.
+async fn await_writer_bounded(mut writer: tokio::task::JoinHandle<()>) {
+    if timeout(WRITER_SHUTDOWN_GRACE, &mut writer).await.is_err() {
+        writer.abort();
+        let _ = writer.await;
+    }
+}
+
+struct MessageContext<'a> {
+    peer: &'a PeerIdentity,
+    authority: Authority,
+    connection_id: Uuid,
+    host_calls: Arc<tokio::sync::Semaphore>,
 }
 
 async fn serve_messages(
@@ -131,30 +143,64 @@ async fn serve_messages(
     authority: Authority,
     connection_id: Uuid,
 ) {
-    let host_calls = crate::host_control_rcp::call_slots();
+    let context = MessageContext {
+        peer,
+        authority,
+        connection_id,
+        host_calls: crate::host_control_rcp::call_slots(),
+    };
+    let liveness = tokio::time::sleep(TRANSPORT_LIVENESS_TIMEOUT);
+    tokio::pin!(liveness);
     loop {
         // A cancelled connection, as of a revoked device, takes no further message.
+        // Poll `receiver.next()` before `&mut liveness` so an already-buffered
+        // inbound frame or `Pong` refreshes liveness instead of firing a false timeout.
         let message = tokio::select! {
             biased;
             () = cancelled.cancelled() => break,
             message = receiver.next() => message,
+            () = &mut liveness => {
+                control_log::event(
+                    "warn",
+                    "peer_liveness_timeout",
+                    &serde_json::json!({
+                        "connection_id": context.connection_id,
+                        "role": match context.peer {
+                            PeerIdentity::Node { .. } => "node",
+                            PeerIdentity::Surface { .. } => "surface",
+                        },
+                        "timeout_ms": u64::try_from(TRANSPORT_LIVENESS_TIMEOUT.as_millis())
+                            .unwrap_or(u64::MAX),
+                    }),
+                );
+                break;
+            }
         };
         let message = match message {
-            Some(Ok(message)) => match classify_message(message) {
-                InboundMessage::Application(message) => message,
-                InboundMessage::Control => continue,
-                InboundMessage::Closed => break,
-                InboundMessage::Invalid(request_id) => {
-                    send_error(
-                        outgoing,
-                        request_id,
-                        ErrorCode::InvalidMessage,
-                        "message is not valid Renoa JSON",
-                    )
-                    .await;
-                    continue;
+            Some(Ok(frame)) => {
+                liveness
+                    .as_mut()
+                    .reset(Instant::now() + TRANSPORT_LIVENESS_TIMEOUT);
+                match classify_message(frame) {
+                    InboundMessage::Application(message) => message,
+                    InboundMessage::Ping => {
+                        let _ = outgoing.try_send_flush();
+                        continue;
+                    }
+                    InboundMessage::Pong => continue,
+                    InboundMessage::Closed => break,
+                    InboundMessage::Invalid(request_id) => {
+                        send_error(
+                            outgoing,
+                            request_id,
+                            ErrorCode::InvalidMessage,
+                            "message is not valid Renoa JSON",
+                        )
+                        .await;
+                        continue;
+                    }
                 }
-            },
+            }
             Some(Err(_)) | None => break,
         };
         let Some(operation) = crate::json_ws::into_operation(message) else {
@@ -167,63 +213,74 @@ async fn serve_messages(
             .await;
             continue;
         };
-        match (peer, operation) {
-            (peer, JsonOperation::ListTargets { request_id }) => {
-                crate::task_opening::handle_list_targets(
-                    &state,
-                    outgoing,
-                    peer,
-                    connection_id,
-                    request_id,
-                )
-                .await;
-            }
-            (
-                PeerIdentity::Surface {
-                    principal_id,
-                    surface,
+        dispatch_operation(&state, outgoing, cancelled, &context, operation).await;
+    }
+}
+
+async fn dispatch_operation(
+    state: &Arc<CoordinatorState>,
+    outgoing: &Outgoing,
+    cancelled: &CancellationToken,
+    context: &MessageContext<'_>,
+    operation: JsonOperation,
+) {
+    match (context.peer, operation) {
+        (peer, JsonOperation::ListTargets { request_id }) => {
+            crate::task_opening::handle_list_targets(
+                state,
+                outgoing,
+                peer,
+                context.connection_id,
+                request_id,
+            )
+            .await;
+        }
+        (
+            PeerIdentity::Surface {
+                principal_id,
+                surface,
+            },
+            JsonOperation::Surface {
+                request_id,
+                operation,
+            },
+        ) => {
+            handle_surface_operation(
+                Arc::clone(state),
+                outgoing,
+                cancelled,
+                SurfaceSession {
+                    principal_id: *principal_id,
+                    surface: surface.clone(),
+                    authority: context.authority,
+                    host_calls: Arc::clone(&context.host_calls),
                 },
-                JsonOperation::Surface {
-                    request_id,
-                    operation,
-                },
-            ) => {
-                handle_surface_operation(
-                    Arc::clone(&state),
-                    outgoing,
-                    cancelled,
-                    SurfaceSession {
-                        principal_id: *principal_id,
-                        surface: surface.clone(),
-                        authority,
-                        host_calls: Arc::clone(&host_calls),
-                    },
-                    request_id,
-                    operation,
-                )
+                request_id,
+                operation,
+            )
+            .await;
+        }
+        (PeerIdentity::Node { node_id }, JsonOperation::Node(operation)) => {
+            handle_node_operation(state, outgoing, *node_id, context.connection_id, operation)
                 .await;
-            }
-            (PeerIdentity::Node { node_id }, JsonOperation::Node(operation)) => {
-                handle_node_operation(&state, outgoing, *node_id, connection_id, operation).await;
-            }
-            (PeerIdentity::Surface { .. }, JsonOperation::Node(_)) => {
-                send_error(
-                    outgoing,
-                    None,
-                    ErrorCode::InvalidRole,
-                    "surface cannot issue node operations",
-                )
-                .await;
-            }
-            (PeerIdentity::Node { .. }, JsonOperation::Surface { request_id, .. }) => {
-                send_error(
-                    outgoing,
-                    Some(request_id),
-                    ErrorCode::InvalidRole,
-                    "node cannot issue surface operations",
-                )
-                .await;
-            }
+        }
+        (PeerIdentity::Surface { .. }, JsonOperation::Node(_)) => {
+            send_error(
+                outgoing,
+                None,
+                ErrorCode::InvalidRole,
+                "surface cannot issue node operations",
+            )
+            .await;
+        }
+        (PeerIdentity::Node { .. }, JsonOperation::Surface { request_id, .. }) => {
+            send_error(
+                outgoing,
+                Some(request_id),
+                ErrorCode::InvalidRole,
+                "node cannot issue surface operations",
+            )
+            .await;
         }
     }
 }
@@ -262,6 +319,7 @@ fn spawn_writer(
                                         break;
                                     }
                                 }
+                                OutboundFrame::Flush => {}
                                 // Do not flush activation bursts or anything queued behind
                                 // an unsent activation burst to a cancelled/revoked peer.
                                 OutboundFrame::Batch(_) => break,
@@ -270,6 +328,14 @@ fn spawn_writer(
                     })
                     .await;
                     break 'writer;
+                }
+                // Keepalive precedes `outbound.recv()` so sustained replay or
+                // streaming bursts never starve server `Ping` frames (which
+                // browser clients rely on to answer `Pong` and refresh liveness).
+                _ = keepalive.tick() => {
+                    if !send_raw(&mut wire_sender, Message::Ping(Vec::new().into())).await {
+                        break 'writer;
+                    }
                 }
                 frame = outbound.recv() => {
                     let Some(frame) = frame else { break 'writer };
@@ -280,7 +346,12 @@ fn spawn_writer(
                             }
                         }
                         OutboundFrame::PreSerialized(json) => {
-                            if wire_sender.send(Message::Text(json.into())).await.is_err() {
+                            if !send_raw(&mut wire_sender, Message::Text(json.into())).await {
+                                break 'writer;
+                            }
+                        }
+                        OutboundFrame::Flush => {
+                            if !flush_raw(&mut wire_sender).await {
                                 break 'writer;
                             }
                         }
@@ -298,15 +369,29 @@ fn spawn_writer(
                         }
                     }
                 }
-                _ = keepalive.tick() => {
-                    if wire_sender.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break 'writer;
-                    }
-                }
             }
         }
         cancelled.cancel();
     })
+}
+
+async fn send_raw(
+    wire_sender: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, Message>,
+    frame: Message,
+) -> bool {
+    matches!(
+        timeout(WRITE_DEADLINE, wire_sender.send(frame)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn flush_raw(
+    wire_sender: &mut futures_util::stream::SplitSink<axum::extract::ws::WebSocket, Message>,
+) -> bool {
+    matches!(
+        timeout(WRITE_DEADLINE, wire_sender.flush()).await,
+        Ok(Ok(()))
+    )
 }
 
 /// Sends one frame. Returns whether the connection may continue: a frame that
@@ -323,162 +408,14 @@ async fn write_frame(
             message: "internal coordinator error".to_owned(),
         };
         if let Ok(json) = serde_json::to_string(&error) {
-            let _ = wire_sender.send(Message::Text(json.into())).await;
+            let _ = send_raw(wire_sender, Message::Text(json.into())).await;
         }
         return false;
     }
     let Ok(json) = serde_json::to_string(message) else {
         return false;
     };
-    wire_sender.send(Message::Text(json.into())).await.is_ok()
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "one exhaustive table refuses every operation sent before authentication"
-)]
-async fn read_peer(
-    state: &CoordinatorState,
-    receiver: &mut futures_util::stream::SplitStream<axum::extract::ws::WebSocket>,
-    outgoing: &Outgoing,
-) -> Option<AuthenticatedPeer> {
-    let message = next_application_message(receiver, outgoing).await?;
-    let authenticated = match message {
-        ClientMessage::Enroll { version, token } => {
-            enroll(state, outgoing, version, token).await;
-            return None;
-        }
-        ClientMessage::Authenticate {
-            version,
-            credentials,
-        } => {
-            if !check_version(outgoing, version).await {
-                return None;
-            }
-            match state.store.authenticate_device(credentials).await {
-                Ok(device) => {
-                    let authority = if let Some(key) = &device.key {
-                        if !prove_possession(receiver, outgoing, device.device_id, key).await {
-                            return None;
-                        }
-                        Authority::KeyedDevice(device.device_id)
-                    } else {
-                        Authority::BearerDevice(device.device_id)
-                    };
-                    AuthenticatedPeer {
-                        authority,
-                        peer: device.peer,
-                        device: Some(DeviceLogin {
-                            device_id: device.device_id,
-                            credential_hash: device.credential_hash,
-                        }),
-                    }
-                }
-                Err(error) => {
-                    send_control_error(outgoing, None, &error).await;
-                    return None;
-                }
-            }
-        }
-        ClientMessage::AuthenticateTicket { version, ticket } => {
-            if !check_version(outgoing, version).await {
-                return None;
-            }
-            match state
-                .store
-                .claim_connection_ticket(ticket, std::time::SystemTime::now())
-                .await
-            {
-                Ok(peer) => AuthenticatedPeer {
-                    authority: Authority::Ticket,
-                    peer,
-                    device: None,
-                },
-                Err(error) => {
-                    send_control_error(outgoing, None, &error).await;
-                    return None;
-                }
-            }
-        }
-        ClientMessage::DeviceProof { .. }
-        | ClientMessage::ListTasks { .. }
-        | ClientMessage::ListTargets { .. }
-        | ClientMessage::ListDevices { .. }
-        | ClientMessage::RevokeDevice { .. }
-        | ClientMessage::OpenTask { .. }
-        | ClientMessage::AdvertiseTargets { .. }
-        | ClientMessage::Attach { .. }
-        | ClientMessage::Submit { .. }
-        | ClientMessage::StopCommand { .. }
-        | ClientMessage::DeleteTask { .. }
-        | ClientMessage::CallHost { .. }
-        | ClientMessage::ShareLink { .. }
-        | ClientMessage::ApproveDevice { .. }
-        | ClientMessage::SetPushToken { .. }
-        | ClientMessage::ClearPushToken { .. }
-        | ClientMessage::AcknowledgeExecution { .. }
-        | ClientMessage::AcknowledgeStop { .. }
-        | ClientMessage::PublishLiveActivity { .. }
-        | ClientMessage::PublishExecutionEvents { .. }
-        | ClientMessage::ServeHostControl
-        | ClientMessage::CompleteHostCall { .. }
-        | ClientMessage::SendAgentMessage { .. }
-        | ClientMessage::RequestWake { .. }
-        | ClientMessage::SetNoticeKey { .. }
-        | ClientMessage::ListNotices { .. }
-        | ClientMessage::AcknowledgeNotice { .. }
-        | ClientMessage::ListNoticeKeys { .. }
-        | ClientMessage::PutNotice { .. }
-        | ClientMessage::WithdrawNotices { .. } => {
-            send_error(
-                outgoing,
-                None,
-                ErrorCode::InvalidMessage,
-                "the first message must establish identity",
-            )
-            .await;
-            return None;
-        }
-    };
-    Some(authenticated)
-}
-
-/// Answers an enrollment. The connection ends either way: an enrolled device
-/// connects again with its credentials.
-async fn enroll(
-    state: &CoordinatorState,
-    outgoing: &Outgoing,
-    version: u32,
-    token: EnrollmentToken,
-) {
-    if !check_version(outgoing, version).await {
-        return;
-    }
-    match state.store.claim_enrollment(token).await {
-        Ok(credentials) => {
-            let _ = outgoing
-                .send(ServerMessage::Enrolled {
-                    version: JSON_WS_VERSION,
-                    credentials,
-                })
-                .await;
-        }
-        Err(error) => send_control_error(outgoing, None, &error).await,
-    }
-}
-
-async fn check_version(outgoing: &Outgoing, version: u32) -> bool {
-    if version != JSON_WS_VERSION {
-        send_error(
-            outgoing,
-            None,
-            ErrorCode::VersionMismatch,
-            format!("unsupported protocol version {version}"),
-        )
-        .await;
-        return false;
-    }
-    true
+    send_raw(wire_sender, Message::Text(json.into())).await
 }
 
 #[cfg(test)]

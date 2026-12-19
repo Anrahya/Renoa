@@ -23,6 +23,7 @@ uuid.workspace = true
 ring.workspace = true
 renoa-control = { path = "../renoa-control", version = "0.1.0" }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
