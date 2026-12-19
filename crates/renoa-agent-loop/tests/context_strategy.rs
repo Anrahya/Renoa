@@ -277,7 +277,11 @@ async fn recovery_reuses_the_persisted_projection_and_freezes_its_revision() {
             ..
         }
     ));
-    assert_eq!(resumed_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        resumed_calls.load(Ordering::SeqCst),
+        0,
+        "settlement verifies the persisted model request digest without re-projecting context"
+    );
     assert_eq!(
         requests.lock().expect("request lock").as_slice(),
         [original_request]

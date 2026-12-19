@@ -231,36 +231,46 @@ Its payload contains the deterministic estimated input tokens for the exact
 idle request after checkpoint activation. It is durable surface telemetry, not
 conversation content. Unknown versions under this namespace fail closed.
 
-Checkpoint schema 5 contains the loop program counter and compact in-flight
-compaction and Code Mode digests:
+Checkpoint schema 6 contains the loop program counter, in-flight model /
+compaction / Code Mode request digests, and active top-level tool batches:
 
 ```text
 NeedModel(model_turns)
-AwaitingModel(model_turns)
+AwaitingModel(model_turns, request_digest)
 AwaitingCompaction(model_turns, covered_through_sequence, request_digest, max_attempts, attempt, prior_usage)
 AwaitingExplicitCompaction(covered_through_sequence, request_digest, max_attempts, attempt, prior_usage)
 NeedTool(model_turns, pending_current, pending_remaining)
-AwaitingTool(model_turns, pending_current, pending_remaining)
+AwaitingTool(model_turns, active_batch, pending_remaining)
 AwaitingCodeStep(model_turns, pending, run, request_digest)
 AwaitingCodeCalls(model_turns, pending, run, snapshot, identity_indexed_call_wave)
 Terminal
 ```
 
 Conversation history is reconstructed from durable semantic events. It is not
-hidden in process memory or owned only by the checkpoint. The checkpoint keeps
-one current top-level tool call and a queue of remaining calls, so restart
-never interprets an unchecked positional cursor. A Code Mode run keeps its
-stable operation/call identity, wave and total-call budgets, and an opaque
-Monty snapshot while waiting on nested calls; while waiting on a Python step
-evaluation, it stores the SHA-256 digest of the persisted step request instead
-of duplicating it in the checkpoint. A call wave retains exact call identities
-and declaration order; settled children are matched by identity, not completion
-order. While compacting, the checkpoint keeps the durable cut, the SHA-256
-digest of the persisted summary request, bounded attempt counters, and
-accumulated retry token usage so restart cannot silently re-plan work already
-in flight without duplicating the summary request.
+hidden in process memory or owned only by the checkpoint. `NeedTool` keeps the
+next top-level tool call and a queue of remaining calls, so restart never
+interprets an unchecked positional cursor. When dispatching from `NeedTool`,
+consecutive tools declared `ToolConcurrency::ParallelSafe` (for example local
+read-only workspace tools) are grouped into one concurrent kernel effect batch
+in `AwaitingTool`, while `ToolConcurrency::Exclusive` tools (the default) run
+alone; settled children are matched by call identity and appended in source
+call order. While waiting on a normal model turn, the checkpoint stores the
+SHA-256 digest of the persisted model request instead of recomputing and
+comparing the full request on settlement, cancellation, or unknown-effect
+abandonment. A Code Mode run keeps its stable operation/call identity, wave and
+total-call budgets, and an opaque Monty snapshot while waiting on nested calls;
+while waiting on a Python step evaluation, it stores the SHA-256 digest of the
+persisted step request instead of duplicating it in the checkpoint. A call wave
+retains exact call identities and declaration order; settled children are
+matched by identity, not completion order. While compacting, the checkpoint
+keeps the durable cut, the SHA-256 digest of the persisted summary request,
+bounded attempt counters, and accumulated retry token usage so restart cannot
+silently re-plan work already in flight without duplicating the summary
+request.
 
-Loop binding revision 18 moves in-flight compaction and Code Mode step
+Loop binding revision 19 adds opt-in `ToolConcurrency::ParallelSafe` top-level
+tool batching and SHA-256 request digests for `AwaitingModel` (checkpoint
+schema 6). Loop binding revision 18 moves in-flight compaction and Code Mode step
 checkpoints to SHA-256 request digests (checkpoint schema 5) and persists
 compaction token usage on activated context checkpoints. Revision 17 tells the
 compactor its exact checkpoint token budget in the summary prompt. Revision 16 ends a turn on a tool result that carries a closing
@@ -427,8 +437,11 @@ slice:
   dispatched from work that may have run; and
 - a new operation reconstructs prior session messages from the event log.
 
-Approvals, parallel tool batches, transient streaming, and authoritative
-settlement of an unknown effect are not implemented by this runtime slice.
+Approvals and authoritative settlement of an unknown effect are not implemented
+by this runtime slice. Transient streaming is exposed via
+`build_runtime_with_events` / `build_runtime_with_code_mode_and_events`, and
+consecutive `ToolConcurrency::ParallelSafe` tools run concurrently in one
+kernel effect batch.
 
 ## Steering
 

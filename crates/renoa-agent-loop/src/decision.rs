@@ -6,8 +6,8 @@ use renoa_agent::{
 };
 use renoa_kernel::{
     EffectOutcome, EffectRecovery, EffectRequest, LoopDecision, LoopError, LoopInput,
-    SettledEffectBatch,
 };
+use serde::Deserialize;
 
 mod closing;
 mod code_mode;
@@ -15,19 +15,22 @@ mod compaction;
 mod effect_input;
 mod interruption;
 mod steering;
+mod tools;
 
 #[cfg(test)]
 mod tests;
 
-use effect_input::{require_effect, require_effect_identity};
+use effect_input::{require_effect, require_effect_digest_identity};
 
 use crate::{
     AgentCommand,
-    configuration::{AgentLoopConfig, COMPACTION_EFFECT_BINDING, MODEL_EFFECT_BINDING},
+    configuration::{
+        AgentLoopConfig, COMPACTION_EFFECT_BINDING, MODEL_EFFECT_BINDING, ToolConcurrency,
+    },
     context::{ContextPreparation, ContextStrategy},
     format::{
-        AgentCommandKind, LoopPhase, ModelEffectOutput, checkpoint, context_input, message_event,
-        message_events, observation_event,
+        AgentCommandKind, LoopPhase, ModelEffectOutput, checkpoint, context_input,
+        digest_json_value, message_event, message_events, observation_event,
     },
     pending_tools::PendingToolCalls,
 };
@@ -36,6 +39,7 @@ pub(crate) struct LoopTool {
     pub(crate) spec: ToolSpec,
     pub(crate) effect_binding: String,
     pub(crate) recovery: EffectRecovery,
+    pub(crate) concurrency: ToolConcurrency,
 }
 
 pub(crate) struct LoopCodeMode {
@@ -76,8 +80,7 @@ impl AgentLoop {
                 "an uncheckpointed operation cannot have a settled effect",
             ));
         }
-        let command = match serde_json::from_value::<AgentCommand>(input.command.content().clone())
-        {
+        let command = match AgentCommand::deserialize(input.command.content()) {
             Ok(command) => command,
             Err(error) => {
                 return Ok(LoopDecision::Fail {
@@ -123,13 +126,16 @@ impl AgentLoop {
                 let next_turn = model_turns
                     .checked_add(1)
                     .ok_or_else(|| LoopError::new("model turn counter overflowed"))?;
+                let request = encode("model request", self.model_request(messages))?;
+                let request_digest = digest_json_value(&request);
                 Ok(LoopDecision::InvokeEffects {
                     checkpoint: checkpoint(LoopPhase::AwaitingModel {
                         model_turns: next_turn,
+                        request_digest,
                     })?,
                     effects: vec![EffectRequest {
                         binding: MODEL_EFFECT_BINDING.to_owned(),
-                        request: encode("model request", self.model_request(messages))?,
+                        request,
                         recovery: self.model_recovery,
                     }],
                 })
@@ -150,14 +156,14 @@ impl AgentLoop {
         }
     }
 
-    fn settle_model(&self, model_turns: u32, input: LoopInput) -> Result<LoopDecision, LoopError> {
+    fn settle_model(
+        &self,
+        model_turns: u32,
+        request_digest: &str,
+        input: LoopInput,
+    ) -> Result<LoopDecision, LoopError> {
         let effect = require_effect(input.effect_batch, "model result")?;
-        let expected_request = self.normal_model_request(input.operation_id, &input.events)?;
-        require_effect_identity(
-            &effect,
-            MODEL_EFFECT_BINDING,
-            &encode("model request", expected_request)?,
-        )?;
+        require_effect_digest_identity(&effect, MODEL_EFFECT_BINDING, request_digest)?;
         let output = match effect.outcome {
             EffectOutcome::Success(output) => decode("model effect output", &output)?,
             EffectOutcome::Failure { message } => {
@@ -265,12 +271,16 @@ impl AgentLoop {
         events: &[renoa_kernel::SemanticEvent],
         compaction_required: bool,
     ) -> Result<ContextPreparation, LoopError> {
+        let input = self.build_context_input(active_operation_id, events, compaction_required)?;
+        let safe_cuts = crate::compaction::SafeCuts::capture(&input);
         let preparation = self
             .context
-            .prepare(self.build_context_input(active_operation_id, events, compaction_required)?)
+            .prepare(input)
             .map_err(|error| LoopError::new(format!("context projection failed: {error}")))?;
         if let ContextPreparation::Compact { plan, .. } = &preparation {
-            self.validate_compaction_plan(active_operation_id, events, plan)?;
+            safe_cuts.validate_plan(plan).map_err(|error| {
+                LoopError::new(format!("context compaction plan is invalid: {error}"))
+            })?;
         }
         Ok(preparation)
     }
@@ -319,23 +329,6 @@ impl AgentLoop {
         })
     }
 
-    fn normal_model_request(
-        &self,
-        active_operation_id: renoa_kernel::OperationId,
-        events: &[renoa_kernel::SemanticEvent],
-    ) -> Result<ModelRequest, LoopError> {
-        match self.prepare_context(active_operation_id, events, false)? {
-            ContextPreparation::Model { messages } => Ok(self.model_request(messages)),
-            ContextPreparation::Compact { .. } => Err(LoopError::new(
-                "context strategy changed a persisted model request into a compaction request",
-            )),
-            ContextPreparation::CapacityExceeded { .. }
-            | ContextPreparation::PayloadLimitExceeded { .. } => Err(LoopError::new(
-                "context strategy changed a persisted model request into a capacity failure",
-            )),
-        }
-    }
-
     fn model_request(&self, messages: Vec<Message>) -> ModelRequest {
         let mut messages = crate::context::model_visible_messages(messages);
         crate::quiet::remind(&mut messages);
@@ -349,121 +342,6 @@ impl AgentLoop {
                 .chain(self.code_mode.iter().map(|code| code.spec.clone()))
                 .collect(),
         }
-    }
-
-    fn request_tool(
-        &self,
-        model_turns: u32,
-        pending: PendingToolCalls,
-        input: &LoopInput,
-    ) -> Result<LoopDecision, LoopError> {
-        if input.effect_batch.is_some() {
-            return Err(LoopError::new(
-                "a tool-ready checkpoint cannot have a settled effect",
-            ));
-        }
-        let call = pending.current();
-        if self
-            .code_mode
-            .as_ref()
-            .is_some_and(|code| call.name == code.spec.name)
-        {
-            return Self::request_code_mode(model_turns, pending, input.operation_id);
-        }
-        let Some(tool) = self.tools.iter().find(|tool| tool.spec.name == call.name) else {
-            let result =
-                unavailable_result(call, &format!("Tool `{}` is not available.", call.name));
-            return Self::append_tool_result(model_turns, pending, result);
-        };
-        let request = encode("tool request", call)?;
-        Ok(LoopDecision::InvokeEffects {
-            checkpoint: checkpoint(LoopPhase::AwaitingTool {
-                model_turns,
-                pending,
-            })?,
-            effects: vec![EffectRequest {
-                binding: tool.effect_binding.clone(),
-                request,
-                recovery: tool.recovery,
-            }],
-        })
-    }
-
-    fn settle_tool(
-        &self,
-        model_turns: u32,
-        pending: PendingToolCalls,
-        events: &[renoa_kernel::SemanticEvent],
-        effect_batch: Option<SettledEffectBatch>,
-    ) -> Result<LoopDecision, LoopError> {
-        let call = pending.current();
-        let tool = self
-            .tools
-            .iter()
-            .find(|tool| tool.spec.name == call.name)
-            .ok_or_else(|| LoopError::new("awaited tool binding is no longer configured"))?;
-        let effect = require_effect(effect_batch, "tool result")?;
-        require_effect_identity(
-            &effect,
-            &tool.effect_binding,
-            &encode("tool request", call)?,
-        )?;
-        let mut result = match effect.outcome {
-            EffectOutcome::Success(result) => decode::<ToolResult>("tool result", &result)?,
-            EffectOutcome::Failure { message } => {
-                return Self::fail_tool(&pending, message);
-            }
-            _ => return Err(LoopError::new("tool effect outcome version is unsupported")),
-        };
-        if result.call_id != call.id || result.name != call.name {
-            return Err(LoopError::new(
-                "tool result identity differs from its persisted request",
-            ));
-        }
-        if let Some(closing) = result.closing.take() {
-            return closing::close_turn(&pending, result, closing, events);
-        }
-        Self::append_tool_result(model_turns, pending, result)
-    }
-
-    fn append_tool_result(
-        model_turns: u32,
-        pending: PendingToolCalls,
-        result: ToolResult,
-    ) -> Result<LoopDecision, LoopError> {
-        let phase = pending
-            .advance()
-            .map_or(LoopPhase::NeedModel { model_turns }, |pending| {
-                LoopPhase::NeedTool {
-                    model_turns,
-                    pending,
-                }
-            });
-        Ok(LoopDecision::AppendEventsAndContinue {
-            checkpoint: checkpoint(phase)?,
-            events: vec![message_event(Message::Tool { result })?],
-        })
-    }
-
-    fn fail_tool(pending: &PendingToolCalls, reason: String) -> Result<LoopDecision, LoopError> {
-        let events = pending
-            .iter()
-            .enumerate()
-            .map(|(position, call)| Message::Tool {
-                result: unavailable_result(
-                    call,
-                    if position == 0 {
-                        "Tool execution ended without a model-visible result."
-                    } else {
-                        "Tool call was not run because an earlier tool failed."
-                    },
-                ),
-            });
-        Ok(LoopDecision::Fail {
-            checkpoint: checkpoint(LoopPhase::Terminal)?,
-            events: message_events(events)?,
-            reason,
-        })
     }
 }
 

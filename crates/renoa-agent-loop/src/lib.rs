@@ -23,7 +23,7 @@ pub use compaction::{
 };
 pub use configuration::{
     AgentLoopBuildError, AgentLoopConfig, AgentToolBinding, CodeModeBinding, ContextBinding,
-    ModelBinding, build_runtime, build_runtime_with_code_mode,
+    ModelBinding, ToolConcurrency, build_runtime, build_runtime_with_code_mode,
     build_runtime_with_code_mode_and_events, build_runtime_with_events,
 };
 pub use context::{

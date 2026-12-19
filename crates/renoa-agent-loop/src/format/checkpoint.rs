@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     code_mode::{CodeCallBatch, CodeRun},
     configuration::CHECKPOINT_SCHEMA_VERSION,
-    pending_tools::PendingToolCalls,
+    pending_tools::{ActiveToolBatch, PendingToolCalls},
     usage::add_usage,
 };
 
@@ -54,6 +54,7 @@ pub(crate) enum LoopPhase {
     },
     AwaitingModel {
         model_turns: u32,
+        request_digest: String,
     },
     AwaitingCompaction {
         model_turns: u32,
@@ -76,7 +77,7 @@ pub(crate) enum LoopPhase {
     },
     AwaitingTool {
         model_turns: u32,
-        pending: PendingToolCalls,
+        batch: ActiveToolBatch,
     },
     AwaitingCodeStep {
         model_turns: u32,
@@ -101,7 +102,7 @@ pub(crate) fn checkpoint(phase: LoopPhase) -> Result<Checkpoint, LoopError> {
 }
 
 pub(crate) fn decode_checkpoint(checkpoint: &Checkpoint) -> Result<LoopPhase, LoopError> {
-    let phase = serde_json::from_value(checkpoint.state().clone())
+    let phase = LoopPhase::deserialize(checkpoint.state())
         .map_err(|error| LoopError::new(format!("agent checkpoint is invalid: {error}")))?;
     let compaction = match &phase {
         LoopPhase::AwaitingCompaction {
@@ -127,8 +128,14 @@ pub(crate) fn decode_checkpoint(checkpoint: &Checkpoint) -> Result<LoopPhase, Lo
         require_sha256_hex(request_digest)?;
     }
     match &phase {
-        LoopPhase::NeedTool { pending, .. } | LoopPhase::AwaitingTool { pending, .. } => {
+        LoopPhase::AwaitingModel { request_digest, .. } => {
+            require_sha256_hex(request_digest)?;
+        }
+        LoopPhase::NeedTool { pending, .. } => {
             pending.validate()?;
+        }
+        LoopPhase::AwaitingTool { batch, .. } => {
+            batch.validate()?;
         }
         LoopPhase::AwaitingCodeStep {
             pending,

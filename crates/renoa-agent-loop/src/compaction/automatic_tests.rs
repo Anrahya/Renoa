@@ -536,8 +536,8 @@ fn image_message(tag: &str, data_len: usize) -> Message {
 }
 
 /// An image a tool just returned lands on a history over the byte trigger.
-/// The request still fits the dispatch limit, so the model sees the image
-/// rather than a summary of it.
+/// Optional compaction summarizes earlier completed operations so the active
+/// unanswered tool image stays in the retained tail and reaches the model raw.
 #[test]
 fn an_unanswered_tool_image_is_not_summarized_away_by_optional_compaction() {
     let first = OperationId::new();
@@ -581,8 +581,59 @@ fn an_unanswered_tool_image_is_not_summarized_away_by_optional_compaction() {
     let prep = image_byte_strategy()
         .prepare(context(active, entries))
         .expect("prepare context");
+    let ContextPreparation::Compact { plan, .. } = prep else {
+        panic!(
+            "earlier turns must still compact while preserving the unanswered tool image: {prep:?}"
+        );
+    };
+    assert_eq!(
+        plan.covered_through_sequence(),
+        3,
+        "optional compaction must stop before the active unanswered tool image"
+    );
+}
+
+/// When no earlier safe cut exists before an unanswered tool image, optional
+/// compaction is skipped so the image reaches the model directly.
+#[test]
+fn an_unanswered_tool_image_without_earlier_cuts_dispatches_directly() {
+    let active = OperationId::new();
+    let entries = vec![
+        (active, image_message("context", 4_500)),
+        (
+            active,
+            Message::Assistant {
+                content: vec![AssistantContent::tool_call(ToolCall {
+                    id: "c1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                    namespace: None,
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+        ),
+        (
+            active,
+            Message::Tool {
+                result: ToolResult {
+                    call_id: "c1".to_owned(),
+                    name: "read".to_owned(),
+                    content: vec![ContentBlock::image("s".repeat(4_000), "image/jpeg")],
+                    details: None,
+                    is_error: false,
+                    closing: None,
+                },
+            },
+        ),
+    ];
+    let prep = image_byte_strategy()
+        .prepare(context(active, entries))
+        .expect("prepare context");
     let ContextPreparation::Model { messages } = prep else {
-        panic!("the unanswered image must reach the model: {prep:?}");
+        panic!("the unanswered image must reach the model directly: {prep:?}");
     };
     assert!(
         matches!(messages.last(), Some(Message::Tool { result }) if result.call_id == "c1"),
@@ -606,4 +657,213 @@ fn compaction_that_cannot_get_under_the_trigger_is_skipped() {
         .prepare(context(active, entries))
         .expect("prepare context");
     assert!(matches!(prep, ContextPreparation::Model { .. }), "{prep:?}");
+}
+
+/// Optional compaction must include `max_summary_tokens` when checking whether
+/// the retained tail will stay under the automatic trigger; otherwise activating
+/// the summary immediately re-crosses the trigger on the next turn.
+#[test]
+fn optional_compaction_skips_when_retained_tail_plus_max_summary_reaches_trigger() {
+    struct PayloadTokenSizer;
+    impl ContextSizer for PayloadTokenSizer {
+        fn estimate_input_tokens(&self, request: &ModelRequest) -> u64 {
+            if request.system_prompt != "system" {
+                return 10;
+            }
+            request
+                .messages
+                .iter()
+                .map(|msg| match msg {
+                    Message::User { content } => content
+                        .iter()
+                        .map(|block| match block {
+                            ContentBlock::Text { text } => text.len() as u64,
+                            ContentBlock::Image { data, .. } => data.len() as u64,
+                        })
+                        .sum(),
+                    Message::Assistant { .. } | Message::Tool { .. } => 5,
+                })
+                .sum()
+        }
+    }
+
+    // dispatch = 80, auto_trigger = 50, target = 30, max_summary = 10.
+    // Prior = 15 tokens; active = 42 tokens -> total = 57 (over trigger 50, under dispatch 80).
+    // Retained tail = 42 (< 50 alone!), but 42 + max_summary(10) = 52 >= 50 -> skip optional compaction!
+    let prior = OperationId::new();
+    let active = OperationId::new();
+    let strategy = strategy(Arc::new(PayloadTokenSizer));
+    let prep = strategy
+        .prepare(context(
+            active,
+            vec![
+                (prior, Message::user_text("p".repeat(10))),
+                (prior, assistant_text("ok")),
+                (active, Message::user_text("a".repeat(42))),
+            ],
+        ))
+        .expect("prepare context");
+    assert!(
+        matches!(prep, ContextPreparation::Model { .. }),
+        "must skip optional compaction that would immediately re-cross trigger: {prep:?}"
+    );
+}
+
+/// Host-only `ToolResult::details` must be stripped before token sizing in
+/// `prepare` and explicit compaction so bulky details never trigger compaction.
+#[test]
+fn host_only_tool_details_do_not_trigger_token_compaction() {
+    struct JsonByteTokenSizer;
+    impl ContextSizer for JsonByteTokenSizer {
+        fn estimate_input_tokens(&self, request: &ModelRequest) -> u64 {
+            let bytes = serde_json::to_vec(request).map_or(0, |v| v.len() as u64);
+            (bytes / 4).max(1)
+        }
+    }
+
+    let prior = OperationId::new();
+    let active = OperationId::new();
+    let limits = CompactionLimits::new(nz(10_000), 1_000, nz(800), nz(200))
+        .expect("limits")
+        .with_automatic_compaction_input_tokens(nz(1_000))
+        .expect("auto trigger");
+    let strategy = CompactingContextStrategy::new(
+        limits,
+        NonZeroU32::new(2).expect("attempts"),
+        Arc::new(JsonByteTokenSizer),
+    );
+    let entries = vec![
+        (prior, Message::user_text("inspect")),
+        (
+            prior,
+            Message::Assistant {
+                content: vec![AssistantContent::tool_call(ToolCall {
+                    id: "c1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: json!({}),
+                    thought_signature: None,
+                    namespace: None,
+                })],
+                stop_reason: StopReason::ToolUse,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+        ),
+        (
+            prior,
+            Message::Tool {
+                result: ToolResult {
+                    call_id: "c1".to_owned(),
+                    name: "read".to_owned(),
+                    content: vec![ContentBlock::text("small")],
+                    details: Some(json!({ "blob": "d".repeat(24_000) })),
+                    is_error: false,
+                    closing: None,
+                },
+            },
+        ),
+        (active, Message::user_text("next")),
+    ];
+
+    let prep = strategy
+        .prepare(context(active, entries))
+        .expect("prepare context");
+    assert!(
+        matches!(prep, ContextPreparation::Model { .. }),
+        "host-only ToolResult::details must not trigger token compaction: {prep:?}"
+    );
+}
+
+fn tool_call_msg(call_id: &str, preface: Option<&str>) -> Message {
+    let mut content = Vec::new();
+    if let Some(text) = preface {
+        content.push(AssistantContent::text(text));
+    }
+    content.push(AssistantContent::tool_call(ToolCall {
+        id: call_id.to_owned(),
+        name: "read".to_owned(),
+        arguments: json!({}),
+        thought_signature: None,
+        namespace: None,
+    }));
+    Message::Assistant {
+        content,
+        stop_reason: StopReason::ToolUse,
+        usage: None,
+        metadata: AssistantMetadata::default(),
+    }
+}
+
+fn tool_image_msg(call_id: &str, fill: &str, len: usize) -> Message {
+    Message::Tool {
+        result: ToolResult {
+            call_id: call_id.to_owned(),
+            name: "read".to_owned(),
+            content: vec![ContentBlock::image(fill.repeat(len), "image/jpeg")],
+            details: None,
+            is_error: false,
+            closing: None,
+        },
+    }
+}
+
+/// In a multi-step active operation with an earlier answered tool group and a
+/// trailing unanswered tool group, optional compaction cuts at the earlier
+/// answered tool group (preserving the trailing unanswered result), while
+/// required compaction may compact through the trailing group.
+#[test]
+fn optional_compaction_cuts_at_earlier_answered_tool_group_while_required_compacts_trailing() {
+    let active = OperationId::new();
+    let entries = vec![
+        (active, Message::user_text("inspect two images")),
+        (active, tool_call_msg("c0", None)),
+        (active, tool_image_msg("c0", "a", 5_000)),
+        (active, tool_call_msg("c1", Some("now reading second"))),
+        (active, tool_image_msg("c1", "b", 4_000)),
+    ];
+
+    let optional = image_byte_strategy()
+        .prepare(context(active, entries.clone()))
+        .expect("optional prepare");
+    let ContextPreparation::Compact { plan, .. } = optional else {
+        panic!("expected optional compaction at earlier answered tool group: {optional:?}");
+    };
+    assert_eq!(
+        plan.covered_through_sequence(),
+        2,
+        "optional compaction must cut at answered group c0 (seq 2), leaving unanswered c1 (seq 4)"
+    );
+
+    let required_input = ContextInput::new(
+        active,
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(sequence, (operation, message))| {
+                (
+                    ContextOrigin::new(
+                        operation,
+                        u64::try_from(sequence).expect("sequence fits u64"),
+                    ),
+                    message,
+                )
+            })
+            .collect(),
+        &HashMap::new(),
+        None,
+        "system",
+        &[],
+        true,
+    );
+    let required = image_byte_strategy()
+        .prepare(required_input)
+        .expect("required prepare");
+    let ContextPreparation::Compact { plan, .. } = required else {
+        panic!("expected required compaction: {required:?}");
+    };
+    assert_eq!(
+        plan.covered_through_sequence(),
+        4,
+        "required compaction may compact through trailing tool group when tail exceeds budget"
+    );
 }

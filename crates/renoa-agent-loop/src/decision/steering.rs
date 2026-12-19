@@ -9,6 +9,7 @@ use std::num::NonZeroU32;
 
 use renoa_agent::Message;
 use renoa_kernel::{LoopDecision, LoopError, LoopInput};
+use serde::Deserialize;
 
 use crate::{
     AgentCommand,
@@ -48,7 +49,7 @@ fn accept_steers(model_turns: u32, input: &LoopInput) -> Result<Option<LoopDecis
     let mut events = Vec::new();
     let mut accepted = Vec::new();
     for steer in &input.steers {
-        let Ok(command) = serde_json::from_value::<AgentCommand>(steer.content().clone()) else {
+        let Ok(command) = AgentCommand::deserialize(steer.content()) else {
             continue;
         };
         let AgentCommandKind::Prompt {
@@ -76,7 +77,7 @@ fn accept_steers(model_turns: u32, input: &LoopInput) -> Result<Option<LoopDecis
 }
 
 fn takes_steers(input: &LoopInput) -> Result<bool, LoopError> {
-    let command = serde_json::from_value::<AgentCommand>(input.command.content().clone())
+    let command = AgentCommand::deserialize(input.command.content())
         .map_err(|error| LoopError::new(format!("invalid agent command: {error}")))?;
     Ok(matches!(
         command.into_kind(),

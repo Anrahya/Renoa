@@ -198,3 +198,69 @@ async fn reused_command_id_rejects_changed_command_or_agent_content() {
     }
     assert_eq!(model.requests().len(), 1);
 }
+
+#[tokio::test]
+async fn cancelled_and_failed_command_retries_report_terminal_state_instead_of_already_admitted() {
+    let workspace = tempdir().expect("temporary workspace must be created");
+    let store = Arc::new(
+        SqliteRunStore::open(workspace.path().join("renoa.db")).expect("run store must open"),
+    );
+
+    // 1. Cancelled command retry surfaces EngineError::Cancelled.
+    let cancel_model = Arc::new(ScriptedModel::from_steps(vec![ModelStep::Pending]));
+    let cancel_engine = Engine::new(
+        cancel_model.clone(),
+        Arc::new(TestCapabilityHost::new(workspace.path())),
+        store.clone(),
+        EngineConfig::default(),
+    );
+    let cancel_command = test_command();
+    let agent = test_agent();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let first_err = cancel_engine
+        .run(cancel_command.clone(), agent.clone(), cancelled)
+        .await
+        .expect_err("cancelled run must error");
+    assert!(matches!(first_err, EngineError::Cancelled));
+
+    let retry_err = cancel_engine
+        .run(cancel_command, agent.clone(), CancellationToken::new())
+        .await
+        .expect_err("retry of cancelled run must report Cancelled");
+    assert!(matches!(retry_err, EngineError::Cancelled));
+    assert!(cancel_model.requests().is_empty());
+
+    // 2. Failed command retry surfaces EngineError::PreviousRunFailed with original run id and error.
+    let fail_model = Arc::new(ScriptedModel::from_steps(vec![ModelStep::Fail(
+        "upstream 503".to_owned(),
+    )]));
+    let fail_engine = Engine::new(
+        fail_model.clone(),
+        Arc::new(TestCapabilityHost::new(workspace.path())),
+        store,
+        EngineConfig::default(),
+    );
+    let fail_command = test_command();
+    let first_fail = fail_engine
+        .run(
+            fail_command.clone(),
+            agent.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("model failure must fail run");
+    assert!(matches!(first_fail, EngineError::Model(_)));
+    let original_run_id = fail_model.requests()[0].run_id;
+
+    let retry_fail = fail_engine
+        .run(fail_command, agent, CancellationToken::new())
+        .await
+        .expect_err("retry of failed run must report PreviousRunFailed");
+    assert!(matches!(
+        retry_fail,
+        EngineError::PreviousRunFailed { run_id, ref error }
+            if run_id == original_run_id && error.contains("upstream 503")
+    ));
+    assert_eq!(fail_model.requests().len(), 1);
+}

@@ -5,17 +5,19 @@ use renoa_kernel::{EffectBinding, EffectRecovery, LoopBinding, Runtime, RuntimeE
 use serde::Serialize;
 use thiserror::Error;
 
+mod digest;
+
+use self::digest::{DigestCodeMode, DigestTool, digest_configuration};
 use crate::{
     adapters::{ModelAdapter, ToolAdapter},
     code_mode::{CODE_MODE_TOOL, CODE_STEP_EFFECT_BINDING, spec as code_mode_spec},
     context::{ContextStrategy, FullHistoryStrategy},
     decision::{AgentLoop, LoopCodeMode, LoopTool},
-    format::sha256_hex,
 };
 
-pub(crate) const CHECKPOINT_SCHEMA_VERSION: u32 = 5;
+pub(crate) const CHECKPOINT_SCHEMA_VERSION: u32 = 6;
 pub(crate) const LOOP_BINDING: &str = "renoa.agent.model-tool-loop";
-pub(crate) const LOOP_REVISION: &str = "18";
+pub(crate) const LOOP_REVISION: &str = "19";
 pub(crate) const MODEL_EFFECT_BINDING: &str = "renoa.agent.model";
 /// The model effect that writes a context summary. It runs the same model as
 /// [`MODEL_EFFECT_BINDING`] but its adapter never reports an assistant message.
@@ -104,11 +106,26 @@ impl ContextBinding {
     }
 }
 
+/// Whether consecutive calls to a tool may execute concurrently in one kernel
+/// effect batch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolConcurrency {
+    /// Runs alone in its own kernel effect batch. Default for every tool.
+    #[default]
+    Exclusive,
+    /// Read-only and order-independent: consecutive `ParallelSafe` calls from
+    /// one model response run concurrently in one kernel effect batch while
+    /// preserving source call order in the durable journal.
+    ParallelSafe,
+}
+
 /// One replaceable tool adapter plus its recovery-compatible identity.
 pub struct AgentToolBinding {
     revision: String,
     tool: Arc<dyn Tool>,
     recovery: EffectRecovery,
+    concurrency: ToolConcurrency,
 }
 
 /// The visible Python tool, its pure evaluator, and its hidden MCP executor.
@@ -141,7 +158,16 @@ impl AgentToolBinding {
             revision: revision.into(),
             tool,
             recovery,
+            concurrency: ToolConcurrency::Exclusive,
         }
+    }
+
+    /// Declares whether consecutive calls to this tool may run concurrently in
+    /// one kernel effect batch.
+    #[must_use]
+    pub const fn with_concurrency(mut self, concurrency: ToolConcurrency) -> Self {
+        self.concurrency = concurrency;
+        self
     }
 
     #[must_use]
@@ -157,6 +183,11 @@ impl AgentToolBinding {
     #[must_use]
     pub const fn recovery(&self) -> EffectRecovery {
         self.recovery
+    }
+
+    #[must_use]
+    pub const fn concurrency(&self) -> ToolConcurrency {
+        self.concurrency
     }
 
     /// Returns the model-visible name of the bound tool.
@@ -271,11 +302,13 @@ fn build_runtime_inner(
             revision: binding.revision.clone(),
             spec: spec.clone(),
             recovery: binding.recovery,
+            concurrency: binding.concurrency,
         });
         loop_tools.push(LoopTool {
             spec,
             effect_binding: effect_binding.clone(),
             recovery: binding.recovery,
+            concurrency: binding.concurrency,
         });
         tool_adapters.push(EffectBinding::new(
             effect_binding,
@@ -409,53 +442,6 @@ fn prepare_code_mode(
 
 pub(crate) fn tool_effect_binding(tool_name: &str) -> String {
     format!("renoa.agent.tool/{tool_name}")
-}
-
-#[derive(Serialize)]
-struct DigestConfiguration<'a> {
-    system_prompt: &'a str,
-    max_model_turns: Option<NonZeroU32>,
-    max_tool_calls_per_turn: u32,
-    context_revision: &'a str,
-    model_recovery: EffectRecovery,
-    tools: &'a [DigestTool],
-    code_mode: Option<&'a DigestCodeMode>,
-}
-
-#[derive(Serialize)]
-struct DigestTool {
-    revision: String,
-    spec: ToolSpec,
-    recovery: EffectRecovery,
-}
-
-#[derive(Serialize)]
-struct DigestCodeMode {
-    revision: String,
-    spec: ToolSpec,
-    nested_revision: String,
-    nested_spec: ToolSpec,
-    nested_recovery: EffectRecovery,
-}
-
-fn digest_configuration(
-    config: &AgentLoopConfig,
-    context_revision: &str,
-    model_recovery: EffectRecovery,
-    tools: &[DigestTool],
-    code_mode: Option<&DigestCodeMode>,
-) -> Result<String, AgentLoopBuildError> {
-    let encoded = serde_json::to_vec(&DigestConfiguration {
-        system_prompt: &config.system_prompt,
-        max_model_turns: config.max_model_turns,
-        max_tool_calls_per_turn: config.max_tool_calls_per_turn.get(),
-        context_revision,
-        model_recovery,
-        tools,
-        code_mode,
-    })
-    .map_err(AgentLoopBuildError::ConfigurationEncoding)?;
-    Ok(sha256_hex(&encoded))
 }
 
 /// Invalid model/tool runtime composition.

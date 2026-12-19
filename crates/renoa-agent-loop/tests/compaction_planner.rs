@@ -34,11 +34,13 @@ async fn planner_uses_durable_origins_through_the_real_kernel_loop() {
     submit_and_drive(&kernel, session_id, &runtime, "Second question.").await;
 
     let plans = plans.lock().expect("plan lock");
-    assert_eq!(plans.len(), 4, "request creation and settlement must agree");
+    assert_eq!(
+        plans.len(),
+        2,
+        "context projection runs once per model request; settlement verifies the stored digest"
+    );
     assert!(plans[0].is_none());
-    assert!(plans[1].is_none());
-    assert_eq!(plans[2], plans[3]);
-    let plan = plans[2]
+    let plan = plans[1]
         .as_ref()
         .expect("second operation has a safe prefix");
     assert_eq!(plan.covered_through_sequence(), 1);
