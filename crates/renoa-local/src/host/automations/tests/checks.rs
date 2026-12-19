@@ -32,6 +32,7 @@ fn checked_spec(agent_id: AgentId, script: &str, disarm_on_trigger: bool) -> Aut
         check: Some(AutomationCheck {
             script: script.to_owned(),
             disarm_on_trigger,
+            cooldown_seconds: 0,
         }),
     }
 }
@@ -62,7 +63,12 @@ fn next_due_check(
     in_flight: &[Uuid],
 ) -> Result<Option<check::DueCheck>, AutomationError> {
     let connection = crate::host::catalog::open_read_only(db_path)?;
-    check::store::next_due_check_on(&connection, now_ms, in_flight)
+    Ok(
+        match check::query::next_due_check_on(&connection, now_ms, in_flight)? {
+            check::query::NextCheck::Due(due) => Some(due),
+            check::query::NextCheck::None | check::query::NextCheck::Expired(_) => None,
+        },
+    )
 }
 
 #[tokio::test]
@@ -165,7 +171,7 @@ async fn sleep_persists_state_with_zero_runs_and_skips_unconditional_queue() {
         due_ms,
     )
     .expect("commit sleep");
-    assert_eq!(commit, CheckCommit::Slept);
+    assert_eq!(commit, CheckCommit::Slept { disarmed: false });
 
     // Zero run rows created.
     let conn = Connection::open(&host.config.database).expect("open db");
@@ -393,7 +399,7 @@ async fn three_consecutive_failures_pause_watch_and_re_enable_resets_counter() {
         .expect("due after re-enable");
     assert_eq!(next_due.state, json!({"keep": true}));
     let db = crate::host::catalog::open_verified(&host.config.database).expect("open db");
-    let status = check::store::status(&db, record.id)
+    let status = check::query::status(&db, record.id)
         .expect("status")
         .expect("check status");
     assert_eq!(status.consecutive_failures, 0);
@@ -906,6 +912,7 @@ async fn once_watch_disarms_on_sleep_wake_and_first_failure_with_problem_feed_it
         check: Some(AutomationCheck {
             script: "False".to_owned(),
             disarm_on_trigger: false,
+            cooldown_seconds: 0,
         }),
     };
 
@@ -917,7 +924,7 @@ async fn once_watch_disarms_on_sleep_wake_and_first_failure_with_problem_feed_it
             sleeping.next_due_ms,
             CheckOutcome::Sleep { state: None }
         ),
-        CheckCommit::Slept
+        CheckCommit::Slept { disarmed: true }
     );
     assert!(
         !host
@@ -1012,7 +1019,7 @@ async fn duplicate_commit_cas_clock_skew_and_corrupt_schedule_isolation() {
     assert_eq!(
         check::store::commit_check(&host.config.database, &eval, due.due_ms - 5_000)
             .expect("commit with clock skew"),
-        CheckCommit::Slept
+        CheckCommit::Slept { disarmed: false }
     );
     let advanced = host.automation(agent, first.id).await.expect("advanced");
     assert!(
@@ -1537,9 +1544,543 @@ async fn polling_window_records_evaluation_cutoff_and_never_advances_on_failure(
     )
     .expect("commit wake");
     let db = crate::host::catalog::open_verified(&host.config.database).expect("open db");
-    let status = check::store::status(&db, record.id)
+    let status = check::query::status(&db, record.id)
         .expect("status")
         .expect("check status");
     assert_eq!(status.last_checked_ms, Some(180_000));
     assert_eq!(status.last_triggered_ms, Some(180_000));
+}
+
+fn host_due_check(agent: AgentId, script: &str) -> check::DueCheck {
+    check::DueCheck {
+        automation_id: Uuid::new_v4(),
+        agent_id: agent,
+        revision: 1,
+        due_ms: 1_000,
+        script: script.to_owned(),
+        disarm_on_trigger: false,
+        state: json!({}),
+        last_checked_ms: None,
+        last_triggered_ms: None,
+    }
+}
+
+async fn run_single_host_call_check(
+    agent: AgentId,
+    executor: Arc<dyn renoa_agent::Tool>,
+    reference: String,
+    arguments: serde_json::Value,
+    expect_resume: bool,
+) -> check::CheckEvaluation {
+    check::eval::evaluate_with_stepper(
+        host_due_check(agent, "host_call"),
+        1_000,
+        CancellationToken::new(),
+        move |req, _globals, _cancel| {
+            let reference = reference.clone();
+            let arguments = arguments.clone();
+            async move {
+                match req.step {
+                    CodeStep::Start { .. } => Ok(CodeStepOutput::Suspended {
+                        snapshot: "s1".to_owned(),
+                        calls: vec![CodePluginCall {
+                            call_id: 1,
+                            reference,
+                            arguments,
+                        }],
+                    }),
+                    CodeStep::Resume { results, .. } => {
+                        assert!(expect_resume, "fatal Host error must fail before resume");
+                        let call = results.get("1").expect("call 1 result");
+                        assert_eq!(call.get("is_error"), Some(&json!(false)));
+                        Ok(CodeStepOutput::Completed {
+                            result: json!({"wake": false, "state": {"ok": true}}),
+                            is_error: false,
+                        })
+                    }
+                }
+            }
+        },
+        executor,
+    )
+    .await
+}
+
+fn full_host_plugins_for_test(
+    host: &LocalHost,
+    agent: AgentId,
+    session: renoa_kernel::SessionId,
+    command: Option<renoa_kernel::CommandId>,
+) -> crate::plugins::host::HostPlugins {
+    use crate::plugins::host::{HostPlugins, upstox};
+    let mut bindings = Vec::new();
+    bindings.extend(super::super::bindings(
+        &host.config,
+        agent,
+        session,
+        command,
+    ));
+    bindings.extend(upstox::bindings(upstox::UpstoxTurn::production(
+        host.config.home.path(),
+        session,
+        command,
+        host.config.mcp_authorizations.clone(),
+    )));
+    HostPlugins::new(host.config.database.clone(), agent, bindings).expect("full plugins")
+}
+
+#[tokio::test]
+async fn host_read_only_tools_have_reference_parity_with_plugin_search() {
+    use crate::plugins::host::{HostPlugins, upstox};
+
+    let (_dir, host, _, agent) = fixture().await;
+    let session = renoa_kernel::SessionId::from_uuid(Uuid::new_v4());
+    let command = Some(renoa_kernel::CommandId::from_uuid(Uuid::new_v4()));
+    let full = full_host_plugins_for_test(&host, agent, session, command);
+    let check_only =
+        HostPlugins::read_only_for_check(&host.config, agent, session, command).expect("check");
+
+    for (plugin, tool) in [
+        ("renoa.automations", crate::capabilities::AUTOMATION_RESULTS),
+        ("renoa.upstox", upstox::QUOTES),
+    ] {
+        let a = full
+            .matches(Some(plugin), tool, false)
+            .expect("full search")
+            .into_iter()
+            .find(|d| d.name == tool)
+            .expect("tool in full");
+        let b = check_only
+            .matches(Some(plugin), tool, false)
+            .expect("check search")
+            .into_iter()
+            .find(|d| d.name == tool)
+            .expect("tool in check");
+        assert!(a.read_only);
+        assert_eq!(a.reference, b.reference);
+    }
+
+    let manage = full
+        .matches(Some("renoa.automations"), "automation_manage", false)
+        .expect("search manage")
+        .into_iter()
+        .find(|d| d.name == crate::capabilities::AUTOMATION_MANAGE)
+        .expect("manage");
+    assert!(!manage.read_only);
+}
+
+#[tokio::test]
+async fn host_read_only_tools_execute_in_checks_and_mutating_or_stale_refs_are_fatal() {
+    use crate::plugins::host::{HostPluginId, executor, state, upstox};
+
+    let (_dir, host, _, agent) = fixture().await;
+    let session = renoa_kernel::SessionId::from_uuid(Uuid::new_v4());
+    let command = Some(renoa_kernel::CommandId::from_uuid(Uuid::new_v4()));
+    let full = full_host_plugins_for_test(&host, agent, session, command);
+    let find_ref = |plugin: &str, name: &str| {
+        full.matches(Some(plugin), name, false)
+            .expect("search")
+            .into_iter()
+            .find(|d| d.name == name)
+            .expect("tool")
+            .reference
+    };
+    let check_exec =
+        executor::read_only_for_check(&host.config, agent, session, command).expect("executor");
+
+    let ok_eval = run_single_host_call_check(
+        agent,
+        Arc::clone(&check_exec),
+        find_ref("renoa.automations", crate::capabilities::AUTOMATION_RESULTS),
+        json!({"action": "list"}),
+        true,
+    )
+    .await;
+    assert_eq!(
+        ok_eval.outcome,
+        CheckOutcome::Sleep {
+            state: Some(json!({"ok": true}))
+        }
+    );
+
+    let mutating_eval = run_single_host_call_check(
+        agent,
+        Arc::clone(&check_exec),
+        find_ref("renoa.automations", crate::capabilities::AUTOMATION_MANAGE),
+        json!({"action": "list"}),
+        false,
+    )
+    .await;
+    assert!(matches!(
+        mutating_eval.outcome,
+        CheckOutcome::Failed { ref error } if error.contains("read-only")
+    ));
+
+    let stale_eval = run_single_host_call_check(
+        agent,
+        Arc::clone(&check_exec),
+        "host:renoa.upstox:deadbeef:upstox_quotes".to_owned(),
+        json!({"instrument_keys": ["NSE_EQ|INE002A01018"]}),
+        false,
+    )
+    .await;
+    assert!(matches!(
+        stale_eval.outcome,
+        CheckOutcome::Failed { ref error } if error.contains("stale Host tool reference")
+    ));
+
+    let quotes_ref = find_ref("renoa.upstox", upstox::QUOTES);
+    {
+        let mut db = crate::host::catalog::open_verified(&host.config.database).expect("open db");
+        let tx = db.transaction().expect("tx");
+        state::turn_off(&tx, agent, HostPluginId::Upstox).expect("disable upstox");
+        tx.commit().expect("commit");
+    }
+    let disabled_eval = run_single_host_call_check(
+        agent,
+        check_exec,
+        quotes_ref,
+        json!({"instrument_keys": ["NSE_EQ|INE002A01018"]}),
+        false,
+    )
+    .await;
+    assert!(matches!(
+        disabled_eval.outcome,
+        CheckOutcome::Failed { ref error } if error.contains("disabled")
+    ));
+}
+
+#[test]
+fn host_tool_read_only_classification_keeps_mutating_tools_denied() {
+    use crate::plugins::host::{HostPluginId, memory, owner, upstox};
+
+    for read_only in [
+        crate::capabilities::AUTOMATION_RESULTS,
+        upstox::SEARCH_INSTRUMENTS,
+        upstox::QUOTES,
+        upstox::CANDLES,
+        upstox::IPOS,
+        upstox::NEWS,
+        upstox::OPTION_CHAIN,
+        upstox::MARKET_STATUS,
+    ] {
+        assert!(HostPluginId::owner(read_only).is_some());
+        assert!(HostPluginId::is_read_only_tool(read_only));
+    }
+    for mutating in [
+        "agent_manage",
+        "message_agent",
+        "automation_manage",
+        crate::capabilities::FOLLOW_UP,
+        "agent_documents",
+        "skill_load",
+        memory::NOTE,
+        memory::NUDGE,
+        owner::ASK,
+        owner::NOTIFY,
+        owner::share::SHARE,
+        owner::share::STOP,
+        owner::site::MANAGE,
+        owner::app::MANAGE,
+        owner::library::TOOL,
+    ] {
+        assert!(!HostPluginId::is_read_only_tool(mutating));
+    }
+}
+
+fn interval_spec(
+    agent: AgentId,
+    every_seconds: u32,
+    until: Option<String>,
+    cooldown_seconds: Option<u32>,
+) -> AutomationSpec {
+    AutomationSpec {
+        agent_id: agent,
+        name: "Live Tape Watch".to_owned(),
+        prompt: "Analyze tape breakout.".to_owned(),
+        schedule: AutomationSchedule::Interval {
+            every_seconds,
+            until,
+        },
+        enabled: true,
+        check: cooldown_seconds.map(|cooldown_seconds| AutomationCheck {
+            script: "False".to_owned(),
+            disarm_on_trigger: false,
+            cooldown_seconds,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn interval_schedule_validation_rejects_unbounded_or_unchecked_specs_without_residue() {
+    let (_dir, host, _, agent) = fixture().await;
+    let now_ms = 1_797_700_000_000_i64;
+    let ts = |delta_ms: i64| {
+        jiff::Timestamp::from_millisecond(now_ms + delta_ms)
+            .expect("ts")
+            .to_string()
+    };
+
+    for invalid in [
+        interval_spec(agent, 5, None, None),
+        interval_spec(agent, 4, None, Some(0)),
+        interval_spec(agent, 3_601, None, Some(0)),
+        interval_spec(agent, 5, None, Some(86_401)),
+        interval_spec(agent, 5, Some(ts(-1_000)), Some(0)),
+        interval_spec(agent, 5, Some(ts(3_000)), Some(0)),
+        interval_spec(agent, 5, Some(ts(5_000)), Some(0)),
+    ] {
+        let res = store::mutate(
+            &host.config.database,
+            receipts::AutomationActor::Agent {
+                id: agent,
+                session: None,
+            },
+            Uuid::new_v4(),
+            AutomationMutation::Create { spec: invalid },
+            now_ms,
+            &CancellationToken::new(),
+        );
+        assert!(matches!(res, Err(AutomationError::Invalid(_))));
+    }
+    assert!(
+        host.list_automations(agent, agent, None)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+}
+
+async fn commit_scheduled_outcome(
+    scheduler: &AutomationScheduler,
+    at_ms: i64,
+    outcome: CheckOutcome,
+) -> (check::DueCheck, CheckCommit) {
+    let due = scheduler
+        .next_due_check(at_ms, vec![])
+        .await
+        .expect("next_due_check")
+        .expect("due present");
+    let commit = scheduler
+        .commit_check(
+            CheckEvaluation {
+                due: due.clone(),
+                evaluated_at_ms: at_ms,
+                outcome,
+                duration_ms: 4,
+                plugin_calls: 1,
+            },
+            at_ms,
+        )
+        .await
+        .expect("commit_check");
+    (due, commit)
+}
+
+#[tokio::test]
+async fn interval_schedule_ticks_every_5s_and_disarms_at_until_and_after_downtime() {
+    let (_dir, host, _, agent) = fixture().await;
+    let scheduler = host.automation_scheduler().expect("scheduler");
+    let now_ms = 1_797_700_000_000_i64;
+    let ts = |delta_ms: i64| {
+        jiff::Timestamp::from_millisecond(now_ms + delta_ms)
+            .expect("ts")
+            .to_string()
+    };
+
+    let created = create_checked_in_store(
+        &host.config.database,
+        agent,
+        interval_spec(agent, 5, Some(ts(12_000)), Some(0)),
+        now_ms,
+    );
+    assert_eq!(created.next_due_ms, now_ms + 5_000);
+    assert_eq!(
+        scheduler.next_check_due_ms(vec![]).await.expect("next due"),
+        Some(now_ms + 5_000)
+    );
+    assert_eq!(
+        scheduler
+            .next_check_due_ms(vec![created.id])
+            .await
+            .expect("excluded"),
+        None
+    );
+
+    let (_, c1) = commit_scheduled_outcome(
+        &scheduler,
+        now_ms + 5_000,
+        CheckOutcome::Sleep { state: None },
+    )
+    .await;
+    assert_eq!(c1, CheckCommit::Slept { disarmed: false });
+    assert_eq!(
+        host.automation(agent, created.id)
+            .await
+            .expect("a1")
+            .next_due_ms,
+        now_ms + 10_000
+    );
+
+    let (_, c2) = commit_scheduled_outcome(
+        &scheduler,
+        now_ms + 10_000,
+        CheckOutcome::Wake {
+            context: Some(json!({"ltp": 142.5})),
+            state: Some(json!({"peak": 142.5})),
+        },
+    )
+    .await;
+    assert!(matches!(c2, CheckCommit::Woke { disarmed: true, .. }));
+    assert!(
+        !host
+            .automation(agent, created.id)
+            .await
+            .expect("a2")
+            .spec
+            .enabled
+    );
+    let run = scheduler
+        .next_run(now_ms + 10_000, false)
+        .await
+        .expect("run")
+        .expect("run");
+    assert!(run.run.submission.contains("UTC.)"));
+}
+
+#[tokio::test]
+async fn interval_schedule_disarms_on_exact_cutoff_and_after_downtime() {
+    let (_dir, host, _, agent) = fixture().await;
+    let scheduler = host.automation_scheduler().expect("scheduler");
+    let now_ms = 1_797_700_000_000_i64;
+    let ts = |delta_ms: i64| {
+        jiff::Timestamp::from_millisecond(now_ms + delta_ms)
+            .expect("ts")
+            .to_string()
+    };
+
+    let exact_cutoff = create_checked_in_store(
+        &host.config.database,
+        agent,
+        interval_spec(agent, 5, Some(ts(10_000)), Some(0)),
+        now_ms,
+    );
+    let (_, exact_sleep) = commit_scheduled_outcome(
+        &scheduler,
+        now_ms + 5_000,
+        CheckOutcome::Sleep { state: None },
+    )
+    .await;
+    assert_eq!(exact_sleep, CheckCommit::Slept { disarmed: true });
+    assert!(
+        !host
+            .automation(agent, exact_cutoff.id)
+            .await
+            .expect("exact cutoff")
+            .spec
+            .enabled
+    );
+
+    let expired = create_checked_in_store(
+        &host.config.database,
+        agent,
+        interval_spec(agent, 5, Some(ts(10_000)), Some(0)),
+        now_ms,
+    );
+    assert!(
+        scheduler
+            .next_due_check(now_ms + 30_000, vec![])
+            .await
+            .expect("expired")
+            .is_none()
+    );
+    assert!(
+        !host
+            .automation(agent, expired.id)
+            .await
+            .expect("exp")
+            .spec
+            .enabled
+    );
+}
+
+#[tokio::test]
+async fn cooldown_suppresses_duplicate_wakes_while_persisting_state() {
+    let (_dir, host, _, agent) = fixture().await;
+    let scheduler = host.automation_scheduler().expect("scheduler");
+    let t0 = 1_797_700_000_000_i64;
+    let created = create_checked_in_store(
+        &host.config.database,
+        agent,
+        interval_spec(agent, 5, None, Some(20)),
+        t0,
+    );
+    let wake = |state: serde_json::Value| CheckOutcome::Wake {
+        context: Some(state.clone()),
+        state: Some(state),
+    };
+
+    let (_, CheckCommit::Woke { run_id: run1, .. }) =
+        commit_scheduled_outcome(&scheduler, t0 + 5_000, wake(json!({"peak": 110}))).await
+    else {
+        panic!("first trigger must wake");
+    };
+    scheduler
+        .finish_run(
+            run1,
+            RunOutcome::Succeeded {
+                answer: "Alerted peak 110".to_owned(),
+                failed_tool_calls: 0,
+                landing: RunLanding::OwnTask,
+            },
+            t0 + 6_000,
+        )
+        .await
+        .expect("finish run1");
+
+    let (due2, c2) =
+        commit_scheduled_outcome(&scheduler, t0 + 10_000, wake(json!({"peak": 118}))).await;
+    assert_eq!(due2.state, json!({"peak": 110}));
+    assert_eq!(c2, CheckCommit::CooldownSuppressed { disarmed: false });
+    assert!(
+        scheduler
+            .next_run(t0 + 10_000, false)
+            .await
+            .expect("r")
+            .is_none()
+    );
+
+    let (due3, c3) = commit_scheduled_outcome(
+        &scheduler,
+        t0 + 25_000,
+        wake(json!({"peak": 118, "alerted": true})),
+    )
+    .await;
+    assert_eq!(due3.state, json!({"peak": 118}));
+    assert_eq!(due3.last_checked_ms, Some(t0 + 10_000));
+    assert_eq!(due3.last_triggered_ms, Some(t0 + 5_000));
+    assert!(matches!(
+        c3,
+        CheckCommit::Woke {
+            disarmed: false,
+            ..
+        }
+    ));
+    assert!(
+        scheduler
+            .next_run(t0 + 25_000, false)
+            .await
+            .expect("r")
+            .is_some()
+    );
+    assert_eq!(
+        host.automation(agent, created.id)
+            .await
+            .expect("reload")
+            .spec
+            .check
+            .expect("check")
+            .cooldown_seconds,
+        20
+    );
 }

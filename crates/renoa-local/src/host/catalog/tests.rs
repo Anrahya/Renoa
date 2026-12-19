@@ -1378,7 +1378,7 @@ fn schema_59_upgrades_and_cuts_over_to_schema_60_admitting_upstox_plugin() {
             )
             .expect("set cutover schema 59");
     }
-    super::cutover(&cutover_path).expect("cutover schema 59 to 60");
+    super::cutover(&cutover_path).expect("cutover schema 59 to 61");
     let cut = open_verified(&cutover_path).expect("open verified cutover");
     crate::test_agents::insert_agent(&cutover_path, agent);
     cut.execute(
@@ -1386,7 +1386,91 @@ fn schema_59_upgrades_and_cuts_over_to_schema_60_admitting_upstox_plugin() {
          VALUES (?1, 'renoa.upstox', 1)",
         [agent],
     )
-    .expect("cutover schema 60 admits renoa.upstox");
+    .expect("cutover schema 61 admits renoa.upstox");
+    let check_auto_id = "00000000-0000-4000-8000-000000000059";
+    cut.execute_batch(&format!(
+        "INSERT INTO host_automations(id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms)
+         VALUES ('{check_auto_id}', '{agent}', 'Cutover59', 'p', '{{\"kind\":\"cron\",\"expression\":\"* * * * *\",\"timezone\":\"UTC\"}}', 1, 1, 60000);
+         INSERT INTO host_automation_checks(automation_id, script, disarm_on_trigger)
+         VALUES ('{check_auto_id}', 'False', 0);"
+    ))
+    .expect("cutover schema 59->61 has host_automation_checks");
+    let cut59_cooldown: i64 = cut
+        .query_row(
+            "SELECT cooldown_seconds FROM host_automation_checks WHERE automation_id = ?1",
+            [check_auto_id],
+            |row| row.get(0),
+        )
+        .expect("cutover schema 59->61 includes cooldown_seconds");
+    assert_eq!(cut59_cooldown, 0);
+}
+
+#[test]
+fn upgrades_schema_60_check_table_with_default_zero_cooldown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("schema60.sqlite3");
+    initialize(&database).expect("init fresh");
+    let agent = "00000000-0000-4000-8000-000000000060";
+    let auto_id = "00000000-0000-4000-8000-000000000061";
+    crate::test_agents::insert_agent(&database, agent);
+    {
+        let conn = open_verified(&database).expect("open verified");
+        conn.execute_batch(&format!(
+            "INSERT INTO host_automations(id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms)
+             VALUES ('{auto_id}', '{agent}', 'Watch', 'p', '{{\"kind\":\"cron\",\"expression\":\"* * * * *\",\"timezone\":\"UTC\"}}', 1, 1, 60000);
+             INSERT INTO host_automation_checks(automation_id, script, disarm_on_trigger)
+             VALUES ('{auto_id}', 'False', 0);"
+        ))
+        .expect("insert checked automation");
+        super::restore_schema_60(&conn);
+        conn.execute_batch(
+            "UPDATE host_metadata SET schema_version = 60 WHERE singleton = 1;
+             PRAGMA user_version = 60;",
+        )
+        .expect("set schema 60");
+    }
+
+    initialize(&database).expect("upgrade schema 60 to 61");
+    let upgraded = open_verified(&database).expect("open upgraded");
+    let cooldown: i64 = upgraded
+        .query_row(
+            "SELECT cooldown_seconds FROM host_automation_checks WHERE automation_id = ?1",
+            [auto_id],
+            |row| row.get(0),
+        )
+        .expect("read migrated cooldown_seconds");
+    assert_eq!(cooldown, 0);
+
+    // Schema 60 cutover (renoa-host reset path) also upgrades cleanly to schema 61.
+    let cutover_path = dir.path().join("cutover60.sqlite3");
+    initialize(&cutover_path).expect("init cutover 60");
+    crate::test_agents::insert_agent(&cutover_path, agent);
+    {
+        let conn = open_verified(&cutover_path).expect("open cutover 60");
+        conn.execute_batch(&format!(
+            "INSERT INTO host_automations(id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms)
+             VALUES ('{auto_id}', '{agent}', 'Watch', 'p', '{{\"kind\":\"cron\",\"expression\":\"* * * * *\",\"timezone\":\"UTC\"}}', 1, 1, 60000);
+             INSERT INTO host_automation_checks(automation_id, script, disarm_on_trigger)
+             VALUES ('{auto_id}', 'False', 0);"
+        ))
+        .expect("insert cutover 60 row");
+        super::restore_schema_60(&conn);
+        conn.execute_batch(
+            "UPDATE host_metadata SET schema_version = 60 WHERE singleton = 1;
+             PRAGMA user_version = 60;",
+        )
+        .expect("set cutover schema 60");
+    }
+    super::cutover(&cutover_path).expect("cutover schema 60 to 61");
+    let cut60 = open_verified(&cutover_path).expect("open cutover 61");
+    let cut60_cooldown: i64 = cut60
+        .query_row(
+            "SELECT cooldown_seconds FROM host_automation_checks WHERE automation_id = ?1",
+            [auto_id],
+            |row| row.get(0),
+        )
+        .expect("read cutover 60->61 cooldown_seconds");
+    assert_eq!(cut60_cooldown, 0);
 }
 
 #[test]

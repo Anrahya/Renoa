@@ -1,5 +1,8 @@
 export interface Agent { id: string; name: string; created_by: string | null; preset_id: string | null }
-export type Schedule = { kind: "once"; at: string } | { kind: "cron"; expression: string; timezone: string };
+export type Schedule =
+  | { kind: "once"; at: string }
+  | { kind: "cron"; expression: string; timezone: string }
+  | { kind: "interval"; every_seconds: number; until?: string | null };
 export interface Automation { id: string; agent_id: string; name: string; schedule: Schedule; enabled: boolean;
   revision: number; next_due_ms: number; pending_runs: number; completed_runs: number }
 export interface Operation { id: string; command_id: string; position: number;
@@ -27,6 +30,11 @@ function operation(v: unknown): boolean {
 function schedule(v: unknown): boolean {
   if (!record(v)) return false;
   if (v.kind === "once") return text(v.at) && Number.isFinite(Date.parse(v.at));
+  if (v.kind === "interval") {
+    const validEvery = count(v.every_seconds) && v.every_seconds >= 5 && v.every_seconds <= 3600;
+    const validUntil = v.until === undefined || v.until === null || (text(v.until) && Number.isFinite(Date.parse(v.until)));
+    return validEvery && validUntil;
+  }
   return v.kind === "cron" && text(v.expression) && text(v.timezone);
 }
 export function parseHost(value: unknown): HostSnapshot {

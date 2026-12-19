@@ -168,4 +168,33 @@ describe("Host navigation and rendered controls", () => {
     expect(html).toContain("Read-only preview");
     expect(html).not.toContain("Host connected");
   });
+  it("parses and renders checked interval schedules and rejects sub-5s intervals", async () => {
+    const { parseHost } = await import("./host-contract");
+    const { scheduleText } = await import("./host-presentation");
+    const base = {
+      host_id: "00000000-0000-4000-8000-000000000001",
+      agents: [{ id: "00000000-0000-4000-8000-000000000002", name: "Renoa", created_by: null, preset_id: null }],
+      sessions: [],
+      automations: [{
+        id: "00000000-0000-4000-8000-000000000003",
+        agent_id: "00000000-0000-4000-8000-000000000002",
+        name: "IPO Watch",
+        schedule: { kind: "interval", every_seconds: 5, until: "2026-10-30T05:30:00Z" },
+        enabled: true,
+        revision: 1,
+        next_due_ms: 5000,
+        pending_runs: 0,
+        completed_runs: 0,
+      }],
+      connections: [],
+      plugins: [],
+      skills: [],
+    };
+    const parsed = parseHost(base);
+    expect(scheduleText(parsed.automations[0]!)).toContain("Every 5s · until");
+    expect(() => parseHost({
+      ...base,
+      automations: [{ ...base.automations[0]!, schedule: { kind: "interval", every_seconds: 2 } }],
+    })).toThrow();
+  });
 });

@@ -9,6 +9,7 @@ pub(crate) const CHECKS_TABLE: &str = "CREATE TABLE IF NOT EXISTS host_automatio
     automation_id TEXT PRIMARY KEY REFERENCES host_automations(id),
     script TEXT NOT NULL CHECK (length(script) > 0),
     disarm_on_trigger INTEGER NOT NULL CHECK (disarm_on_trigger IN (0, 1)),
+    cooldown_seconds INTEGER NOT NULL DEFAULT 0 CHECK (cooldown_seconds >= 0),
     state_json TEXT NOT NULL DEFAULT '{}' CHECK (
         json_valid(state_json) AND json_type(state_json) = 'object'
     ),
@@ -29,6 +30,18 @@ pub(super) fn upgrade(transaction: &Transaction<'_>) -> Result<(), HostCatalogEr
     Ok(())
 }
 
+/// Schema 61 adds `host_automation_checks.cooldown_seconds` so fast interval
+/// and cron watches can suppress duplicate LLM wakes while keeping state fresh.
+pub(super) fn add_cooldown(transaction: &Transaction<'_>) -> Result<(), HostCatalogError> {
+    if !has_column(transaction, "host_automation_checks", "cooldown_seconds")? {
+        transaction.execute_batch(
+            "ALTER TABLE host_automation_checks
+                ADD COLUMN cooldown_seconds INTEGER NOT NULL DEFAULT 0 CHECK (cooldown_seconds >= 0);",
+        )?;
+    }
+    Ok(())
+}
+
 fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
     let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut rows = statement.query([])?;
@@ -38,6 +51,13 @@ fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+pub(crate) fn restore_schema_60(connection: &Connection) {
+    connection
+        .execute_batch("ALTER TABLE host_automation_checks DROP COLUMN cooldown_seconds;")
+        .expect("restore schema 60");
 }
 
 #[cfg(test)]

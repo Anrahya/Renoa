@@ -12,18 +12,23 @@ use std::{
 };
 
 use renoa_local::{AutomationScheduler, CheckCommit};
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{PAUSE, now_ms};
 use crate::{bridge::NodeRuntime, node_log};
 
+/// Minimum sleep between check poll iterations so sub-minute watches align
+/// closely with their due timestamp without busy-polling.
+const MIN_CHECK_SLEEP: Duration = Duration::from_millis(100);
+
 /// Independently polls, evaluates, and reaps due automation checks on the
 /// scheduler's lease so long-running agent deliveries never block watches.
 pub(super) async fn run_loop(
     runtime: Arc<NodeRuntime>,
     scheduler: Arc<AutomationScheduler>,
+    wake_notify: Arc<Notify>,
     shutdown: CancellationToken,
     drain: CancellationToken,
 ) {
@@ -33,14 +38,28 @@ pub(super) async fn run_loop(
             break;
         }
         pool.reap().await;
-        pool.pump(&runtime, &scheduler, &shutdown).await;
+        pool.pump(&runtime, &scheduler, &wake_notify, &shutdown)
+            .await;
+        let sleep_for = next_sleep(&scheduler, &pool).await;
         tokio::select! {
             () = shutdown.cancelled() => break,
             () = drain.cancelled() => break,
-            () = tokio::time::sleep(PAUSE) => {}
+            () = tokio::time::sleep(sleep_for) => {}
         }
     }
     pool.drain(&shutdown).await;
+}
+
+async fn next_sleep(scheduler: &AutomationScheduler, pool: &CheckPool) -> Duration {
+    let Ok(now) = now_ms() else {
+        return PAUSE;
+    };
+    let excluded = pool.excluded_ids(Instant::now());
+    let Ok(Some(due_ms)) = scheduler.next_check_due_ms(excluded).await else {
+        return PAUSE;
+    };
+    let delta_ms = u64::try_from(due_ms.saturating_sub(now)).unwrap_or(0);
+    Duration::from_millis(delta_ms).clamp(MIN_CHECK_SLEEP, PAUSE)
 }
 
 const MAX_IN_FLIGHT: usize = 2;
@@ -153,6 +172,7 @@ impl CheckPool {
         &mut self,
         runtime: &Arc<NodeRuntime>,
         scheduler: &Arc<AutomationScheduler>,
+        wake_notify: &Arc<Notify>,
         shutdown: &CancellationToken,
     ) {
         while self.tasks.len() < MAX_IN_FLIGHT && !shutdown.is_cancelled() {
@@ -171,82 +191,14 @@ impl CheckPool {
                 }
             };
             let automation_id = due.automation_id;
-            let runtime = Arc::clone(runtime);
-            let scheduler = Arc::clone(scheduler);
-            let cancel = shutdown.child_token();
-            let handle = tokio::spawn(async move {
-                let eval = scheduler
-                    .evaluate_check(&runtime.host, due, now, cancel.clone())
-                    .await;
-                if cancel.is_cancelled() {
-                    return TaskOutcome::Clean;
-                }
-                let duration_ms = eval.duration_ms;
-                let plugin_calls = eval.plugin_calls;
-                let Ok(commit_now) = now_ms() else {
-                    return TaskOutcome::RetryableFailure;
-                };
-                match scheduler.commit_check(eval, commit_now).await {
-                    Ok(CheckCommit::Slept) => {
-                        node_log::event(
-                            "info",
-                            "automation_check_completed",
-                            &serde_json::json!({
-                                "automation_id": automation_id,
-                                "wake": false,
-                                "duration_ms": duration_ms,
-                                "plugin_calls": plugin_calls,
-                                "disarmed": false,
-                            }),
-                        );
-                        TaskOutcome::Clean
-                    }
-                    Ok(CheckCommit::Woke { run_id, disarmed }) => {
-                        node_log::event(
-                            "info",
-                            "automation_check_completed",
-                            &serde_json::json!({
-                                "automation_id": automation_id,
-                                "wake": true,
-                                "run_id": run_id,
-                                "duration_ms": duration_ms,
-                                "plugin_calls": plugin_calls,
-                                "disarmed": disarmed,
-                            }),
-                        );
-                        TaskOutcome::Clean
-                    }
-                    Ok(CheckCommit::Failed {
-                        consecutive_failures,
-                        paused,
-                    }) => {
-                        node_log::event(
-                            "warn",
-                            "automation_check_failed",
-                            &serde_json::json!({
-                                "automation_id": automation_id,
-                                "consecutive_failures": consecutive_failures,
-                                "paused": paused,
-                                "duration_ms": duration_ms,
-                                "plugin_calls": plugin_calls,
-                            }),
-                        );
-                        TaskOutcome::Clean
-                    }
-                    Ok(CheckCommit::Stale) => TaskOutcome::Clean,
-                    Err(error) => {
-                        node_log::event(
-                            "warn",
-                            "automation_check_commit_failed",
-                            &serde_json::json!({
-                                "automation_id": automation_id,
-                                "error": error.to_string(),
-                            }),
-                        );
-                        TaskOutcome::RetryableFailure
-                    }
-                }
-            });
+            let handle = tokio::spawn(run_one_check(
+                Arc::clone(runtime),
+                Arc::clone(scheduler),
+                Arc::clone(wake_notify),
+                due,
+                now,
+                shutdown.child_token(),
+            ));
             self.tasks.push(InFlightCheck {
                 automation_id,
                 handle,
@@ -304,6 +256,104 @@ fn log_if_panicked(automation_id: Uuid, result: Result<TaskOutcome, tokio::task:
     }
 }
 
+async fn run_one_check(
+    runtime: Arc<NodeRuntime>,
+    scheduler: Arc<AutomationScheduler>,
+    wake_notify: Arc<Notify>,
+    due: renoa_local::DueCheck,
+    now: i64,
+    cancel: CancellationToken,
+) -> TaskOutcome {
+    let automation_id = due.automation_id;
+    let eval = scheduler
+        .evaluate_check(&runtime.host, due, now, cancel.clone())
+        .await;
+    if cancel.is_cancelled() {
+        return TaskOutcome::Clean;
+    }
+    let duration_ms = eval.duration_ms;
+    let plugin_calls = eval.plugin_calls;
+    let Ok(commit_now) = now_ms() else {
+        return TaskOutcome::RetryableFailure;
+    };
+    match scheduler.commit_check(eval, commit_now).await {
+        Ok(CheckCommit::Slept { disarmed }) => {
+            node_log::event(
+                "info",
+                "automation_check_completed",
+                &serde_json::json!({
+                    "automation_id": automation_id,
+                    "wake": false,
+                    "duration_ms": duration_ms,
+                    "plugin_calls": plugin_calls,
+                    "disarmed": disarmed,
+                }),
+            );
+            TaskOutcome::Clean
+        }
+        Ok(CheckCommit::Woke { run_id, disarmed }) => {
+            wake_notify.notify_one();
+            node_log::event(
+                "info",
+                "automation_check_completed",
+                &serde_json::json!({
+                    "automation_id": automation_id,
+                    "wake": true,
+                    "run_id": run_id,
+                    "duration_ms": duration_ms,
+                    "plugin_calls": plugin_calls,
+                    "disarmed": disarmed,
+                }),
+            );
+            TaskOutcome::Clean
+        }
+        Ok(CheckCommit::CooldownSuppressed { disarmed }) => {
+            node_log::event(
+                "info",
+                "automation_check_completed",
+                &serde_json::json!({
+                    "automation_id": automation_id,
+                    "wake": false,
+                    "cooldown_suppressed": true,
+                    "duration_ms": duration_ms,
+                    "plugin_calls": plugin_calls,
+                    "disarmed": disarmed,
+                }),
+            );
+            TaskOutcome::Clean
+        }
+        Ok(CheckCommit::Failed {
+            consecutive_failures,
+            paused,
+        }) => {
+            node_log::event(
+                "warn",
+                "automation_check_failed",
+                &serde_json::json!({
+                    "automation_id": automation_id,
+                    "consecutive_failures": consecutive_failures,
+                    "paused": paused,
+                    "duration_ms": duration_ms,
+                    "plugin_calls": plugin_calls,
+                }),
+            );
+            TaskOutcome::Clean
+        }
+        Ok(CheckCommit::Stale) => TaskOutcome::Clean,
+        Err(error) => {
+            node_log::event(
+                "warn",
+                "automation_check_commit_failed",
+                &serde_json::json!({
+                    "automation_id": automation_id,
+                    "error": error.to_string(),
+                }),
+            );
+            TaskOutcome::RetryableFailure
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +374,15 @@ mod tests {
         }
         pool.record_clean(id);
         assert!(!pool.excluded_ids(t0).contains(&id));
+    }
+
+    #[tokio::test]
+    async fn wake_notify_unblocks_pending_waiter_immediately_and_stores_permit() {
+        let notify = Arc::new(Notify::new());
+        // Pre-notified permit is not lost even before the waiter awaits.
+        notify.notify_one();
+        tokio::time::timeout(Duration::from_millis(50), notify.notified())
+            .await
+            .expect("stored wake permit must unblock immediately");
     }
 }

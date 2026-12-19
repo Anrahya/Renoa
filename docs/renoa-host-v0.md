@@ -1667,7 +1667,7 @@ explicit reset instruction. The canonical agent definition replaces the earlier
 profile and bot records rather than reading both shapes. Ordinary startup never
 deletes broad filesystem state.
 
-Catalogs at the canonical database path with schema 28–31 upgrade to schema 60
+Catalogs at the canonical database path with schema 28–31 upgrade to schema 61
 by retaining exact machine grants, removing former Host and plugin protocol
 tool selections (including the `routine_manage` and `routine_results` names),
 dropping the retired GitHub review tables, renaming routines to automations,
@@ -1708,8 +1708,10 @@ the supervised live apps table (`host_apps`), empty, and every catalog below
 schema 57 lets MCP integrations and package MCP servers keep a stdio launch
 (`direct_stdio`, `transport = 'stdio'`), every catalog below schema 58 gains
 the library tables, every catalog below schema 59 gains automation check gates,
-and every catalog below schema 60 admits `renoa.upstox` in its compiled-plugin
-tables while keeping stored activations, settings, triggers, and reminders. Live selections
+every catalog below schema 60 admits `renoa.upstox` in its compiled-plugin
+tables while keeping stored activations, settings, triggers, and reminders, and
+every catalog below schema 61 adds `cooldown_seconds` (default `0`) to
+`host_automation_checks`. Live selections
 and creation, rename, and selection receipt results advance one revision when
 their grants change. Agent identities and
 operational definitions stay intact; Host plugins use their activation state.
@@ -2022,8 +2024,10 @@ Admission persists the occurrence ID, the exact message it will submit, target
 Agent, scheduled time, and actual admission time before the run is submitted.
 Advancing the schedule commits in the same transaction.
 
-Repeating schedules use
-`{"kind":"cron","expression":"30 9 * * 1-5","timezone":"Asia/Kolkata"}`: five
+Repeating schedules use either
+`{"kind":"cron","expression":"30 9 * * 1-5","timezone":"Asia/Kolkata"}` or, for
+checked watches only, `{"kind":"interval","every_seconds":5,"until":"2026-10-30T11:00:00+05:30"}`.
+Cron expressions have five
 fields, minute, hour, day of month, month and weekday, each accepting `*`,
 values, ranges, `/` steps and comma lists, with `JAN`–`DEC` and `SUN`–`SAT`
 names and 7 as Sunday. When both day of month and weekday are restricted, a day
@@ -2032,41 +2036,53 @@ required and must be an IANA name. Runs must be at least five minutes apart for
 unconditional automations (or one minute apart when gated by an optional Code
 Mode `check`), which the minute field alone decides, and an expression that
 never runs is refused. Repeated fall-back times run once and nonexistent spring
-times shift forward across the gap. Downtime coalesces missed times into one
-occurrence. An unconditional recurring occurrence admitted more than half the
-gap to its next occurrence after its due time (3 hours for `0 */6 * * *`, 36
-hours for a Friday run of `0 9 * * 1-5`) is recorded as skipped, with the
-reason, in the admitting transaction and never executes; checked watches
-evaluate on wake rather than skipping for lateness.
+times shift forward across the gap. Interval schedules accept `every_seconds` in
+`5..=3600`, require a `check` gate, and accept an optional RFC-3339 `until`
+cutoff after which the watch automatically disarms. Downtime coalesces missed
+times into one occurrence. An unconditional recurring occurrence admitted more
+than half the gap to its next occurrence after its due time (3 hours for
+`0 */6 * * *`, 36 hours for a Friday run of `0 9 * * 1-5`) is recorded as
+skipped, with the reason, in the admitting transaction and never executes;
+checked watches evaluate on wake rather than skipping for lateness (while an
+`interval` watch past its `until` cutoff disarms without evaluating).
 
 An automation may optionally carry a Host-evaluated Code Mode `check` (`script`,
-1–8192 bytes, and `disarm_on_trigger`), stored in `host_automation_checks`
-(Schema 59) alongside bounded persisted JSON object `state` (8 KiB max). Creation
+1–8192 bytes, `disarm_on_trigger`, and optional `cooldown_seconds` in `0..=86400`),
+stored in `host_automation_checks` (Schema 59; `cooldown_seconds` added in
+Schema 61) alongside bounded persisted JSON object `state` (8 KiB max). Creation
 or update with `check` is refused before commit if Code Mode is not configured on
 the Host. When a checked automation comes due, the Host runs the script in its
 pinned Monty worker (4 waves / 8 plugin calls / 15 s wall limit) with `state`,
 `now_ms`, `last_checked_ms`, and `last_triggered_ms` globals, permitting only
-MCP tools whose discovered catalog declares `readOnlyHint: true` (`mcp_tools.read_only`).
+enabled compiled Host tools marked read-only (`host:*`) and MCP tools whose
+discovered catalog declares `readOnlyHint: true` (`mcp_tools.read_only`).
 Returning `False`/`None`/`{"wake": false, ...}` updates `state` and advances the
 schedule without creating a run or calling a model; returning `True`/`{"wake": true, ...}`
-atomically commits `state`, disarms the automation when `disarm_on_trigger` is
-set or the schedule is `once`, and admits one durable run with any bounded
-`context` (16 KiB max) wrapped in `<untrusted_check_output>` ahead of the
-standing task. On success, `last_checked_ms` records the evaluation's `now_ms`
-cutoff (never advancing on failure) so time-window scripts do not miss events
-between evaluation and commit. Pending checked wakes still allow due ordinary
-schedules with an earlier or equal `next_due_ms` to admit first so alternating
-watches cannot starve ordinary schedules. Stale check evaluations whose
-automation changed in flight are discarded; three consecutive check failures (or
-one failure on a `once` watch) pause the automation and record one `Failed` run
-and an owner problem item with `action: open` (instructing the owner to fix and
-re-enable rather than offering `run_now`, which bypasses the check gate). Deleting
-a checked automation removes its `host_automation_checks` row and scrubs `check`
-from its retained mutation receipts.
+atomically commits `state`, enforces `cooldown_seconds` (persisting `state`
+without admitting a duplicate run when `evaluated_at_ms - last_triggered_ms <
+cooldown_seconds * 1000`), disarms the automation when `disarm_on_trigger` is
+set, the schedule is `once`, or an `interval` watch reaches `until`, and
+otherwise admits one durable run with any bounded `context` (16 KiB max) wrapped
+in `<untrusted_check_output>` ahead of the standing task. The node signals the
+scheduler loop immediately on a committed wake so checked triggers do not wait
+on the idle poll interval. On success, `last_checked_ms` records the
+evaluation's `now_ms` cutoff (never advancing on failure) so time-window scripts
+do not miss events between evaluation and commit. Pending checked wakes still
+allow due ordinary schedules with an earlier or equal `next_due_ms` to admit
+first so alternating watches cannot starve ordinary schedules. Stale check
+evaluations whose automation changed in flight are discarded; invalid or stale
+tool references, permission denials, unavailable plugins, and auth/OAuth errors
+are fatal (cannot be swallowed by script `try/except`); three consecutive check
+failures (or one failure on a `once` watch) pause the automation and record one
+`Failed` run and an owner problem item with `action: open` (instructing the
+owner to fix and re-enable rather than offering `run_now`, which bypasses the
+check gate). Deleting a checked automation removes its `host_automation_checks`
+row and scrubs `check` from its retained mutation receipts.
 
 The submitted message is one context line, a blank line, and the standing task:
 `(Scheduled run "Morning digest", due 09:30 IST.)`. The due time is the local
-time and zone abbreviation of a cron schedule; a one-time run's time is in its
+time and zone abbreviation of a cron schedule, or UTC seconds (`HH:MM:SS UTC`)
+for an interval schedule; a one-time run's time is in its
 own task and is left out. A run admitted more than five minutes late adds
 `Started 2 h late.`, and a `run_now` run reads `(Requested run of "Morning
 digest".)`. The line is built at admission, so a resubmission after a restart is

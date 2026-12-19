@@ -69,9 +69,16 @@ internal data class ObservedAutomation(
         )
 }
 
-/** A Host schedule: `once` carries [at]; `cron` carries [expression], read in [timezone]. */
+/** A Host schedule: `once` carries [at]; `cron` carries [expression] in [timezone]; `interval` carries [everySeconds] and optional [until]. */
 @Serializable
-internal data class ObservedSchedule(val kind: String, val at: String? = null, val expression: String? = null, val timezone: String? = null)
+internal data class ObservedSchedule(
+    val kind: String,
+    val at: String? = null,
+    val expression: String? = null,
+    val timezone: String? = null,
+    @SerialName("every_seconds") val everySeconds: Int? = null,
+    val until: String? = null,
+)
 
 @Serializable
 internal data class ObservedRun(

@@ -158,6 +158,24 @@ impl HostPluginId {
             _ => None,
         }
     }
+    /// Whether `tool` is a pure read-only, workspace-free compiled Host tool
+    /// safe to invoke inside a Host-evaluated Code Mode automation check.
+    ///
+    /// Single source of truth for `plugin_search`'s `read_only` flag and
+    /// `HostPlugins::resolve_read_only`.
+    pub(crate) fn is_read_only_tool(tool: &str) -> bool {
+        matches!(
+            tool,
+            crate::capabilities::AUTOMATION_RESULTS
+                | upstox::SEARCH_INSTRUMENTS
+                | upstox::QUOTES
+                | upstox::CANDLES
+                | upstox::IPOS
+                | upstox::NEWS
+                | upstox::OPTION_CHAIN
+                | upstox::MARKET_STATUS
+        )
+    }
     /// What resident `tool` of this plugin says when it is turned off for
     /// the agent.
     pub(crate) fn turned_off(self, tool: &str) -> String {
@@ -192,6 +210,7 @@ struct RegisteredTool {
     /// The binding's own class, which a resident binding keeps; `tool_execute`
     /// never replays.
     recovery: EffectRecovery,
+    read_only: bool,
 }
 
 pub(crate) struct HostPlugins {
@@ -207,6 +226,9 @@ pub(crate) struct HostToolDescription {
     pub(crate) description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) input_schema: Option<serde_json::Value>,
+    /// True when the Host tool is explicitly safe for read-only automation checks.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) read_only: bool,
 }
 
 impl HostPlugins {
@@ -244,6 +266,7 @@ impl HostPlugins {
                 &serde_json::to_vec(&(binding.revision(), &spec))
                     .map_err(|error| ToolError::internal(error.to_string()))?,
             );
+            let read_only = HostPluginId::is_read_only_tool(&name);
             if plugins
                 .entry(owner)
                 .or_default()
@@ -253,6 +276,7 @@ impl HostPlugins {
                         tool: binding.tool(),
                         revision,
                         recovery: binding.recovery(),
+                        read_only,
                     },
                 )
                 .is_some()
@@ -265,6 +289,27 @@ impl HostPlugins {
             agent,
             plugins,
         })
+    }
+    /// Builds the workspace-free read-only Host plugin bindings available to
+    /// Host-evaluated automation check scripts, using the exact same binding
+    /// constructors as interactive turns so tool revision hashes stay identical.
+    pub(crate) fn read_only_for_check(
+        host: &Arc<crate::host::HostConfig>,
+        agent: AgentId,
+        session: renoa_kernel::SessionId,
+        command: Option<renoa_kernel::CommandId>,
+    ) -> Result<Self, ToolError> {
+        let mut bindings = vec![crate::host::automations::result_tool_binding(
+            Arc::clone(host),
+            agent,
+        )];
+        bindings.extend(upstox::bindings(upstox::UpstoxTurn::production(
+            host.home.path(),
+            session,
+            command,
+            host.mcp_authorizations.clone(),
+        )));
+        Self::new(host.database.clone(), agent, bindings)
     }
     pub(crate) fn enabled(&self, plugin: HostPluginId) -> Result<bool, ToolError> {
         state::enabled(&self.database, self.agent, plugin)
@@ -294,6 +339,7 @@ impl HostPlugins {
                     name: spec.name.clone(),
                     description: spec.description.clone(),
                     input_schema: schema.then(|| spec.input_schema.clone()),
+                    read_only: registered.read_only,
                 }
             })
             .collect()
@@ -336,6 +382,18 @@ impl HostPlugins {
         Ok(found)
     }
     pub(crate) fn resolve(&self, encoded: &str) -> Result<Arc<dyn Tool>, ToolError> {
+        self.resolve_checked(encoded, false)
+    }
+    /// Resolves `encoded` only if its Host plugin is enabled for `self.agent`
+    /// and the tool is explicitly marked read-only for automation checks.
+    pub(crate) fn resolve_read_only(&self, encoded: &str) -> Result<Arc<dyn Tool>, ToolError> {
+        self.resolve_checked(encoded, true)
+    }
+    fn resolve_checked(
+        &self,
+        encoded: &str,
+        require_read_only: bool,
+    ) -> Result<Arc<dyn Tool>, ToolError> {
         let parts: Vec<&str> = encoded.split(':').collect();
         let ["host", plugin, revision, name] = parts.as_slice() else {
             return Err(ToolError::invalid_input(
@@ -348,6 +406,18 @@ impl HostPlugins {
             return Err(ToolError::not_found(
                 "plugin is disabled; enable it with plugin_manage",
             ));
+        }
+        if require_read_only {
+            if HostPluginId::owner(name) != Some(owner) {
+                return Err(ToolError::not_found(
+                    "Host plugin tool is unavailable for this agent",
+                ));
+            }
+            if !HostPluginId::is_read_only_tool(name) {
+                return Err(ToolError::permission_denied(format!(
+                    "automation check scripts may only call read-only plugin tools; `{name}` is not marked read-only"
+                )));
+            }
         }
         let selected = self
             .plugins
@@ -370,11 +440,13 @@ impl HostPlugins {
             description,
             input_schema,
         } = tool.spec().clone();
+        let read_only = HostPluginId::is_read_only_tool(&name);
         Ok(HostToolDescription {
             reference: encoded.to_owned(),
             name,
             description,
             input_schema: Some(input_schema),
+            read_only,
         })
     }
 }

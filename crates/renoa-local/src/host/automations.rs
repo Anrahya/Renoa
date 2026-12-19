@@ -27,8 +27,8 @@ pub(super) mod store;
 mod tests;
 mod tool;
 
-/// Host-owned timing: one absolute time, or a cron expression read in a named
-/// timezone.
+/// Host-owned timing: one absolute time, a cron expression read in a named
+/// timezone, or a sub-minute checked interval.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AutomationSchedule {
@@ -42,6 +42,14 @@ pub enum AutomationSchedule {
         expression: String,
         /// The IANA timezone the expression's times are read in.
         timezone: String,
+    },
+    Interval {
+        /// Seconds between Host check evaluations (`5..=3600`); requires `check`.
+        every_seconds: u32,
+        /// Optional RFC-3339 cutoff timestamp (with UTC offset or Z) after
+        /// which the watch automatically disarms.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
     },
 }
 
@@ -344,7 +352,7 @@ impl LocalHost {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
             let record = store::get(&tx, id)?;
             store::authorize(&tx, actor, record.spec.agent_id)?;
-            let status = check::store::status(&tx, id)?;
+            let status = check::query::status(&tx, id)?;
             Ok::<_, AutomationError>((record, status))
         })
         .await??)
@@ -366,7 +374,7 @@ impl LocalHost {
             records
                 .into_iter()
                 .map(|record| {
-                    let status = check::store::status(&tx, record.id)?;
+                    let status = check::query::status(&tx, record.id)?;
                     Ok::<_, AutomationError>((record, status))
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -404,8 +412,18 @@ pub(super) fn bindings(
     command: Option<renoa_kernel::CommandId>,
 ) -> [renoa_agent_loop::AgentToolBinding; 3] {
     [
-        result_tool::binding(std::sync::Arc::clone(host), agent),
+        result_tool_binding(std::sync::Arc::clone(host), agent),
         tool::binding(std::sync::Arc::clone(host), agent, session, command),
         follow_up::binding(std::sync::Arc::clone(host), agent, session, command),
     ]
+}
+
+/// Pure read-only `automation_results` tool binding, shared by regular turns
+/// and Host-evaluated automation checks so both compute the exact same tool
+/// revision hash.
+pub(crate) fn result_tool_binding(
+    host: std::sync::Arc<super::HostConfig>,
+    agent: AgentId,
+) -> renoa_agent_loop::AgentToolBinding {
+    result_tool::binding(host, agent)
 }

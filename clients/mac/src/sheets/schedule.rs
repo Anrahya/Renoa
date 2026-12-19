@@ -28,19 +28,21 @@ const DAY_NAMES: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 const WEEK_ORDER: [usize; 7] = [1, 2, 3, 4, 5, 6, 0];
 
 /// A Host schedule: `once` carries `at`; `cron` carries `expression`, read
-/// in `timezone`.
+/// in `timezone`; `interval` carries `every_seconds` and optional `until`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Schedule {
     pub kind: String,
     pub at: Option<String>,
     pub expression: Option<String>,
     pub timezone: Option<String>,
+    pub every_seconds: Option<u32>,
+    pub until: Option<String>,
 }
 
 /// `schedule` in plain words. A cron schedule's times are read in its own
 /// timezone, which is named when it is not `here_zone`, this Mac's; a
-/// one-off time is shown in `here`. A shape this does not know reads
-/// [`ON_A_SCHEDULE`] rather than a guess.
+/// one-off time or interval cutoff is shown in `here`. A shape this does not
+/// know reads [`ON_A_SCHEDULE`] rather than a guess.
 pub fn words<Tz: TimeZone>(schedule: &Schedule, here: &Tz, here_zone: Option<&str>) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -60,9 +62,38 @@ where
                     format!("{words}, {city} time")
                 })
             }),
+        "interval" => schedule
+            .every_seconds
+            .and_then(|seconds| interval(seconds, schedule.until.as_deref(), here)),
         _ => None,
     };
     said.unwrap_or_else(|| ON_A_SCHEDULE.to_owned())
+}
+
+fn interval<Tz: TimeZone>(every_seconds: u32, until: Option<&str>, here: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if !(5..=3600).contains(&every_seconds) {
+        return None;
+    }
+    let cadence = match every_seconds {
+        3600 => "Every hour".to_owned(),
+        60 => "Every minute".to_owned(),
+        s if s % 60 == 0 => format!("Every {} minutes", s / 60),
+        s => format!("Every {s} seconds"),
+    };
+    let Some(until) = until else {
+        return Some(cadence);
+    };
+    let time = DateTime::parse_from_rfc3339(until)
+        .ok()?
+        .with_timezone(here);
+    Some(format!(
+        "{cadence} until {} at {}",
+        time.format("%a %-d %b"),
+        clock(time.time())
+    ))
 }
 
 fn once<Tz: TimeZone>(at: &str, here: &Tz) -> Option<String>
@@ -204,6 +235,8 @@ mod tests {
             at: at.map(str::to_owned),
             expression: expression.map(str::to_owned),
             timezone: timezone.map(str::to_owned),
+            every_seconds: None,
+            until: None,
         }
     }
 
@@ -319,6 +352,34 @@ mod tests {
             ),
             "Once, on Fri 30 Oct at 7 PM"
         );
+    }
+
+    #[test]
+    fn interval_schedules_read_as_plain_words() {
+        let interval = |every_seconds: Option<u32>, until: Option<&str>| {
+            words(
+                &Schedule {
+                    kind: "interval".to_owned(),
+                    at: None,
+                    expression: None,
+                    timezone: None,
+                    every_seconds,
+                    until: until.map(str::to_owned),
+                },
+                &india(),
+                Some(KOLKATA),
+            )
+        };
+        assert_eq!(interval(Some(5), None), "Every 5 seconds");
+        assert_eq!(interval(Some(60), None), "Every minute");
+        assert_eq!(interval(Some(120), None), "Every 2 minutes");
+        assert_eq!(interval(Some(3600), None), "Every hour");
+        assert_eq!(
+            interval(Some(5), Some("2026-10-30T05:30:00Z")),
+            "Every 5 seconds until Fri 30 Oct at 11 AM"
+        );
+        assert_eq!(interval(Some(2), None), ON_A_SCHEDULE);
+        assert_eq!(interval(Some(5), Some("soon")), ON_A_SCHEDULE);
     }
 
     #[test]

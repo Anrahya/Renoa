@@ -7,8 +7,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    AutomationCheck, AutomationCheckStatus, CheckCommit, CheckEvaluation, CheckOutcome, DueCheck,
-    MAX_CHECK_ERROR_BYTES, MAX_CONSECUTIVE_FAILURES, bound_utf8,
+    AutomationCheck, CheckCommit, CheckEvaluation, CheckOutcome, MAX_CHECK_ERROR_BYTES,
+    MAX_CONSECUTIVE_FAILURES, bound_utf8, query::ExpiredCheck,
 };
 use crate::host::{
     automations::{
@@ -17,41 +17,6 @@ use crate::host::{
     catalog,
     feed::{self, RunEnded},
 };
-
-/// Whether `automation_id` has a check gate row in `host_automation_checks`.
-pub(in crate::host::automations) fn is_checked(
-    db: &Connection,
-    automation_id: Uuid,
-) -> Result<bool, AutomationError> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM host_automation_checks WHERE automation_id=?1)",
-        [automation_id.to_string()],
-        |row| row.get(0),
-    )?)
-}
-
-/// Reads the live check status of `automation_id`, or `None` if it has no check.
-pub(crate) fn status(
-    db: &Connection,
-    automation_id: Uuid,
-) -> Result<Option<AutomationCheckStatus>, AutomationError> {
-    Ok(db
-        .query_row(
-            "SELECT last_checked_ms, last_triggered_ms, consecutive_failures, last_error
-             FROM host_automation_checks WHERE automation_id=?1",
-            [automation_id.to_string()],
-            |row| {
-                let failures: i64 = row.get(2)?;
-                Ok(AutomationCheckStatus {
-                    last_checked_ms: row.get(0)?,
-                    last_triggered_ms: row.get(1)?,
-                    consecutive_failures: u32::try_from(failures.max(0)).unwrap_or(u32::MAX),
-                    last_error: row.get(3)?,
-                })
-            },
-        )
-        .optional()?)
-}
 
 /// Synchronizes `host_automation_checks` when an automation is created or edited.
 ///
@@ -78,16 +43,22 @@ pub(in crate::host::automations) fn sync_on_save(
     if script_changed {
         tx.execute(
             "INSERT INTO host_automation_checks(
-                automation_id, script, disarm_on_trigger, state_json,
+                automation_id, script, disarm_on_trigger, cooldown_seconds, state_json,
                 last_checked_ms, last_triggered_ms, consecutive_failures, last_error
-             ) VALUES (?1, ?2, ?3, '{}', NULL, NULL, 0, NULL)
+             ) VALUES (?1, ?2, ?3, ?4, '{}', NULL, NULL, 0, NULL)
              ON CONFLICT(automation_id) DO UPDATE SET
                 script = excluded.script,
                 disarm_on_trigger = excluded.disarm_on_trigger,
+                cooldown_seconds = excluded.cooldown_seconds,
                 state_json = '{}',
                 consecutive_failures = 0,
                 last_error = NULL",
-            params![id, check.script, check.disarm_on_trigger],
+            params![
+                id,
+                check.script,
+                check.disarm_on_trigger,
+                i64::from(check.cooldown_seconds)
+            ],
         )?;
         if old_enabled == Some(false) && record.spec.enabled {
             feed::resolve_automation_problem(tx, record.id, now_ms)?;
@@ -95,93 +66,57 @@ pub(in crate::host::automations) fn sync_on_save(
     } else if old_enabled == Some(false) && record.spec.enabled {
         tx.execute(
             "UPDATE host_automation_checks
-             SET disarm_on_trigger=?2, consecutive_failures=0, last_error=NULL
+             SET disarm_on_trigger=?2, cooldown_seconds=?3, consecutive_failures=0, last_error=NULL
              WHERE automation_id=?1",
-            params![id, check.disarm_on_trigger],
+            params![
+                id,
+                check.disarm_on_trigger,
+                i64::from(check.cooldown_seconds)
+            ],
         )?;
         feed::resolve_automation_problem(tx, record.id, now_ms)?;
     } else {
         tx.execute(
-            "UPDATE host_automation_checks SET disarm_on_trigger=?2 WHERE automation_id=?1",
-            params![id, check.disarm_on_trigger],
+            "UPDATE host_automation_checks
+             SET disarm_on_trigger=?2, cooldown_seconds=?3
+             WHERE automation_id=?1",
+            params![
+                id,
+                check.disarm_on_trigger,
+                i64::from(check.cooldown_seconds)
+            ],
         )?;
     }
     Ok(())
 }
 
-/// Selects the oldest due checked automation that is not already in flight and
-/// has no pending run in `host_automation_runs`.
-pub(in crate::host::automations) fn next_due_check_on(
-    db: &Connection,
+/// Atomically disarms an `Interval` watch whose `until` cutoff passed before
+/// evaluation (e.g. across node downtime), using the same revision/due CAS as
+/// [`commit_check`].
+pub(in crate::host::automations) fn disarm_expired(
+    path: &Path,
+    expired: ExpiredCheck,
     now_ms: i64,
-    in_flight: &[Uuid],
-) -> Result<Option<DueCheck>, AutomationError> {
-    let mut statement = db.prepare_cached(
-        "SELECT a.id, a.agent_id, a.revision, a.next_due_ms,
-                c.script, c.disarm_on_trigger, c.state_json,
-                c.last_checked_ms, c.last_triggered_ms, a.schedule_json
-         FROM host_automations a
-         JOIN host_automation_checks c ON c.automation_id = a.id
-         WHERE a.enabled = 1
-           AND a.next_due_ms <= ?1
-           AND NOT EXISTS (SELECT 1 FROM host_automation_deletions d WHERE d.automation_id = a.id)
-           AND NOT EXISTS (SELECT 1 FROM host_automation_runs r WHERE r.automation_id = a.id AND r.output IS NULL)
-         ORDER BY a.next_due_ms, a.id",
-    )?;
-    let mut rows = statement.query([now_ms])?;
-    while let Some(row) = rows.next()? {
-        let id_str: String = row.get(0)?;
-        let Ok(automation_id) = Uuid::parse_str(&id_str) else {
-            runs::report_unschedulable("automation_id", &id_str, "invalid automation UUID");
-            continue;
-        };
-        if in_flight.contains(&automation_id) {
-            continue;
-        }
-        let agent_str: String = row.get(1)?;
-        let Ok(agent_uuid) = Uuid::parse_str(&agent_str) else {
-            runs::report_unschedulable("automation_id", &id_str, "invalid agent UUID");
-            continue;
-        };
-        let due_ms: i64 = row.get(3)?;
-        let schedule_raw: String = row.get(9)?;
-        let schedule_ok = match serde_json::from_str::<AutomationSchedule>(&schedule_raw) {
-            Ok(schedule @ AutomationSchedule::Once { .. }) => schedule.due_label(due_ms).is_ok(),
-            Ok(schedule @ AutomationSchedule::Cron { .. }) => schedule
-                .next_after_with_min_gap(now_ms.max(due_ms), 1)
-                .is_ok(),
-            Err(_) => false,
-        };
-        if !schedule_ok {
-            runs::report_unschedulable(
-                "automation_id",
-                &id_str,
-                "stored schedule_json cannot be scheduled",
-            );
-            continue;
-        }
-        let state_raw: String = row.get(6)?;
-        let Ok(state @ Value::Object(_)) = serde_json::from_str::<Value>(&state_raw) else {
-            runs::report_unschedulable(
-                "automation_id",
-                &id_str,
-                "stored check state_json is not a JSON object",
-            );
-            continue;
-        };
-        return Ok(Some(DueCheck {
-            automation_id,
-            agent_id: renoa_kernel::AgentId::from_uuid(agent_uuid),
-            revision: row.get(2)?,
-            due_ms,
-            script: row.get(4)?,
-            disarm_on_trigger: row.get(5)?,
-            state,
-            last_checked_ms: row.get(7)?,
-            last_triggered_ms: row.get(8)?,
-        }));
+) -> Result<bool, AutomationError> {
+    let mut db = catalog::open_verified(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut record) =
+        load_matching_armed(&tx, expired.automation_id, expired.revision, expired.due_ms)?
+    else {
+        return Ok(false);
+    };
+    if record
+        .spec
+        .schedule
+        .until_ms()?
+        .is_none_or(|cutoff| now_ms < cutoff)
+    {
+        return Ok(false);
     }
-    Ok(None)
+    disarm_record(&mut record)?;
+    store::update_row_only(&tx, &record)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 /// Atomically commits a completed [`CheckEvaluation`] under one `IMMEDIATE`
@@ -215,6 +150,11 @@ pub(in crate::host::automations) fn commit_check(
             .schedule
             .next_after_with_min_gap(advance_from, record.spec.min_cron_gap_minutes())?
     };
+    let expired = record
+        .spec
+        .schedule
+        .until_ms()?
+        .is_some_and(|cutoff| now_ms >= cutoff || next_due_ms >= cutoff);
     let id_str = record.id.to_string();
 
     let (commit, pruned) = match &eval.outcome {
@@ -223,47 +163,27 @@ pub(in crate::host::automations) fn commit_check(
             // timestamp) so time-window polling scripts never leave a gap.
             update_check_success(&tx, &id_str, state.as_ref(), eval.evaluated_at_ms, false)?;
             feed::resolve_automation_problem(&tx, record.id, now_ms)?;
-            if is_once {
-                disarm_record(&mut record)?;
-            } else {
-                record.next_due_ms = next_due_ms;
-            }
-            store::update_row_only(&tx, &record)?;
-            (CheckCommit::Slept, None)
-        }
-        CheckOutcome::Wake { context, state } => {
-            let run_id = crate::stable_id::stable_id(&format!(
-                "renoa.automation.occurrence.v1:{}:{}:{}",
-                record.id, record.revision, eval.due.due_ms
-            ));
-            let header = runs::submission_header(&record, Some(eval.due.due_ms), now_ms)?;
-            let full = match context.as_ref() {
-                Some(ctx) => {
-                    let framed = super::eval::format_untrusted_context(ctx);
-                    format!("{header}\n\n{framed}\n\n{}", record.spec.prompt)
-                }
-                None => format!("{header}\n\n{}", record.spec.prompt),
-            };
-            runs::insert_with_submission(
-                &tx,
-                &record,
-                run_id,
-                Some(eval.due.due_ms),
-                now_ms,
-                &full,
-            )?;
-            let pruned = retention::keep_newest(&tx, record.id)?;
-            update_check_success(&tx, &id_str, state.as_ref(), eval.evaluated_at_ms, true)?;
-            feed::resolve_automation_problem(&tx, record.id, now_ms)?;
-            let disarmed = is_once || eval.due.disarm_on_trigger;
+            let disarmed = is_once || expired;
             if disarmed {
                 disarm_record(&mut record)?;
             } else {
                 record.next_due_ms = next_due_ms;
             }
             store::update_row_only(&tx, &record)?;
-            (CheckCommit::Woke { run_id, disarmed }, pruned)
+            (CheckCommit::Slept { disarmed }, None)
         }
+        CheckOutcome::Wake { context, state } => commit_wake(
+            &tx,
+            &mut record,
+            &id_str,
+            eval,
+            now_ms,
+            is_once,
+            expired,
+            next_due_ms,
+            context.as_ref(),
+            state.as_ref(),
+        )?,
         CheckOutcome::Failed { error } => commit_failure(
             &tx,
             &mut record,
@@ -271,6 +191,7 @@ pub(in crate::host::automations) fn commit_check(
             eval.due.due_ms,
             now_ms,
             is_once,
+            expired,
             next_due_ms,
             error,
         )?,
@@ -282,6 +203,76 @@ pub(in crate::host::automations) fn commit_check(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn commit_wake(
+    tx: &Connection,
+    record: &mut AutomationRecord,
+    id_str: &str,
+    eval: &CheckEvaluation,
+    now_ms: i64,
+    is_once: bool,
+    expired: bool,
+    next_due_ms: i64,
+    context: Option<&Value>,
+    state: Option<&Value>,
+) -> Result<(CheckCommit, Option<retention::Removed>), AutomationError> {
+    if is_in_cooldown(tx, id_str, record, eval.evaluated_at_ms)? {
+        update_check_success(tx, id_str, state, eval.evaluated_at_ms, false)?;
+        feed::resolve_automation_problem(tx, record.id, now_ms)?;
+        let disarmed = is_once || expired;
+        if disarmed {
+            disarm_record(record)?;
+        } else {
+            record.next_due_ms = next_due_ms;
+        }
+        store::update_row_only(tx, record)?;
+        return Ok((CheckCommit::CooldownSuppressed { disarmed }, None));
+    }
+    let run_id = crate::stable_id::stable_id(&format!(
+        "renoa.automation.occurrence.v1:{}:{}:{}",
+        record.id, record.revision, eval.due.due_ms
+    ));
+    let header = runs::submission_header(record, Some(eval.due.due_ms), now_ms)?;
+    let full = match context {
+        Some(ctx) => {
+            let framed = super::outcome::format_untrusted_context(ctx);
+            format!("{header}\n\n{framed}\n\n{}", record.spec.prompt)
+        }
+        None => format!("{header}\n\n{}", record.spec.prompt),
+    };
+    runs::insert_with_submission(tx, record, run_id, Some(eval.due.due_ms), now_ms, &full)?;
+    let pruned = retention::keep_newest(tx, record.id)?;
+    update_check_success(tx, id_str, state, eval.evaluated_at_ms, true)?;
+    feed::resolve_automation_problem(tx, record.id, now_ms)?;
+    let disarmed = is_once || eval.due.disarm_on_trigger || expired;
+    if disarmed {
+        disarm_record(record)?;
+    } else {
+        record.next_due_ms = next_due_ms;
+    }
+    store::update_row_only(tx, record)?;
+    Ok((CheckCommit::Woke { run_id, disarmed }, pruned))
+}
+
+fn is_in_cooldown(
+    tx: &Connection,
+    id_str: &str,
+    record: &AutomationRecord,
+    evaluated_at_ms: i64,
+) -> Result<bool, AutomationError> {
+    let cooldown_secs = record.spec.check.as_ref().map_or(0, |c| c.cooldown_seconds);
+    if cooldown_secs == 0 {
+        return Ok(false);
+    }
+    let last_triggered_ms: Option<i64> = tx.query_row(
+        "SELECT last_triggered_ms FROM host_automation_checks WHERE automation_id=?1",
+        [id_str],
+        |row| row.get(0),
+    )?;
+    let cooldown_ms = i64::from(cooldown_secs) * 1_000;
+    Ok(last_triggered_ms.is_some_and(|prev| evaluated_at_ms.saturating_sub(prev) < cooldown_ms))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn commit_failure(
     tx: &Connection,
     record: &mut AutomationRecord,
@@ -289,6 +280,7 @@ fn commit_failure(
     due_ms: i64,
     now_ms: i64,
     is_once: bool,
+    expired: bool,
     next_due_ms: i64,
     error: &str,
 ) -> Result<(CheckCommit, Option<retention::Removed>), AutomationError> {
@@ -326,6 +318,9 @@ fn commit_failure(
         let pruned = retention::keep_newest(tx, record.id)?;
         disarm_record(record)?;
         pruned
+    } else if expired {
+        disarm_record(record)?;
+        None
     } else {
         record.next_due_ms = next_due_ms;
         None

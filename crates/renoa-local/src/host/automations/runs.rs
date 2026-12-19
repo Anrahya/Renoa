@@ -188,7 +188,7 @@ pub(super) fn next(
         // always replay first. When the oldest pending run is a checked wake,
         // still admit any ordinary schedule due at or before its `due_ms` so
         // alternating checked watches cannot starve ordinary schedules.
-        Some(run) if !super::check::store::is_checked(&tx, run.automation_id)? => {
+        Some(run) if !super::check::query::is_checked(&tx, run.automation_id)? => {
             return Ok(Some(run.clone()));
         }
         Some(run) => now_ms.min(run.due_ms),

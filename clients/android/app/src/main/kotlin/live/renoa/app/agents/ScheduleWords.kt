@@ -30,8 +30,27 @@ internal fun scheduleWords(schedule: ObservedSchedule, here: ZoneId): String =
     when (schedule.kind) {
         "once" -> schedule.at?.let { once(it, here) }
         "cron" -> schedule.expression?.let(::cron)?.let { words -> zoneNote(schedule.timezone, here)?.let { words + it } }
+        "interval" -> schedule.everySeconds?.let { interval(it, schedule.until, here) }
         else -> null
     } ?: ON_A_SCHEDULE
+
+private fun interval(everySeconds: Int, until: String?, here: ZoneId): String? {
+    if (everySeconds !in 5..3600) return null
+    val cadence =
+        when {
+            everySeconds == 3600 -> "Every hour"
+            everySeconds == 60 -> "Every minute"
+            everySeconds % 60 == 0 -> "Every ${everySeconds / 60} minutes"
+            else -> "Every $everySeconds seconds"
+        }
+    if (until == null) return cadence
+    return try {
+        val time = OffsetDateTime.parse(until).atZoneSameInstant(here)
+        "$cadence until ${time.format(DATE)} at ${clockTime(time.toLocalTime())}"
+    } catch (unreadable: DateTimeParseException) {
+        null
+    }
+}
 
 private fun once(at: String, here: ZoneId): String? =
     try {
