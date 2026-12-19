@@ -75,6 +75,96 @@ async fn a_surface_opens_a_task_submits_and_receives_its_execution_in_order() {
 }
 
 #[tokio::test]
+async fn replaying_more_than_channel_capacity_does_not_deadlock_concurrent_rpcs() {
+    let system = System::start().await;
+    let mut node = system.node().await;
+    let (seeder, _seeder_events) = system.surface().await;
+    let task_a = system.open(&seeder).await;
+    let task_b = system.open(&seeder).await;
+
+    // Seed 400 execution events (+ CommandSubmitted = 401 durable events > 256 EVENT_CAPACITY).
+    let command_id = CommandId::new();
+    seeder
+        .submit(task_a, command_id, CommandInput::from_text("seed replay"))
+        .await
+        .expect("submit");
+    let ServerMessage::Execute { .. } = receive(&mut node).await else {
+        panic!("node should receive execute");
+    };
+    let execution_id = ExecutionId::new();
+    let mut all_events = Vec::with_capacity(400);
+    all_events.push(ExecutionEvent {
+        event_id: ExecutionEventId::new(),
+        execution_id,
+        sequence: 0,
+        recorded_at_ms: 0,
+        kind: ExecutionEventKind::ExecutionStarted,
+    });
+    for seq in 1..399u64 {
+        all_events.push(ExecutionEvent {
+            event_id: ExecutionEventId::new(),
+            execution_id,
+            sequence: seq,
+            recorded_at_ms: i64::try_from(seq).expect("seq fits i64"),
+            kind: ExecutionEventKind::AssistantMessage {
+                text: format!("msg-{seq}"),
+            },
+        });
+    }
+    all_events.push(ExecutionEvent {
+        event_id: ExecutionEventId::new(),
+        execution_id,
+        sequence: 399,
+        recorded_at_ms: 399,
+        kind: ExecutionEventKind::ExecutionTerminated {
+            terminal: ExecutionTerminal::Completed,
+        },
+    });
+    for chunk in all_events.chunks(100) {
+        send(
+            &mut node,
+            &ClientMessage::PublishExecutionEvents {
+                task_id: task_a,
+                command_id,
+                events: chunk.to_vec(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut node).await,
+            ServerMessage::ExecutionEventsAccepted { .. }
+        ));
+    }
+    drop(seeder);
+
+    // Attach task_a (triggers 401 replayed events), pause briefly so replay fills
+    // the 256-slot channel, then issue concurrent RPCs BEFORE polling `events.next()`.
+    let (surface, mut events) = system.surface().await;
+    assert_eq!(surface.attach(task_a, None).await, Ok(Some(400)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let through_b = timeout(Duration::from_secs(2), surface.attach(task_b, None))
+        .await
+        .expect("second attach must not deadlock behind full replay channel")
+        .expect("attach task_b");
+    assert_eq!(through_b, None);
+    let targets = timeout(Duration::from_secs(2), surface.list_targets())
+        .await
+        .expect("list_targets must not deadlock behind full replay channel")
+        .expect("list targets");
+    assert_eq!(targets.len(), 1);
+
+    // Now drain all 401 durable events and confirm exact contiguous order with zero drops.
+    for expected in 0..=400u64 {
+        let ev = next(&mut events).await;
+        assert_eq!(ev.task_id, task_a);
+        assert_eq!(ev.sequence, expected);
+    }
+    drop(node);
+    system.stop().await;
+}
+
+#[tokio::test]
 async fn refusals_carry_the_coordinator_error_code() {
     let system = System::start().await;
     let node = system.node().await;

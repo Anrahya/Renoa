@@ -4,19 +4,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_util::{SinkExt, StreamExt};
 use renoa_protocol::{CommandEnvelope, CommandId, TargetCard};
-use renoa_rcp_wire::{
-    ClientMessage, DeviceCredentials, JSON_WS_VERSION, MAX_APPLICATION_MESSAGE_BYTES,
-    ServerMessage, TaskId,
-};
+use renoa_rcp_wire::{ClientMessage, DeviceCredentials, ServerMessage, TaskId};
 use tokio::{
     sync::{broadcast, broadcast::error::RecvError, watch},
     task::JoinSet,
-};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
+    time::{Instant as TokioInstant, MissedTickBehavior, interval_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -31,9 +24,13 @@ use crate::{
 use publication::{Publication, refresh_publications, send_live, send_pending};
 
 mod host_calls;
+mod transport;
 use host_calls::{HostCalls, IncomingCall};
+use transport::{
+    ConnectOutcome, InboundFrame, Socket, TRANSPORT_KEEPALIVE_INTERVAL, TRANSPORT_LIVENESS_TIMEOUT,
+    connect_and_authenticate, next_frame, send_client, send_ping, send_pong, send_text,
+};
 
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 const AGENT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) enum SessionEnd {
@@ -95,31 +92,13 @@ async fn serve_session_inner(
     running: &mut RunningTasks,
     authenticated_at: &mut Option<Instant>,
 ) -> Result<SessionEnd, NodeError> {
-    let websocket = WebSocketConfig::default()
-        .max_message_size(Some(MAX_APPLICATION_MESSAGE_BYTES))
-        .max_frame_size(Some(MAX_APPLICATION_MESSAGE_BYTES));
-    let (mut socket, _) = connect_async_with_config(endpoint, Some(websocket), false)
-        .await
-        .map_err(|error| NodeError::Transport(error.to_string()))?;
-    send_client(
-        &mut socket,
-        &ClientMessage::Authenticate {
-            version: JSON_WS_VERSION,
-            credentials: credentials.clone(),
-        },
-    )
-    .await?;
-    match receive_server(&mut socket).await? {
-        ServerMessage::Authenticated { version } if version == JSON_WS_VERSION => {}
-        ServerMessage::Error { code, message, .. } => {
-            return Err(NodeError::Rejected { code, message });
-        }
-        _ => {
-            return Err(NodeError::Protocol(
-                "coordinator did not authenticate the node".to_owned(),
-            ));
-        }
-    }
+    let mut socket =
+        match connect_and_authenticate(endpoint, credentials, shutdown, drain, tasks.is_empty())
+            .await?
+        {
+            ConnectOutcome::Connected(socket) => *socket,
+            ConnectOutcome::Shutdown => return Ok(SessionEnd::Shutdown),
+        };
     *authenticated_at = Some(Instant::now());
     node_log::event("info", "coordinator_connected", &serde_json::json!({}));
     let mut advertised = None;
@@ -127,7 +106,14 @@ async fn serve_session_inner(
     send_client(&mut socket, &ClientMessage::ServeHostControl).await?;
     let mut host_calls = HostCalls::new(Arc::clone(&runtime));
     let mut agent_refresh = tokio::time::interval(AGENT_REFRESH_INTERVAL);
-    agent_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    agent_refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut keepalive = interval_at(
+        TokioInstant::now() + TRANSPORT_KEEPALIVE_INTERVAL,
+        TRANSPORT_KEEPALIVE_INTERVAL,
+    );
+    keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let liveness = tokio::time::sleep(TRANSPORT_LIVENESS_TIMEOUT);
+    tokio::pin!(liveness);
 
     let mut live = runtime.live.subscribe();
     let mut publications = HashMap::new();
@@ -137,12 +123,45 @@ async fn serve_session_inner(
 
     loop {
         tokio::select! {
-            // Polled in order, so a queued frame never waits behind a commit.
-            // The order of frames against records does not rest on this:
-            // `send_pending` sends the frames already queued before the
-            // records it has read.
+            // Shutdown, keepalive, and inbound frame reads precede outbound
+            // traffic so sustained live-activity bursts never starve pings,
+            // pongs, or acknowledgements, and ready inbound frames refresh
+            // liveness before the timeout fires. Live-vs-record ordering
+            // (RCP Locked Decision 25) is preserved by `send_pending`, which
+            // flushes waiting live frames before execution records.
             biased;
             () = shutdown.cancelled() => return Ok(SessionEnd::Shutdown),
+            _ = keepalive.tick() => send_ping(&mut socket).await?,
+            frame = next_frame(&mut socket) => {
+                let frame = frame?;
+                liveness
+                    .as_mut()
+                    .reset(TokioInstant::now() + TRANSPORT_LIVENESS_TIMEOUT);
+                match frame {
+                    InboundFrame::Ping(payload) => send_pong(&mut socket, payload).await?,
+                    InboundFrame::Pong => {}
+                    InboundFrame::Message(message) => {
+                        handle_server_message(
+                            &mut socket,
+                            &runtime,
+                            drain,
+                            tasks,
+                            running,
+                            &mut publications,
+                            &mut link,
+                            &mut host_calls,
+                            &mut live,
+                            *message,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            () = &mut liveness => {
+                return Err(NodeError::Transport(
+                    "coordinator liveness check timed out".to_owned(),
+                ));
+            }
             request = link.next_message() => send_client(&mut socket, &request).await?,
             frame = live.recv() => match frame {
                 Ok(frame) => send_live(&mut socket, frame).await?,
@@ -170,21 +189,6 @@ async fn serve_session_inner(
                 if let Some(answer) = answer {
                     send_text(&mut socket, answer).await?;
                 }
-            }
-            message = receive_server(&mut socket) => {
-                let message = message?;
-                handle_server_message(
-                    &mut socket,
-                    &runtime,
-                    drain,
-                    tasks,
-                    running,
-                    &mut publications,
-                    &mut link,
-                    &mut host_calls,
-                    &mut live,
-                    message,
-                ).await?;
             }
             // Drained: every command this node took has finished and it takes no
             // more. Last, so what is ready to send goes first; the rest is sent
@@ -446,50 +450,6 @@ async fn handle_execute(
     runtime.signal_commit();
     schedule_pending(Arc::clone(runtime), tasks, running).await?;
     Ok(())
-}
-
-async fn send_client(socket: &mut Socket, message: &ClientMessage) -> Result<(), NodeError> {
-    send_text(socket, serde_json::to_string(message)?).await
-}
-
-async fn send_text(socket: &mut Socket, json: String) -> Result<(), NodeError> {
-    socket
-        .send(Message::Text(json.into()))
-        .await
-        .map_err(|error| NodeError::Transport(error.to_string()))
-}
-
-async fn receive_server(socket: &mut Socket) -> Result<ServerMessage, NodeError> {
-    loop {
-        match socket.next().await {
-            Some(Ok(Message::Text(json))) => return Ok(serde_json::from_str(&json)?),
-            Some(Ok(Message::Ping(payload))) => {
-                if socket.send(Message::Pong(payload)).await.is_err() {
-                    return Err(NodeError::Transport(
-                        "connection closed while answering a ping".to_owned(),
-                    ));
-                }
-            }
-            Some(Ok(Message::Pong(_))) => {}
-            Some(Ok(Message::Close(frame))) => {
-                return Err(NodeError::Transport(match frame {
-                    Some(frame) => format!("coordinator closed: {}", frame.reason),
-                    None => "coordinator closed the WebSocket".to_owned(),
-                }));
-            }
-            Some(Err(error)) => return Err(NodeError::Transport(error.to_string())),
-            None => {
-                return Err(NodeError::Transport(
-                    "coordinator connection ended".to_owned(),
-                ));
-            }
-            Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
-                return Err(NodeError::Protocol(
-                    "coordinator sent a non-JSON WebSocket message".to_owned(),
-                ));
-            }
-        }
-    }
 }
 
 mod publication;

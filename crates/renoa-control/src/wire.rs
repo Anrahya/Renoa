@@ -24,6 +24,10 @@ pub(crate) enum OutboundFrame {
     /// An ordered activation burst (`Authenticated`, pending executions,
     /// pending stops) enqueued in one non-blocking slot ahead of later frames.
     Batch(Vec<ServerMessage>),
+    /// Flushes tungstenite's auto-queued WebSocket `Pong` response so inbound
+    /// client `Ping`s are answered promptly even when no application frames are
+    /// queued, without emitting a duplicate `Pong`.
+    Flush,
 }
 
 impl OutboundFrame {
@@ -46,6 +50,7 @@ impl OutboundFrame {
                 serde_json::from_str(&json).expect("pre-serialized frame is valid ServerMessage")
             }
             Self::Batch(_) => panic!("expected single ServerMessage frame, got Batch"),
+            Self::Flush => panic!("expected single ServerMessage frame, got Flush"),
         }
     }
 }
@@ -87,11 +92,16 @@ impl Outgoing {
     ) -> Result<(), mpsc::error::TrySendError<OutboundFrame>> {
         self.0.try_send(OutboundFrame::Batch(messages))
     }
+
+    pub(crate) fn try_send_flush(&self) -> Result<(), mpsc::error::TrySendError<OutboundFrame>> {
+        self.0.try_send(OutboundFrame::Flush)
+    }
 }
 
 pub(crate) enum InboundMessage {
     Application(ClientMessage),
-    Control,
+    Ping,
+    Pong,
     Closed,
     /// Not a valid client message, with the `request_id` it carries when one
     /// can be read.
@@ -210,7 +220,8 @@ pub(crate) fn classify_message(message: Message) -> InboundMessage {
             }
             _ => InboundMessage::Invalid(ClientMessage::refused_request_id(&json)),
         },
-        Message::Ping(_) | Message::Pong(_) => InboundMessage::Control,
+        Message::Ping(_) => InboundMessage::Ping,
+        Message::Pong(_) => InboundMessage::Pong,
         Message::Close(_) => InboundMessage::Closed,
         Message::Binary(_) => InboundMessage::Invalid(None),
     }
@@ -227,7 +238,10 @@ pub(crate) async fn next_application_message(
         match receiver.next().await {
             Some(Ok(message)) => match classify_message(message) {
                 InboundMessage::Application(message) => return Some(message),
-                InboundMessage::Control => {}
+                InboundMessage::Ping => {
+                    let _ = outgoing.try_send_flush();
+                }
+                InboundMessage::Pong => {}
                 InboundMessage::Closed => return None,
                 InboundMessage::Invalid(_) => {
                     send_error(

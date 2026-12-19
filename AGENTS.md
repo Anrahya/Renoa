@@ -44,6 +44,10 @@
 - Derive a classification such as finished, terminal, or active from the code
   that owns it; when listing enum variants is unavoidable, check the list
   against every variant.
+- For every Rust change, apply the `rust-anti-slop` discipline and audit the
+  final diff against it (no unjustified `unwrap`/`expect`/`panic!`,
+  suppressions, borrow-checker clones, silent error erasure, or unowned tasks)
+  before opening the pull request.
 - For kernel, RCP, storage, and migration changes, run an independent
   adversarial review before opening the pull request, and record what it
   checked.

@@ -1,10 +1,13 @@
 use std::path::PathBuf;
 
+use futures_util::StreamExt as _;
 use renoa_protocol::{
     CommandInput, ExecutionEvent, ExecutionEventId, ExecutionEventKind, ExecutionId, LiveActivity,
     PrincipalId, SurfaceRef, TargetRef,
 };
+use renoa_rcp_wire::MAX_APPLICATION_MESSAGE_BYTES;
 use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 use super::{publication::publication_batch, *};
@@ -235,4 +238,114 @@ fn incremental_publication_batch_matches_exact_wire_byte_boundary() {
     let split_batch =
         publication_batch(task_id, command_id, vec![first, over_by_one]).expect("split at +1 byte");
     assert_eq!(split_batch.len(), 1);
+}
+
+#[tokio::test]
+async fn connect_and_authenticate_honors_shutdown_and_timeouts() {
+    use renoa_rcp_wire::{DeviceCredential, DeviceId};
+    let credentials = DeviceCredentials {
+        device_id: DeviceId::new(),
+        credential: DeviceCredential::new("secret"),
+    };
+
+    // 1. Cancelling shutdown aborts a hung TCP/WS upgrade immediately.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("ws://{}/connect", listener.local_addr().expect("addr"));
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let accepted_tx = Arc::clone(&accepted);
+    let _hung_tcp = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.expect("accept");
+        accepted_tx.notify_one();
+        std::future::pending::<()>().await;
+    });
+    let shutdown = CancellationToken::new();
+    let drain = CancellationToken::new();
+    let connect_shutdown = shutdown.clone();
+    let connect_creds = credentials.clone();
+    let connect_url = url.clone();
+    let task = tokio::spawn(async move {
+        connect_and_authenticate(
+            &connect_url,
+            &connect_creds,
+            &connect_shutdown,
+            &drain,
+            true,
+        )
+        .await
+    });
+    accepted.notified().await;
+    shutdown.cancel();
+    let outcome = timeout(Duration::from_secs(2), task)
+        .await
+        .expect("shutdown cancels hung connect")
+        .expect("join")
+        .expect("clean shutdown outcome");
+    assert!(matches!(outcome, ConnectOutcome::Shutdown));
+
+    // 2. A hung TCP/WS upgrade times out at CONNECT_TIMEOUT (15s).
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url2 = format!("ws://{}/connect", listener2.local_addr().expect("addr"));
+    let accepted2 = Arc::new(tokio::sync::Notify::new());
+    let accepted2_tx = Arc::clone(&accepted2);
+    let _hung_tcp2 = tokio::spawn(async move {
+        let (_stream, _) = listener2.accept().await.expect("accept");
+        accepted2_tx.notify_one();
+        std::future::pending::<()>().await;
+    });
+    let creds2 = credentials.clone();
+    let task2 = tokio::spawn(async move {
+        connect_and_authenticate(
+            &url2,
+            &creds2,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            true,
+        )
+        .await
+    });
+    accepted2.notified().await;
+    tokio::time::pause();
+    let err2 = timeout(Duration::from_secs(20), task2)
+        .await
+        .expect("connect must time out within 20s")
+        .expect("join")
+        .err()
+        .expect("connect timeout");
+    tokio::time::resume();
+    assert!(matches!(err2, NodeError::Transport(ref msg) if msg.contains("timed out")));
+
+    // 3. A hung authentication handshake times out at HANDSHAKE_TIMEOUT (15s).
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url3 = format!("ws://{}/connect", listener3.local_addr().expect("addr"));
+    let auth_seen = Arc::new(tokio::sync::Notify::new());
+    let auth_seen_tx = Arc::clone(&auth_seen);
+    let _hung_auth = tokio::spawn(async move {
+        let (stream, _) = listener3.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("upgrade");
+        let _ = ws.next().await;
+        auth_seen_tx.notify_one();
+        std::future::pending::<()>().await;
+    });
+    let task3 = tokio::spawn(async move {
+        connect_and_authenticate(
+            &url3,
+            &credentials,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+            true,
+        )
+        .await
+    });
+    auth_seen.notified().await;
+    tokio::time::pause();
+    let err3 = timeout(Duration::from_secs(20), task3)
+        .await
+        .expect("auth must time out within 20s")
+        .expect("join")
+        .err()
+        .expect("auth timeout");
+    tokio::time::resume();
+    assert!(matches!(err3, NodeError::Transport(ref msg) if msg.contains("timed out")));
 }
