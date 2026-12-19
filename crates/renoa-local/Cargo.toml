@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 renoa-home = { path = "../renoa-home", version = "0.1.0" }
+aws-lc-rs.workspace = true
 base64.workspace = true
 monty-pool.workspace = true
 monty-types.workspace = true
@@ -27,7 +28,6 @@ renoa-oauth-relay-protocol = { path = "../renoa-oauth-relay-protocol", version =
 renoa-registry-protocol = { path = "../renoa-registry-protocol", version = "0.1.0" }
 renoa-telemetry = { path = "../renoa-telemetry", version = "0.1.0" }
 reqwest.workspace = true
-ring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

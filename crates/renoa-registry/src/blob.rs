@@ -40,17 +40,17 @@ pub(crate) fn initialize_directory(path: &Path) -> Result<PathBuf, RegistryError
     Ok(path)
 }
 
-pub(crate) fn publish(
+pub(crate) fn publish_verified(
     staging: &Path,
     blobs: &Path,
     expected_digest: &Sha256Digest,
     expected_bytes: u64,
 ) -> Result<PathBuf, RegistryError> {
-    verify_file(staging, expected_digest, expected_bytes)?;
     let target = blobs.join(expected_digest.as_str());
     if target.try_exists()? {
-        verify_file(&target, expected_digest, expected_bytes)?;
-        fs::remove_file(staging)?;
+        verify_metadata(&target, expected_bytes)?;
+        readonly_file(&target)?;
+        remove_staging(staging)?;
         return Ok(target);
     }
     match fs::rename(staging, &target) {
@@ -61,8 +61,9 @@ pub(crate) fn publish(
                 std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
             ) && target.try_exists()? =>
         {
-            verify_file(&target, expected_digest, expected_bytes)?;
-            fs::remove_file(staging)?;
+            verify_metadata(&target, expected_bytes)?;
+            readonly_file(&target)?;
+            remove_staging(staging)?;
             return Ok(target);
         }
         Err(error) => return Err(error.into()),
@@ -73,20 +74,64 @@ pub(crate) fn publish(
     Ok(target)
 }
 
+pub(crate) fn verify_metadata(path: &Path, expected_bytes: u64) -> Result<(), RegistryError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(RegistryError::InvalidState(
+            "package archive path is not a regular file".to_owned(),
+        ));
+    }
+    if metadata.len() != expected_bytes {
+        return Err(RegistryError::InvalidState(
+            "package archive size differs from its durable record".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn open_verified_metadata(
+    path: &Path,
+    expected_bytes: u64,
+) -> Result<File, RegistryError> {
+    let link_metadata = fs::symlink_metadata(path)?;
+    if !link_metadata.is_file() {
+        return Err(RegistryError::InvalidState(
+            "package archive path is not a regular file".to_owned(),
+        ));
+    }
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(RegistryError::InvalidState(
+            "package archive path is not a regular file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if link_metadata.dev() != metadata.dev() || link_metadata.ino() != metadata.ino() {
+            return Err(RegistryError::InvalidState(
+                "package archive path changed while opening".to_owned(),
+            ));
+        }
+    }
+    if metadata.len() != expected_bytes {
+        return Err(RegistryError::InvalidState(
+            "package archive size differs from its durable record".to_owned(),
+        ));
+    }
+    Ok(file)
+}
+
 pub(crate) fn verify_file(
     path: &Path,
     expected_digest: &Sha256Digest,
     expected_bytes: u64,
 ) -> Result<(), RegistryError> {
-    let mut file = File::open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != expected_bytes {
-        return Err(RegistryError::InvalidState(
-            "package archive size differs from its durable record".to_owned(),
-        ));
-    }
+    let mut file = open_verified_metadata(path, expected_bytes)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 8 * 1_024];
+    let mut buffer = vec![0_u8; 64 * 1_024];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {

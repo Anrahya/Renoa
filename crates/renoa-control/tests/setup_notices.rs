@@ -3,6 +3,10 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _},
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt as _, StreamExt as _};
 use renoa_control::{
@@ -12,10 +16,6 @@ use renoa_protocol::{PrincipalId, SurfaceRef, TargetRef};
 use renoa_rcp_wire::{
     ClientMessage, DeviceCredentials, DeviceNoticeKey, ErrorCode, HeldNotice, JSON_WS_VERSION,
     NodeId, NoticeKey, SealedNotice, ServerMessage, TaskId,
-};
-use ring::{
-    rand::SystemRandom,
-    signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -102,7 +102,9 @@ impl Fixture {
     }
 
     async fn claim(&self, token: renoa_rcp_wire::EnrollmentToken) -> DeviceCredentials {
-        let (mut socket, _) = connect_async(&self.ws).await.expect("connect to enroll");
+        let (mut socket, _) = Box::pin(connect_async(&self.ws))
+            .await
+            .expect("connect to enroll");
         send(
             &mut socket,
             &ClientMessage::Enroll {
@@ -129,7 +131,7 @@ impl Fixture {
     }
 
     async fn authenticate(&self, credentials: &DeviceCredentials) -> Socket {
-        let (mut socket, _) = connect_async(&self.ws).await.expect("connect");
+        let (mut socket, _) = Box::pin(connect_async(&self.ws)).await.expect("connect");
         send(
             &mut socket,
             &ClientMessage::Authenticate {
@@ -147,8 +149,9 @@ impl Fixture {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
             .expect("generate the device key");
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
             .expect("load the device key");
+        drop(pkcs8);
         self.database()
             .execute(
                 "INSERT INTO device_keys (device_id, principal_id, public_key, label, created_at_ms)

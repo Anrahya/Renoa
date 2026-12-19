@@ -1090,11 +1090,11 @@ async fn only_a_signed_in_app_calls_the_host_over_rcp_never_a_browser_ticket_or_
 impl Fixture {
     /// The owner's phone, signed in with a device key as the app is.
     async fn phone(&self) -> Socket {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use ring::{
+        use aws_lc_rs::{
             rand::SystemRandom,
             signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _},
         };
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
         let token = self
             .coordinator
@@ -1107,7 +1107,7 @@ impl Fixture {
             )
             .await
             .expect("app enrollment");
-        let (mut socket, _) = connect_async(&self.ws).await.expect("connect");
+        let (mut socket, _) = Box::pin(connect_async(&self.ws)).await.expect("connect");
         send(
             &mut socket,
             &ClientMessage::Enroll {
@@ -1119,11 +1119,13 @@ impl Fixture {
         let ServerMessage::Enrolled { credentials, .. } = receive(&mut socket).await else {
             panic!("the coordinator enrolls the app");
         };
+        drop(socket);
         let rng = SystemRandom::new();
         let pkcs8 =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).expect("key");
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref())
             .expect("load key");
+        drop(pkcs8);
         rusqlite::Connection::open(self.files.path().join("control.sqlite"))
             .expect("control database")
             .execute(
@@ -1136,7 +1138,7 @@ impl Fixture {
                 ],
             )
             .expect("bind the device key");
-        let (mut socket, _) = connect_async(&self.ws).await.expect("connect");
+        let (mut socket, _) = Box::pin(connect_async(&self.ws)).await.expect("connect");
         send(
             &mut socket,
             &ClientMessage::Authenticate {
@@ -1169,7 +1171,7 @@ const PAGE: &[u8] = b"<p>hi</p>";
 
 /// The Host's description of `PAGE` shared as `page.html`, in parts of 4 bytes.
 fn page_description() -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, PAGE);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, PAGE);
     let sha256 = digest.as_ref().iter().fold(String::new(), |mut hex, byte| {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");

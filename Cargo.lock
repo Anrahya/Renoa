@@ -2512,6 +2512,7 @@ dependencies = [
 name = "renoa-control"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "futures-util",
@@ -2524,7 +2525,6 @@ dependencies = [
  "renoa-rcp-wire",
  "renoa-telemetry",
  "reqwest",
- "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2619,6 +2619,7 @@ dependencies = [
 name = "renoa-local"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "flate2",
  "futures-util",
@@ -2643,7 +2644,6 @@ dependencies = [
  "renoa-registry-protocol",
  "renoa-telemetry",
  "reqwest",
- "ring",
  "rusqlite",
  "schemars 1.2.2",
  "serde",
@@ -2682,7 +2682,6 @@ dependencies = [
  "renoa-rcp-wire",
  "renoa-telemetry",
  "reqwest",
- "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2716,13 +2715,13 @@ dependencies = [
 name = "renoa-rcp-client"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "futures-util",
  "renoa-control",
  "renoa-protocol",
  "renoa-rcp-wire",
  "reqwest",
- "ring",
  "serde",
  "serde_json",
  "tempfile",

@@ -24,7 +24,6 @@ jiff = "0.2.35"
 mnem = { git = "https://github.com/Anrahya/mnem", rev = "4b0f75d6f614d2d60ac0638d9fa705e99b111858" }
 nix = { version = "0.30", features = ["process", "signal", "user"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"] }
-ring = "0.17.14"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "1.1.0", default-features = false, features = ["deserialize"] }

@@ -328,7 +328,7 @@ fn log_failure(command: Uuid, event: &'static str, error: &str) {
 /// retry, so a repeated put converges on the stored notice, and another link
 /// is another notice.
 fn notice_id(command: Uuid, call: &str, link: &SetupLink, device: Uuid) -> Uuid {
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for part in [
         command.as_bytes().as_slice(),
         call.as_bytes(),

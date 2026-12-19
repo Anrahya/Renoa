@@ -8,6 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use futures_util::{SinkExt as _, StreamExt as _};
 use renoa_control::{Coordinator, PeerIdentity};
 use renoa_credential_relay_protocol::{
@@ -16,7 +17,6 @@ use renoa_credential_relay_protocol::{
     SubmitCredentialRelayRequest,
 };
 use renoa_rcp_wire::{ClientMessage, DeviceCredentials, JSON_WS_VERSION, NodeId, ServerMessage};
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
