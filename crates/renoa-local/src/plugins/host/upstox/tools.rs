@@ -16,9 +16,12 @@ use super::{
     instruments::{self, ExchangeScope},
     option_chain::run_option_chain,
     specs::{
-        CandlesInput, IposInput, MarketStatusInput, NewsInput, QuotesInput, SearchInput,
+        CandlesInput, IposInput, MarketStatusInput, NewsInput, QuotesInput, SearchInput, TapeInput,
         build_spec, encode_path_segment, validate_candle_unit_interval, validate_instrument_keys,
         validate_iso_date, validate_path_id, validate_single_key,
+    },
+    stream::{
+        DEFAULT_CANDLES_RETURNED, MAX_CANDLES_RETURNED, MAX_TAPE_KEYS_PER_CALL, TapeInterval,
     },
 };
 use crate::mcp::{McpConnectionAuth, McpCredentialHeader};
@@ -138,6 +141,9 @@ impl Tool for UpstoxTool {
                 Operation::MarketStatus => {
                     run_market_status(&self.context, &call.id, call.arguments, &cancellation)
                         .await?
+                }
+                Operation::Tape => {
+                    run_tape(&self.context, &call.id, call.arguments, &cancellation).await?
                 }
             };
             encode_bounded(&payload)
@@ -416,6 +422,37 @@ async fn run_market_status(
             "kind `{other}` must be status, holidays, or timings"
         ))),
     }
+}
+
+async fn run_tape(
+    ctx: &UpstoxContext,
+    call_id: &str,
+    args: Value,
+    cancellation: &CancellationToken,
+) -> Result<Value, ToolError> {
+    let input: TapeInput = crate::tool_input::decode(args)?;
+    let keys = validate_instrument_keys(&input.instrument_keys, MAX_TAPE_KEYS_PER_CALL)?;
+    let interval =
+        TapeInterval::parse(input.interval.as_deref()).map_err(ToolError::invalid_input)?;
+    let candles = input
+        .candles
+        .unwrap_or(DEFAULT_CANDLES_RETURNED)
+        .clamp(1, MAX_CANDLES_RETURNED);
+    let cred = ctx
+        .resolve_credential(call_id, cancellation.clone())
+        .await?;
+    ctx.turn
+        .stream
+        .read_tape(super::stream::hub::TapeReadRequest {
+            keys: &keys,
+            interval,
+            candle_limit: candles,
+            client: ctx.client()?,
+            authorizations: &ctx.turn.authorizations,
+            credential: &cred,
+            cancellation,
+        })
+        .await
 }
 
 pub(super) fn map_http_error(error: UpstoxHttpError) -> ToolError {

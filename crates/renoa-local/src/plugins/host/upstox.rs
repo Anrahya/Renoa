@@ -20,6 +20,7 @@ pub(crate) mod client;
 pub(crate) mod instruments;
 mod option_chain;
 mod specs;
+pub(crate) mod stream;
 mod tools;
 
 #[cfg(test)]
@@ -31,7 +32,7 @@ pub(crate) const DISPLAY_NAME: &str = "Upstox Market";
 /// Token. Fixed to the `renoa.upstox` namespace so callers cannot direct
 /// unrelated Host secrets to Upstox.
 pub(crate) const CREDENTIAL_ID: &str = "renoa.upstox.analytics";
-pub(crate) const DESCRIPTION: &str = "Read-only live Indian stock, ETF, index, IPO, news, option chain, and historical/intraday candle market intelligence via Upstox REST APIs. Run plugin_manage configure_plugin with plugin_id `renoa.upstox` and settings {} for initial Analytics Token setup, or {\"replace_token\": true} to securely rotate an expired/rejected token.";
+pub(crate) const DESCRIPTION: &str = "Read-only live Indian stock, ETF, index, IPO, news, option chain, historical/intraday candle, and real-time rolling WebSocket micro-candle tape (`upstox_tape`) intelligence via Upstox APIs. Run plugin_manage configure_plugin with plugin_id `renoa.upstox` and settings {} for initial Analytics Token setup, or {\"replace_token\": true} to securely rotate an expired/rejected token.";
 
 pub(crate) const SEARCH_INSTRUMENTS: &str = "upstox_search_instruments";
 pub(crate) const QUOTES: &str = "upstox_quotes";
@@ -40,6 +41,7 @@ pub(crate) const IPOS: &str = "upstox_ipos";
 pub(crate) const NEWS: &str = "upstox_news";
 pub(crate) const OPTION_CHAIN: &str = "upstox_option_chain";
 pub(crate) const MARKET_STATUS: &str = "upstox_market_status";
+pub(crate) const TAPE: &str = "upstox_tape";
 
 pub(crate) const API_ORIGIN: &str = "https://api.upstox.com";
 pub(crate) const ASSETS_ORIGIN: &str = "https://assets.upstox.com";
@@ -77,6 +79,7 @@ pub(crate) struct UpstoxTurn {
     pub(crate) session: SessionId,
     pub(crate) command: Option<CommandId>,
     pub(crate) authorizations: McpAuthorizationResolver,
+    pub(crate) stream: Arc<stream::UpstoxStreamHub>,
     pub(crate) api_origin: String,
     pub(crate) assets_origin: String,
 }
@@ -87,12 +90,14 @@ impl UpstoxTurn {
         session: SessionId,
         command: Option<CommandId>,
         authorizations: McpAuthorizationResolver,
+        stream: Arc<stream::UpstoxStreamHub>,
     ) -> Self {
         Self {
             cache_directory: data_directory.join("upstox-cache"),
             session,
             command,
             authorizations,
+            stream,
             api_origin: API_ORIGIN.to_owned(),
             assets_origin: ASSETS_ORIGIN.to_owned(),
         }

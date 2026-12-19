@@ -7,7 +7,7 @@ use renoa_agent::{ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{CANDLES, IPOS, MARKET_STATUS, NEWS, OPTION_CHAIN, QUOTES, SEARCH_INSTRUMENTS};
+use super::{CANDLES, IPOS, MARKET_STATUS, NEWS, OPTION_CHAIN, QUOTES, SEARCH_INSTRUMENTS, TAPE};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +98,16 @@ pub(crate) struct MarketStatusInput {
     pub(crate) date: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TapeInput {
+    pub(crate) instrument_keys: Vec<String>,
+    #[serde(default)]
+    pub(crate) interval: Option<String>,
+    #[serde(default)]
+    pub(crate) candles: Option<usize>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
     SearchInstruments,
@@ -107,10 +117,11 @@ pub(crate) enum Operation {
     News,
     OptionChain,
     MarketStatus,
+    Tape,
 }
 
 impl Operation {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::SearchInstruments,
         Self::Quotes,
         Self::Candles,
@@ -118,6 +129,7 @@ impl Operation {
         Self::News,
         Self::OptionChain,
         Self::MarketStatus,
+        Self::Tape,
     ];
 }
 
@@ -339,6 +351,7 @@ pub(crate) fn build_spec(operation: Operation) -> ToolSpec {
             }),
             vec!["kind"],
         ),
+        Operation::Tape => return build_tape_spec(),
     };
     ToolSpec {
         name: name.to_owned(),
@@ -348,6 +361,23 @@ pub(crate) fn build_spec(operation: Operation) -> ToolSpec {
             "additionalProperties": false,
             "properties": properties,
             "required": required,
+        }),
+    }
+}
+
+fn build_tape_spec() -> ToolSpec {
+    ToolSpec {
+        name: TAPE.to_owned(),
+        description: "Read live rolling market tape (5s/15s/1m OHLCV micro-candles, session high/low, drawdown from high, VWAP, pre-open auction IEP/IEQ, and top-5 bid/ask depth) via an auto-managed Upstox WebSocket V3 stream with automatic REST fallback. Subscriptions open automatically on first read and close cleanly after 15 minutes of inactivity; no start/stop calls needed. Safe to call in 5-10s Code Mode automation checks (read_only=true). Returns {\"interval\", \"as_of_ms\", \"instruments\": {<key>: {feed_state, tick_age_ms, ws_heartbeat_age_ms, market_status, reconnect_count, ws_error, ltp, prev_close, change_pct, vwap, vwap_pct, volume, iep, ieq, high, high_age_s, drawdown_from_high_pct, low, bounce_from_low_pct, best_bid, best_ask, spread_bps, tbq, tsq, buy_share, buy_share_30s_ago, buy_share_60s_ago, buy_share_delta_60s, top5_bids: [{price, qty}], top5_asks: [{price, qty}], candles: [{ts_ms, o, h, l, c, v, ticks}]}}}.".to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "instrument_keys": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 10, "description": "Upstox instrument_keys from upstox_search_instruments, e.g. [\"NSE_EQ|INE002A01018\"]."},
+                "interval": {"type": "string", "enum": ["5s", "15s", "1m"], "default": "5s", "description": "Micro-candle interval (default 5s)."},
+                "candles": {"type": "integer", "minimum": 1, "maximum": 60, "default": 12, "description": "Number of most recent micro-candles per instrument (default 12, max 60)."}
+            },
+            "required": ["instrument_keys"],
         }),
     }
 }

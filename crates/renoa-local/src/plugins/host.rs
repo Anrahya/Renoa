@@ -154,7 +154,8 @@ impl HostPluginId {
             | upstox::IPOS
             | upstox::NEWS
             | upstox::OPTION_CHAIN
-            | upstox::MARKET_STATUS => Some(Self::Upstox),
+            | upstox::MARKET_STATUS
+            | upstox::TAPE => Some(Self::Upstox),
             _ => None,
         }
     }
@@ -174,6 +175,7 @@ impl HostPluginId {
                 | upstox::NEWS
                 | upstox::OPTION_CHAIN
                 | upstox::MARKET_STATUS
+                | upstox::TAPE
         )
     }
     /// What resident `tool` of this plugin says when it is turned off for
@@ -308,6 +310,7 @@ impl HostPlugins {
             session,
             command,
             host.mcp_authorizations.clone(),
+            Arc::clone(&host.upstox_stream),
         )));
         Self::new(host.database.clone(), agent, bindings)
     }
