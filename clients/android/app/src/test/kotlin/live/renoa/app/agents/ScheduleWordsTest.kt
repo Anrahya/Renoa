@@ -64,4 +64,18 @@ class ScheduleWordsTest {
     fun aOneOffTimeIsShownOnThePhonesClock() {
         assertEquals("Once, on Fri 30 Oct at 7 PM", scheduleWords(ObservedSchedule("once", at = "2026-10-30T13:30:00Z"), kolkata))
     }
+
+    @Test
+    fun intervalSchedulesReadAsPlainWords() {
+        assertEquals("Every 5 seconds", scheduleWords(ObservedSchedule("interval", everySeconds = 5), kolkata))
+        assertEquals("Every minute", scheduleWords(ObservedSchedule("interval", everySeconds = 60), kolkata))
+        assertEquals("Every 2 minutes", scheduleWords(ObservedSchedule("interval", everySeconds = 120), kolkata))
+        assertEquals("Every hour", scheduleWords(ObservedSchedule("interval", everySeconds = 3600), kolkata))
+        assertEquals(
+            "Every 5 seconds until Fri 30 Oct at 11 AM",
+            scheduleWords(ObservedSchedule("interval", everySeconds = 5, until = "2026-10-30T05:30:00Z"), kolkata),
+        )
+        assertEquals(ON_A_SCHEDULE, scheduleWords(ObservedSchedule("interval", everySeconds = 2), kolkata))
+        assertEquals(ON_A_SCHEDULE, scheduleWords(ObservedSchedule("interval", everySeconds = 5, until = "soon"), kolkata))
+    }
 }

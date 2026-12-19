@@ -12,6 +12,10 @@ export function timestamp(value: number): string {
 export function scheduleText(automation: Automation): string {
   const s = automation.schedule;
   if (s.kind === "once") return `Once · ${timestamp(Date.parse(s.at))}`;
+  if (s.kind === "interval") {
+    const cadence = s.every_seconds % 60 === 0 ? `Every ${s.every_seconds / 60}m` : `Every ${s.every_seconds}s`;
+    return s.until ? `${cadence} · until ${timestamp(Date.parse(s.until))}` : cadence;
+  }
   return `Cron ${s.expression} · ${s.timezone}`;
 }
 export function sessionNeedsAttention(session: Session): boolean {

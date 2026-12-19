@@ -19,6 +19,7 @@ pub(super) fn admit_upstox_plugin(transaction: &Transaction<'_>) -> Result<(), H
 /// plugin tables accept only the pre-`renoa.upstox` plugin set.
 #[cfg(test)]
 pub(crate) fn restore_schema_59(connection: &rusqlite::Connection) {
+    super::restore_schema_60(connection);
     connection
         .execute_batch(
             "PRAGMA foreign_keys = OFF;

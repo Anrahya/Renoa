@@ -190,7 +190,8 @@ impl AutomationScheduler {
         Ok(())
     }
 
-    /// Selects the oldest due checked automation not already in flight.
+    /// Selects the oldest due checked automation not already in flight,
+    /// disarming any `Interval` watches whose `until` cutoff already passed.
     ///
     /// # Errors
     /// Returns catalog and stored-data failures.
@@ -199,11 +200,41 @@ impl AutomationScheduler {
         now_ms: i64,
         in_flight: Vec<Uuid>,
     ) -> Result<Option<DueCheck>, LocalHostError> {
+        const MAX_EXPIRED_DISARMS: usize = 64;
+        let database = self.database.clone();
+        let reader = Arc::clone(&self.reader);
+        tokio::task::spawn_blocking(move || -> Result<Option<DueCheck>, LocalHostError> {
+            for _ in 0..MAX_EXPIRED_DISARMS {
+                match reader.query(&database, |db| {
+                    check::query::next_due_check_on(db, now_ms, &in_flight)
+                })? {
+                    check::query::NextCheck::None => return Ok(None),
+                    check::query::NextCheck::Due(due) => return Ok(Some(due)),
+                    check::query::NextCheck::Expired(expired) => {
+                        let _ = check::store::disarm_expired(&database, expired, now_ms)?;
+                    }
+                }
+            }
+            Ok(None)
+        })
+        .await?
+    }
+
+    /// Returns the earliest `next_due_ms` across armed checked automations not
+    /// currently in `in_flight`, used by the check poll loop to sleep right up
+    /// to the next sub-minute deadline.
+    ///
+    /// # Errors
+    /// Returns catalog and stored-data failures.
+    pub async fn next_check_due_ms(
+        &self,
+        in_flight: Vec<Uuid>,
+    ) -> Result<Option<i64>, LocalHostError> {
         let database = self.database.clone();
         let reader = Arc::clone(&self.reader);
         Ok(tokio::task::spawn_blocking(move || {
             reader.query(&database, |db| {
-                check::store::next_due_check_on(db, now_ms, &in_flight)
+                check::query::next_check_due_ms_on(db, &in_flight)
             })
         })
         .await??)

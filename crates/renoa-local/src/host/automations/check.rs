@@ -6,6 +6,8 @@
 //! optionally disarms one-shot watches, and admits one normal RCP run.
 
 pub(super) mod eval;
+pub(super) mod outcome;
+pub(super) mod query;
 pub(super) mod store;
 
 use std::time::Duration;
@@ -33,6 +35,16 @@ pub(super) const MAX_CHECK_CALLS: u32 = 8;
 /// Wall-clock deadline for one check tick (Monty + MCP I/O).
 pub(super) const CHECK_WALL_DEADLINE: Duration = Duration::from_secs(15);
 
+/// Maximum wake cooldown (24 hours) for a checked automation.
+pub(super) const MAX_COOLDOWN_SECONDS: u32 = 86_400;
+
+// `serde(skip_serializing_if)` requires a `&T` signature; omitting zero keeps
+// pre-schema-61 `AutomationCheck` mutation receipts byte-identical on replay.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 /// Optional Code Mode pre-check attached to an [`super::AutomationSpec`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +54,10 @@ pub struct AutomationCheck {
     /// When true, atomically disables the automation after a check triggers a wake.
     #[serde(default)]
     pub disarm_on_trigger: bool,
+    /// Minimum seconds between wakes (`0..=86_400`). Checks continue to run
+    /// and persist `state` during cooldown while duplicate wakes are suppressed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cooldown_seconds: u32,
 }
 
 /// Live Host-recorded status of a checked automation.
@@ -97,9 +113,16 @@ pub enum CheckOutcome {
 /// Outcome of atomically committing a [`CheckEvaluation`] to `host.sqlite3`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckCommit {
-    Slept,
+    Slept {
+        disarmed: bool,
+    },
     Woke {
         run_id: Uuid,
+        disarmed: bool,
+    },
+    /// The check returned `wake=true`, but `cooldown_seconds` had not elapsed
+    /// since `last_triggered_ms`; `state` was persisted without admitting a run.
+    CooldownSuppressed {
         disarmed: bool,
     },
     Failed {

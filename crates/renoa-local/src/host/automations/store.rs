@@ -287,7 +287,7 @@ pub(in crate::host) fn insert_first_automation(
     Ok(record)
 }
 
-pub(super) const RECORD_SELECT: &str = "SELECT a.id,a.agent_id,a.name,a.prompt,a.schedule_json,a.enabled,a.revision,a.next_due_ms,c.script,c.disarm_on_trigger FROM host_automations a LEFT JOIN host_automation_checks c ON c.automation_id=a.id";
+pub(super) const RECORD_SELECT: &str = "SELECT a.id,a.agent_id,a.name,a.prompt,a.schedule_json,a.enabled,a.revision,a.next_due_ms,c.script,c.disarm_on_trigger,c.cooldown_seconds FROM host_automations a LEFT JOIN host_automation_checks c ON c.automation_id=a.id";
 
 fn save_with_check(
     tx: &rusqlite::Connection,
@@ -343,12 +343,23 @@ pub(super) fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationReco
     let check = match (
         row.get::<_, Option<String>>(8)?,
         row.get::<_, Option<bool>>(9)?,
+        row.get::<_, Option<i64>>(10)?,
     ) {
-        (Some(script), Some(disarm_on_trigger)) => Some(super::AutomationCheck {
-            script,
-            disarm_on_trigger,
-        }),
-        (None, None) => None,
+        (Some(script), Some(disarm_on_trigger), Some(cooldown_raw)) => {
+            let cooldown_seconds = u32::try_from(cooldown_raw).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Integer,
+                    Box::new(error),
+                )
+            })?;
+            Some(super::AutomationCheck {
+                script,
+                disarm_on_trigger,
+                cooldown_seconds,
+            })
+        }
+        (None, None, None) => None,
         _ => {
             return Err(rusqlite::Error::FromSqlConversionFailure(
                 8,

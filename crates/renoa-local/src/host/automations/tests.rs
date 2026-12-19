@@ -69,7 +69,7 @@ fn automation_model_schemas_avoid_unaccepted_unions_and_keep_action_guidance() {
     );
     assert_eq!(
         manage["properties"]["spec"]["properties"]["schedule"]["properties"]["kind"]["enum"],
-        json!(["once", "cron"])
+        json!(["once", "cron", "interval"])
     );
     assert_eq!(
         results["properties"]["action"]["enum"],

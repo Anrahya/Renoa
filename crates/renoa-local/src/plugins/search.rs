@@ -255,7 +255,7 @@ impl PluginSearchTool {
                         None
                     },
                     output_schema: None,
-                    read_only: false,
+                    read_only: description.read_only,
                 });
             }
         }

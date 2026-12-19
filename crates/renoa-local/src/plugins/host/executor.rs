@@ -2,23 +2,22 @@ use std::sync::Arc;
 
 use renoa_agent::{BoxFuture, Tool, ToolCall, ToolError, ToolOutput, ToolSpec, ToolUpdates};
 use renoa_agent_loop::AgentToolBinding;
-use renoa_kernel::EffectRecovery;
+use renoa_kernel::{AgentId, CommandId, EffectRecovery, SessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::HostPlugins;
+use crate::host::HostConfig;
 
-pub(crate) fn binding(
-    plugins: Arc<HostPlugins>,
-    mcp: &AgentToolBinding,
-) -> Result<AgentToolBinding, ToolError> {
-    let revision = format!(
-        "renoa-plugin-executor-v1/{}/{}",
-        plugins.revision()?,
-        mcp.revision()
-    );
-    let spec = ToolSpec {
+#[derive(Clone, Copy)]
+enum ExecutionMode {
+    Full,
+    ReadOnly,
+}
+
+fn executor_spec() -> ToolSpec {
+    ToolSpec {
         name: crate::capabilities::TOOL_EXECUTE.to_owned(),
         description: "Invoke one enabled plugin tool. Copy the exact reference and full input_schema from plugin_search, and pass a matching arguments object. If input_schema was absent, first request plugin_search with references alone. Stale references require a new search.".to_owned(),
         input_schema: json!({
@@ -30,21 +29,68 @@ pub(crate) fn binding(
             "required": ["reference", "arguments"],
             "additionalProperties": false
         }),
-    };
+    }
+}
+
+pub(crate) fn binding(
+    plugins: Arc<HostPlugins>,
+    mcp: &AgentToolBinding,
+) -> Result<AgentToolBinding, ToolError> {
+    let revision = format!(
+        "renoa-plugin-executor-v1/{}/{}",
+        plugins.revision()?,
+        mcp.revision()
+    );
     Ok(AgentToolBinding::new(
         revision,
         Arc::new(Execute {
             plugins,
             mcp: mcp.tool(),
-            spec,
+            spec: executor_spec(),
+            mode: ExecutionMode::Full,
         }),
         EffectRecovery::NeverReplay,
     ))
 }
+
+/// Read-only unified executor for Host-evaluated Code Mode automation checks:
+/// dispatches `host:*` references to read-only compiled Host tools and all
+/// other references to the read-only MCP executor.
+pub(crate) fn read_only(plugins: Arc<HostPlugins>, mcp: Arc<dyn Tool>) -> Arc<dyn Tool> {
+    Arc::new(Execute {
+        plugins,
+        mcp,
+        spec: executor_spec(),
+        mode: ExecutionMode::ReadOnly,
+    })
+}
+
+/// Assembles the read-only unified Host + MCP executor for one automation check.
+pub(crate) fn read_only_for_check(
+    host: &Arc<HostConfig>,
+    agent: AgentId,
+    session: SessionId,
+    command: Option<CommandId>,
+) -> Result<Arc<dyn Tool>, ToolError> {
+    let plugins = Arc::new(HostPlugins::read_only_for_check(
+        host, agent, session, command,
+    )?);
+    let mcp = crate::mcp::read_only_execute_tool(
+        agent,
+        host.mcp_catalog.clone(),
+        host.mcp_adapter.clone(),
+        host.mcp_authorizations.clone(),
+        session,
+        command,
+    );
+    Ok(read_only(plugins, mcp))
+}
+
 struct Execute {
     plugins: Arc<HostPlugins>,
     mcp: Arc<dyn Tool>,
     spec: ToolSpec,
+    mode: ExecutionMode,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +126,10 @@ impl Tool for Execute {
                 ));
             }
             if input.reference.starts_with("host:") {
-                let tool = self.plugins.resolve(&input.reference)?;
+                let tool = match self.mode {
+                    ExecutionMode::Full => self.plugins.resolve(&input.reference)?,
+                    ExecutionMode::ReadOnly => self.plugins.resolve_read_only(&input.reference)?,
+                };
                 tool.execute(
                     ToolCall {
                         name: tool.spec().name.clone(),
