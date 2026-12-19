@@ -13,7 +13,7 @@ use crate::{
     host_control_rcp,
     operations::SurfaceOperation,
     store::CommandAdmission,
-    task_attachment::attach_surface,
+    task_attachment::{AttachRequest, attach_surface},
     wire::{Outgoing, publish_task_event, send_control_error, send_reply},
 };
 
@@ -92,11 +92,13 @@ pub(crate) async fn handle_surface_operation(
                 state,
                 outgoing.clone(),
                 connection_cancelled.child_token(),
-                request_id,
-                task_id,
-                after_sequence,
-                principal_id,
-                live,
+                AttachRequest {
+                    request_id,
+                    task_id,
+                    after_sequence,
+                    principal_id,
+                    live_activity: live,
+                },
             )
             .await
             {

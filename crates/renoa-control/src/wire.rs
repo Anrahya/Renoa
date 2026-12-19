@@ -134,7 +134,14 @@ impl Drop for TaskSubscription {
     fn drop(&mut self) {
         if let Some(receiver) = self.receiver.take() {
             drop(receiver);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Ok(mut senders) = self.state.task_senders.try_lock() {
+                if senders
+                    .get(&self.task_id)
+                    .is_some_and(|sender| sender.receiver_count() == 0)
+                {
+                    senders.remove(&self.task_id);
+                }
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let state = Arc::clone(&self.state);
                 let task_id = self.task_id;
                 handle.spawn(async move {

@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{Coordinator, NodeConnection, TaskSpec};
-use crate::task_attachment::attach_surface;
+use crate::task_attachment::{AttachRequest, attach_surface};
 
 #[tokio::test]
 async fn a_lagging_surface_is_told_to_replay() {
@@ -50,11 +50,13 @@ async fn a_lagging_surface_is_told_to_replay() {
         Arc::clone(&coordinator.state),
         outgoing,
         cancelled.clone(),
-        1,
-        task_id,
-        None,
-        principal_id,
-        false,
+        AttachRequest {
+            request_id: 1,
+            task_id,
+            after_sequence: None,
+            principal_id,
+            live_activity: false,
+        },
     )
     .await
     .expect("attach surface");
@@ -300,11 +302,13 @@ impl LiveAttachment {
             Arc::clone(&coordinator.state),
             outgoing,
             cancelled.clone(),
-            1,
-            task_id,
-            None,
-            principal_id,
-            true,
+            AttachRequest {
+                request_id: 1,
+                task_id,
+                after_sequence: None,
+                principal_id,
+                live_activity: true,
+            },
         )
         .await
         .expect("attach surface");
@@ -508,34 +512,20 @@ fn a_frame_published_before_a_replayed_record_never_follows_it() {
             Arc::clone(&coordinator.state),
             outgoing,
             cancelled.clone(),
-            1,
-            task_id,
-            None,
-            principal_id,
-            true,
+            AttachRequest {
+                request_id: 1,
+                task_id,
+                after_sequence: None,
+                principal_id,
+                live_activity: true,
+            },
         ));
-        while !coordinator
-            .state
-            .task_senders
-            .lock()
-            .await
-            .contains_key(&task_id)
-        {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        wait_for_map_key(&coordinator.state.task_senders, task_id).await;
         // The attachment waits for the live channels; take the worker first.
         let (release, released) = std::sync::mpsc::channel::<()>();
         let worker = tokio::task::spawn_blocking(move || released.recv());
         drop(live_channels);
-        while !coordinator
-            .state
-            .live_channels
-            .lock()
-            .await
-            .contains_key(&task_id)
-        {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        wait_for_map_key(&coordinator.state.live_channels, task_id).await;
 
         // The node's order: the frame, then the record that commits after it.
         live_activity::relay(
@@ -584,6 +574,15 @@ fn a_frame_published_before_a_replayed_record_never_follows_it() {
         );
         cancelled.cancel();
     });
+}
+
+async fn wait_for_map_key<V>(
+    map: &tokio::sync::Mutex<std::collections::HashMap<TaskId, V>>,
+    task_id: TaskId,
+) {
+    while !map.lock().await.contains_key(&task_id) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 fn write_command(principal_id: PrincipalId, target: TargetRef) -> CommandEnvelope {
@@ -1099,11 +1098,13 @@ async fn attach_streams_large_suffix_asynchronously_and_prunes_channels_on_detac
             Arc::clone(&coordinator.state),
             outgoing,
             cancelled.clone(),
-            7,
-            task_id,
-            None,
-            principal,
-            true,
+            AttachRequest {
+                request_id: 7,
+                task_id,
+                after_sequence: None,
+                principal_id: principal,
+                live_activity: true,
+            },
         ),
     )
     .await
@@ -1187,11 +1188,13 @@ async fn attach_replay_blocks_cross_principal_recreation_and_mid_replay_deletion
         Arc::clone(&coordinator.state),
         outgoing,
         cancelled.clone(),
-        1,
-        task_id,
-        None,
-        principal_a,
-        false,
+        AttachRequest {
+            request_id: 1,
+            task_id,
+            after_sequence: None,
+            principal_id: principal_a,
+            live_activity: false,
+        },
     )
     .await
     .expect("attach A");

@@ -28,20 +28,27 @@ struct ReplayScope {
     through_event_id: Option<TaskEventId>,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "these values are the complete authenticated attachment request"
-)]
+pub(crate) struct AttachRequest {
+    pub(crate) request_id: u64,
+    pub(crate) task_id: TaskId,
+    pub(crate) after_sequence: Option<u64>,
+    pub(crate) principal_id: PrincipalId,
+    pub(crate) live_activity: bool,
+}
+
 pub(crate) async fn attach_surface(
     state: Arc<CoordinatorState>,
     outgoing: Outgoing,
     cancelled: CancellationToken,
-    request_id: u64,
-    task_id: TaskId,
-    after_sequence: Option<u64>,
-    principal_id: PrincipalId,
-    wants_live_activity: bool,
+    request: AttachRequest,
 ) -> Result<(), ControlError> {
+    let AttachRequest {
+        request_id,
+        task_id,
+        after_sequence,
+        principal_id,
+        live_activity: wants_live_activity,
+    } = request;
     // Reject unknown tasks before allocating their broadcaster. The durable
     // cursor is read after subscription to preserve the replay-to-live boundary.
     let task = state
@@ -253,7 +260,12 @@ async fn forward_live_events(
                 Ok(event) if through_sequence.is_none_or(|sequence| event.sequence > sequence) => {
                     // Frames the node published before this record go first.
                     live_activity::forward_waiting(live_frames, outgoing, task_id);
-                    if outgoing.send(ServerMessage::TaskEvent { event }).await.is_err() {
+                    let sent = tokio::select! {
+                        biased;
+                        () = cancelled.cancelled() => return,
+                        sent = outgoing.send(ServerMessage::TaskEvent { event }) => sent,
+                    };
+                    if sent.is_err() {
                         return;
                     }
                 }
