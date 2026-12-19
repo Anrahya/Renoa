@@ -40,6 +40,8 @@ pub enum EngineError {
     CommandAlreadyAdmitted(RunId),
     #[error("command id conflicts with existing run {0}")]
     CommandConflict(RunId),
+    #[error("previous run {run_id} failed: {error}")]
+    PreviousRunFailed { run_id: RunId, error: String },
     #[error("model returned {actual} capability calls; the per-response limit is {limit}")]
     CapabilityBatchTooLarge { actual: usize, limit: usize },
     #[error("capability task failed: {0}")]
@@ -198,8 +200,13 @@ impl Engine {
 
     async fn replay_completed(&self, run_id: RunId) -> Result<AgentRunResult, EngineError> {
         let transcript = self.store.load_transcript(run_id).await?;
-        let Some(TerminalState::Completed { output }) = transcript.run.terminal else {
-            return Err(EngineError::CommandAlreadyAdmitted(run_id));
+        let output = match transcript.run.terminal {
+            Some(TerminalState::Completed { output }) => output,
+            Some(TerminalState::Cancelled { .. }) => return Err(EngineError::Cancelled),
+            Some(TerminalState::Failed { error }) => {
+                return Err(EngineError::PreviousRunFailed { run_id, error });
+            }
+            None => return Err(EngineError::CommandAlreadyAdmitted(run_id)),
         };
         let model_rounds = transcript
             .events
@@ -223,6 +230,7 @@ impl Engine {
         match &error {
             EngineError::CommandAlreadyAdmitted(_)
             | EngineError::CommandConflict(_)
+            | EngineError::PreviousRunFailed { .. }
             | EngineError::Store(_) => {}
             EngineError::Cancelled => self.cancel_run(run_id).await?,
             EngineError::CapabilityBatchTooLarge { .. }

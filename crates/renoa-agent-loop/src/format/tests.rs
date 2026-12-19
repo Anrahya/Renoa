@@ -824,7 +824,7 @@ fn request_digest_is_key_order_invariant_and_framing_safe() {
 fn checkpoint_rejects_malformed_request_digest() {
     for bad in ["", "not-hex", &"a".repeat(63), &"A".repeat(64)] {
         let saved = Checkpoint::new(
-            5,
+            6,
             json!({
                 "phase": "awaiting_compaction",
                 "model_turns": 0,
@@ -841,7 +841,7 @@ fn checkpoint_rejects_malformed_request_digest() {
         );
     }
     let missing_prior_usage = Checkpoint::new(
-        5,
+        6,
         json!({
             "phase": "awaiting_compaction",
             "model_turns": 0,
@@ -853,6 +853,42 @@ fn checkpoint_rejects_malformed_request_digest() {
     );
     assert!(
         decode_checkpoint(&missing_prior_usage).is_err(),
-        "schema 5 compaction checkpoint missing prior_usage must fail closed"
+        "schema 6 compaction checkpoint missing prior_usage must fail closed"
     );
+}
+
+#[test]
+fn checkpoint_rejects_invalid_awaiting_model_and_active_tool_batch() {
+    for invalid in [
+        json!({"phase": "awaiting_model", "model_turns": 1}),
+        json!({"phase": "awaiting_model", "model_turns": 1, "request_digest": "short"}),
+        json!({"phase": "awaiting_model", "model_turns": 1, "request_digest": "A".repeat(64)}),
+        json!({
+            "phase": "awaiting_tool",
+            "model_turns": 1,
+            "batch": {"active": [], "remaining": []},
+        }),
+        json!({
+            "phase": "awaiting_tool",
+            "model_turns": 1,
+            "batch": {
+                "active": [{"id": "", "name": "read", "arguments": {}}],
+                "remaining": [],
+            },
+        }),
+        json!({
+            "phase": "awaiting_tool",
+            "model_turns": 1,
+            "batch": {
+                "active": [{"id": "dup", "name": "read", "arguments": {}}],
+                "remaining": [{"id": "dup", "name": "read", "arguments": {}}],
+            },
+        }),
+    ] {
+        let saved = Checkpoint::new(6, invalid.clone());
+        assert!(
+            decode_checkpoint(&saved).is_err(),
+            "invalid schema 6 checkpoint must fail closed: {invalid}"
+        );
+    }
 }

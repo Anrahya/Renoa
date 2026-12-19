@@ -162,7 +162,7 @@ pub(crate) fn context_input(
     let mut checkpoint: Option<ActivatedCheckpoint> = None;
     for event in events {
         if event.kind == MESSAGE_EVENT_KIND {
-            let message = serde_json::from_value(event.payload.clone()).map_err(|error| {
+            let message = Message::deserialize(&event.payload).map_err(|error| {
                 LoopError::new(format!(
                     "message event {} cannot be decoded: {error}",
                     event.event_id
@@ -219,7 +219,7 @@ pub(crate) fn context_input(
                 event.kind
             )));
         } else if event.kind == COMPACTION_RESULT_EVENT_KIND {
-            serde_json::from_value::<CompactionResult>(event.payload.clone()).map_err(|error| {
+            CompactionResult::deserialize(&event.payload).map_err(|error| {
                 LoopError::new(format!(
                     "compaction result event {} cannot be decoded: {error}",
                     event.event_id
@@ -253,14 +253,12 @@ fn activated_checkpoint(
     message_sequences: &HashSet<u64>,
     current: Option<&ActivatedCheckpoint>,
 ) -> Result<ActivatedCheckpoint, LoopError> {
-    let decoded = serde_json::from_value::<ContextCheckpointEvent>(event.payload.clone()).map_err(
-        |error| {
-            LoopError::new(format!(
-                "context checkpoint event {} cannot be decoded: {error}",
-                event.event_id
-            ))
-        },
-    )?;
+    let decoded = ContextCheckpointEvent::deserialize(&event.payload).map_err(|error| {
+        LoopError::new(format!(
+            "context checkpoint event {} cannot be decoded: {error}",
+            event.event_id
+        ))
+    })?;
     if decoded.summary.trim().is_empty() {
         return Err(LoopError::new(
             "context checkpoint event has an empty summary",
@@ -285,7 +283,7 @@ fn activated_checkpoint(
 }
 
 fn decode_payload<T: serde::de::DeserializeOwned>(event: &SemanticEvent) -> Result<T, LoopError> {
-    serde_json::from_value(event.payload.clone()).map_err(|error| {
+    T::deserialize(&event.payload).map_err(|error| {
         LoopError::new(format!(
             "{} event {} cannot be decoded: {error}",
             event.kind, event.event_id

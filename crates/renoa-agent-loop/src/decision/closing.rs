@@ -1,25 +1,57 @@
 //! A tool result that ends the turn ([`ToolResult::closing`]).
 //!
-//! The loop appends the result, gives every later call of the same response
-//! the tool's `not_run` text, and appends the closing message as the turn's
-//! last assistant message, so a surface shows it as the reply. The message
-//! carries the provider metadata of the assistant message that made the call,
-//! as every assistant message in history must. The turn then waits for input:
-//! the next command answers it.
+//! The loop appends the settled result(s), gives every later call of the same
+//! response the tool's `not_run` text, and appends the closing message as the
+//! turn's last assistant message, so a surface shows it as the reply. The
+//! message carries the provider metadata of the assistant message that made
+//! the call, as every assistant message in history must. The turn then waits
+//! for input: the next command answers it.
 
 use std::collections::BTreeMap;
 
 use renoa_agent::{
-    AssistantContent, AssistantMetadata, Closing, ContentBlock, Message, StopReason, ToolResult,
+    AssistantContent, AssistantMetadata, Closing, ContentBlock, Message, StopReason, ToolCall,
+    ToolResult,
 };
 use renoa_kernel::{LoopDecision, LoopError, SemanticEvent};
+use serde::Deserialize;
 
 use super::unavailable_result;
 use crate::{
     code_mode::{MAX_CODE_RESULT_BYTES, model_result},
     format::{LoopPhase, MESSAGE_EVENT_KIND, checkpoint, message_events},
-    pending_tools::PendingToolCalls,
+    pending_tools::{ActiveToolBatch, PendingToolCalls},
 };
+
+pub(super) fn close_batch(
+    batch: &ActiveToolBatch,
+    results: Vec<ToolResult>,
+    closings: Vec<(String, Closing)>,
+    events: &[SemanticEvent],
+) -> Result<LoopDecision, LoopError> {
+    for (name, closing) in &closings {
+        if closing.message.trim().is_empty() {
+            return Err(LoopError::new(format!(
+                "tool `{name}` ended the turn with an empty closing message"
+            )));
+        }
+    }
+    let not_run = closings
+        .first()
+        .map(|(_, closing)| closing.not_run.clone())
+        .unwrap_or_default();
+    let message = closings
+        .into_iter()
+        .map(|(_, closing)| closing.message)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    close_with_results(
+        results,
+        batch.remaining(),
+        Closing { message, not_run },
+        events,
+    )
+}
 
 pub(super) fn close_turn(
     pending: &PendingToolCalls,
@@ -33,7 +65,16 @@ pub(super) fn close_turn(
             result.name
         )));
     }
-    let not_run = pending.remaining().map(|call| Message::Tool {
+    close_with_results(vec![result], pending.remaining(), closing, events)
+}
+
+fn close_with_results<'a>(
+    results: Vec<ToolResult>,
+    remaining: impl Iterator<Item = &'a ToolCall>,
+    closing: Closing,
+    events: &[SemanticEvent],
+) -> Result<LoopDecision, LoopError> {
+    let not_run = remaining.map(|call| Message::Tool {
         result: unavailable_result(call, &closing.not_run),
     });
     let reply = Message::Assistant {
@@ -45,7 +86,9 @@ pub(super) fn close_turn(
         usage: None,
         metadata: caller_metadata(events)?,
     };
-    let messages = std::iter::once(Message::Tool { result })
+    let messages = results
+        .into_iter()
+        .map(|result| Message::Tool { result })
         .chain(not_run)
         .chain(std::iter::once(reply));
     Ok(LoopDecision::WaitForInput {
@@ -101,7 +144,7 @@ fn caller_metadata(events: &[SemanticEvent]) -> Result<AssistantMetadata, LoopEr
         if event.kind != MESSAGE_EVENT_KIND {
             continue;
         }
-        let message: Message = serde_json::from_value(event.payload.clone())
+        let message = Message::deserialize(&event.payload)
             .map_err(|error| LoopError::new(format!("history message is invalid: {error}")))?;
         if let Message::Assistant { metadata, .. } = message {
             return Ok(AssistantMetadata {

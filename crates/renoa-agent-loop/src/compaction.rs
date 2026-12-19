@@ -282,32 +282,36 @@ impl CompactionPlanner {
     ) -> Result<Option<CompactionPlan>, CompactionPlanningError> {
         planning::select_plan(
             context,
-            checkpoint,
-            system_prompt,
-            tools,
             self.limits,
-            sizer,
-            None,
+            planning::PlanRequest {
+                checkpoint,
+                system_prompt,
+                tools,
+                sizer,
+                projector: None,
+                exclude_trailing_tool_group: false,
+            },
         )
     }
 
     pub(crate) fn plan_projected(
         &self,
         context: &ContextInput,
-        checkpoint: Option<CompactionCheckpoint<'_>>,
-        system_prompt: &str,
-        tools: &[ToolSpec],
         sizer: &dyn ContextSizer,
         projector: &dyn ContextProjector,
+        exclude_trailing_tool_group: bool,
     ) -> Result<Option<CompactionPlan>, CompactionPlanningError> {
         planning::select_plan(
             context,
-            checkpoint,
-            system_prompt,
-            tools,
             self.limits,
-            sizer,
-            Some(projector),
+            planning::PlanRequest {
+                checkpoint: context.active_checkpoint(),
+                system_prompt: context.system_prompt(),
+                tools: context.tools(),
+                sizer,
+                projector: Some(projector),
+                exclude_trailing_tool_group,
+            },
         )
     }
 
@@ -318,6 +322,42 @@ impl CompactionPlanner {
         sizer: &dyn ContextSizer,
     ) -> Result<Option<CompactionPlan>, CompactionPlanningError> {
         planning::select_explicit_plan(context, checkpoint, self.limits, sizer)
+    }
+}
+
+/// Precomputed safe compaction cut sequences captured from one [`ContextInput`]
+/// before moving it into [`crate::ContextStrategy::prepare`], avoiding a second
+/// full journal decode when compaction triggers.
+pub(crate) struct SafeCuts {
+    active_checkpoint_through: Option<u64>,
+    cuts: Result<Vec<u64>, CompactionPlanningError>,
+}
+
+impl SafeCuts {
+    pub(crate) fn capture(context: &ContextInput) -> Self {
+        Self {
+            active_checkpoint_through: context
+                .active_checkpoint()
+                .map(CompactionCheckpoint::covered_through_sequence),
+            cuts: planning::safe_cut_sequences(context),
+        }
+    }
+
+    pub(crate) fn validate_plan(
+        self,
+        plan: &CompactionPlan,
+    ) -> Result<(), CompactionPlanningError> {
+        validate_plan_shape(plan)?;
+        if self
+            .active_checkpoint_through
+            .is_some_and(|covered| covered >= plan.covered_through_sequence)
+        {
+            return Err(CompactionPlanningError::InvalidPlan(
+                "covered boundary does not advance the active checkpoint".to_owned(),
+            ));
+        }
+        let cuts = self.cuts?;
+        planning::validate_cut_membership(&cuts, plan.covered_through_sequence)
     }
 }
 

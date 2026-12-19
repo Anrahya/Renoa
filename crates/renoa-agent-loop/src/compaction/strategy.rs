@@ -149,13 +149,17 @@ impl CompactingContextStrategy {
         );
         let tail = ModelRequest {
             system_prompt: input.system_prompt().to_owned(),
-            messages: self.projector.project(retained)?,
+            messages: crate::context::model_visible_messages(self.projector.project(retained)?),
             tools: input.tools().to_vec(),
         };
         let limits = &self.planner.limits;
         let token_trigger = limits.automatic_compaction_input_tokens();
         if token_trigger != limits.dispatch_limit_tokens()
-            && self.sizer.estimate_input_tokens(&tail) >= token_trigger.get()
+            && self
+                .sizer
+                .estimate_input_tokens(&tail)
+                .saturating_add(limits.max_summary_tokens().get())
+                >= token_trigger.get()
         {
             return Ok(false);
         }
@@ -187,7 +191,9 @@ impl ContextStrategy for CompactingContextStrategy {
     }
 
     fn prepare(&self, input: ContextInput) -> Result<ContextPreparation, ContextStrategyError> {
-        let messages = self.projector.project(Self::projected_messages(&input)?)?;
+        let messages = crate::context::model_visible_messages(
+            self.projector.project(Self::projected_messages(&input)?)?,
+        );
         let candidate = ModelRequest {
             system_prompt: input.system_prompt().to_owned(),
             messages,
@@ -229,20 +235,18 @@ impl ContextStrategy for CompactingContextStrategy {
                 messages: candidate.messages,
             });
         }
+        let dispatchable = !input.compaction_required()
+            && estimated_input_tokens <= dispatch_limit_tokens
+            && !over_byte_dispatch;
         let plan = self
             .planner
             .plan_projected(
                 &input,
-                input.active_checkpoint(),
-                input.system_prompt(),
-                input.tools(),
                 self.sizer.as_ref(),
                 self.projector.as_ref(),
+                dispatchable,
             )
             .map_err(|error| ContextStrategyError::new(error.to_string()))?;
-        let dispatchable = !input.compaction_required()
-            && estimated_input_tokens <= dispatch_limit_tokens
-            && !over_byte_dispatch;
         // Compaction the request could do without is skipped when it would
         // summarize tool results the model has not answered yet, or would
         // leave a request still over the trigger, and so run again next step.
@@ -276,7 +280,7 @@ impl ContextStrategy for CompactingContextStrategy {
         &self,
         input: &ContextInput,
     ) -> Result<ExplicitCompactionPreparation, ContextStrategyError> {
-        let current = self.projected_idle_messages(input)?;
+        let current = crate::context::model_visible_messages(self.projected_idle_messages(input)?);
         let candidate = ModelRequest {
             system_prompt: input.system_prompt().to_owned(),
             messages: current,
@@ -333,7 +337,7 @@ impl ContextStrategy for CompactingContextStrategy {
                 .filter(|entry| entry.sequence() > plan.covered_through_sequence())
                 .map(|entry| entry.message().clone()),
         );
-        let messages = self.projector.project(messages)?;
+        let messages = crate::context::model_visible_messages(self.projector.project(messages)?);
         Ok(self.estimate_request(input, messages))
     }
 

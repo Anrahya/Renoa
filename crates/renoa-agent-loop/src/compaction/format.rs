@@ -12,6 +12,96 @@ const CHECKPOINT_SYSTEM_PROMPT: &str = "You create durable context checkpoints f
 const TOOL_TEXT_PREVIEW_CHARS: usize = 16 * 1024;
 const TOOL_IMAGE_METADATA_LIMIT: usize = 16;
 
+/// Builds deterministic compaction summary requests while lazily caching each
+/// entry's compact JSON line (and its SHA-256 digest / text preview) across
+/// binary-search probes.
+pub(super) struct SummaryFormatter<'a> {
+    prefix: String,
+    suffix: String,
+    entries: &'a [ContextEntry<'a>],
+    lines: Vec<Option<String>>,
+}
+
+impl<'a> SummaryFormatter<'a> {
+    pub(super) fn new(
+        previous: Option<&str>,
+        entries: &'a [ContextEntry<'a>],
+        max_summary_tokens: NonZeroU64,
+    ) -> Self {
+        let mut prefix = String::new();
+        if let Some(previous) = previous {
+            prefix.push_str("<previous_checkpoint>\n");
+            prefix.push_str(previous);
+            prefix.push_str("\n</previous_checkpoint>\n\n");
+        }
+        prefix.push_str("<transcript>\n");
+
+        let mut suffix = String::from("</transcript>\n\n");
+        let _ = writeln!(
+            suffix,
+            "Keep the entire checkpoint concise and within {max_summary_tokens} tokens; \
+             synthesize key facts instead of quoting transcripts verbatim.\n"
+        );
+        suffix.push_str(
+            "Return these exact non-empty Markdown headings:\n\
+             ## Goal and user intent\n\
+             ## Hard constraints and preferences\n\
+             ## Completed work\n\
+             ## Current state and blockers\n\
+             ## Decisions and rationale\n\
+             ## Exact working facts\n\
+             ## Next action and unresolved questions",
+        );
+
+        Self {
+            prefix,
+            suffix,
+            entries,
+            lines: vec![None; entries.len()],
+        }
+    }
+
+    pub(super) fn request_through(
+        &mut self,
+        cut_index: usize,
+    ) -> Result<ModelRequest, CompactionPlanningError> {
+        let mut transcript_bytes = 0_usize;
+        for (entry, slot) in self.entries[..=cut_index]
+            .iter()
+            .zip(&mut self.lines[..=cut_index])
+        {
+            let line = if let Some(existing) = slot {
+                existing.as_str()
+            } else {
+                let encoded = serde_json::to_string(&compact_message(entry.message())?)
+                    .map_err(CompactionPlanningError::RequestEncoding)?;
+                slot.insert(encoded).as_str()
+            };
+            transcript_bytes = transcript_bytes.saturating_add(line.len().saturating_add(1));
+        }
+
+        let total = self
+            .prefix
+            .len()
+            .saturating_add(transcript_bytes)
+            .saturating_add(self.suffix.len());
+        let mut input = String::with_capacity(total);
+        input.push_str(&self.prefix);
+        for line in self.lines[..=cut_index].iter().flatten() {
+            input.push_str(line);
+            input.push('\n');
+        }
+        input.push_str(&self.suffix);
+
+        Ok(ModelRequest {
+            system_prompt: CHECKPOINT_SYSTEM_PROMPT.to_owned(),
+            messages: vec![Message::user_text(input)],
+            tools: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) fn summary_request(
     previous: Option<&str>,
     entries: &[ContextEntry<'_>],
@@ -193,6 +283,7 @@ struct TextPreview {
     head_limit: usize,
     tail_limit: usize,
     head: String,
+    head_chars: usize,
     tail: VecDeque<char>,
     total_chars: usize,
 }
@@ -203,7 +294,8 @@ impl TextPreview {
             head_limit: limit.div_ceil(2),
             tail_limit: limit / 2,
             head: String::new(),
-            tail: VecDeque::with_capacity(limit / 2),
+            head_chars: 0,
+            tail: VecDeque::new(),
             total_chars: 0,
         }
     }
@@ -213,6 +305,7 @@ impl TextPreview {
             self.total_chars = self.total_chars.saturating_add(1);
             if self.total_chars <= self.head_limit {
                 self.head.push(character);
+                self.head_chars = self.head_chars.saturating_add(1);
                 continue;
             }
             if self.tail.len() == self.tail_limit {
@@ -225,12 +318,9 @@ impl TextPreview {
     }
 
     fn finish(self) -> Value {
+        let tail_chars = self.tail.len();
         let tail = self.tail.into_iter().collect::<String>();
-        let retained = self
-            .head
-            .chars()
-            .count()
-            .saturating_add(tail.chars().count());
+        let retained = self.head_chars.saturating_add(tail_chars);
         json!({
             "head": self.head,
             "tail": tail,

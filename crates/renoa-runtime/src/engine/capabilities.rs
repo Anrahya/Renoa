@@ -1,4 +1,10 @@
-use std::sync::Arc;
+use std::{
+    any::Any,
+    future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use renoa_core::{
     CapabilityOutcome, CapabilityRequest, CapabilitySpec, CommandEnvelope, ModelResponse,
@@ -56,14 +62,19 @@ impl Engine {
             .await?;
         let outcomes = if response.truncated {
             let mut outcomes = Vec::with_capacity(requests.len());
+            let mut events = Vec::with_capacity(requests.len());
             for request in requests {
                 let outcome = CapabilityOutcome::error(
                     "capability call was not executed because the model response was truncated",
                 );
-                self.record_capability_completion(run_id, &request, &outcome)
-                    .await?;
+                events.push(RunEventKind::CapabilityCompleted {
+                    ordinal: request.ordinal,
+                    call_id: request.call.call_id.clone(),
+                    outcome: outcome.clone(),
+                });
                 outcomes.push((request, outcome));
             }
+            self.store.append_events(run_id, events).await?;
             outcomes
         } else {
             self.execute_capabilities(run_id, requests, capabilities, cancellation)
@@ -79,7 +90,6 @@ impl Engine {
         capabilities: &[CapabilitySpec],
         cancellation: CancellationToken,
     ) -> Result<Vec<(CapabilityRequest, CapabilityOutcome)>, EngineError> {
-        let mut tasks = tokio::task::JoinSet::new();
         let mut outcomes = Vec::with_capacity(requests.len());
         for request in requests {
             if !capabilities
@@ -93,24 +103,24 @@ impl Engine {
                 outcomes.push((request, outcome));
                 continue;
             }
-            let host = Arc::clone(&self.capabilities);
             let child_cancellation = cancellation.child_token();
-            tasks.spawn(async move {
-                let outcome = tokio::select! {
+            let outcome = if child_cancellation.is_cancelled() {
+                CapabilityOutcome::error("capability execution was cancelled")
+            } else {
+                let execution = catch_unwind(AssertUnwindSafe(|| {
+                    self.capabilities
+                        .execute(request.clone(), child_cancellation.child_token())
+                }))
+                .map_err(|payload| EngineError::CapabilityTask(panic_message(payload.as_ref())))?;
+                tokio::select! {
                     () = child_cancellation.cancelled() => {
                         CapabilityOutcome::error("capability execution was cancelled")
                     }
-                    outcome = host.execute(request.clone(), child_cancellation.child_token()) => outcome,
-                };
-                (request, outcome)
-            });
-            let Some(result) = tasks.join_next().await else {
-                return Err(EngineError::CapabilityTask(
-                    "capability task disappeared before completion".to_owned(),
-                ));
+                    result = CatchUnwind(execution) => {
+                        result.map_err(|payload| EngineError::CapabilityTask(panic_message(payload.as_ref())))?
+                    }
+                }
             };
-            let (request, outcome) =
-                result.map_err(|error| EngineError::CapabilityTask(error.to_string()))?;
             self.record_capability_completion(run_id, &request, &outcome)
                 .await?;
             outcomes.push((request, outcome));
@@ -134,5 +144,29 @@ impl Engine {
                 }],
             )
             .await
+    }
+}
+
+struct CatchUnwind<F>(F);
+
+impl<F: Future + Unpin> Future for CatchUnwind<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match catch_unwind(AssertUnwindSafe(|| Pin::new(&mut self.0).poll(cx))) {
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "capability adapter panicked".to_owned()
     }
 }

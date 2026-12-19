@@ -141,6 +141,149 @@ async fn capability_host_can_route_on_the_command_target() {
     ));
 }
 
+#[tokio::test]
+async fn truncated_model_response_batches_all_completions_in_a_single_append() {
+    use renoa_core::{
+        CommandEnvelope, ResolvedAgent, RunAdmission, RunId, RunTranscript, StoreError,
+        TerminalState,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStore {
+        inner: Arc<SqliteRunStore>,
+        completion_appends: Arc<AtomicUsize>,
+    }
+
+    impl RunStore for CountingStore {
+        fn admit_run(
+            &self,
+            command: CommandEnvelope,
+            agent: ResolvedAgent,
+        ) -> BoxFuture<'_, Result<RunAdmission, StoreError>> {
+            self.inner.admit_run(command, agent)
+        }
+
+        fn append_events(
+            &self,
+            run_id: RunId,
+            events: Vec<RunEventKind>,
+        ) -> BoxFuture<'_, Result<(), StoreError>> {
+            if events
+                .iter()
+                .any(|event| matches!(event, RunEventKind::CapabilityCompleted { .. }))
+            {
+                self.completion_appends.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.append_events(run_id, events)
+        }
+
+        fn finish_run(
+            &self,
+            run_id: RunId,
+            terminal: TerminalState,
+        ) -> BoxFuture<'_, Result<(), StoreError>> {
+            self.inner.finish_run(run_id, terminal)
+        }
+
+        fn load_transcript(
+            &self,
+            run_id: RunId,
+        ) -> BoxFuture<'_, Result<RunTranscript, StoreError>> {
+            self.inner.load_transcript(run_id)
+        }
+    }
+
+    let workspace = tempdir().expect("temporary workspace must be created");
+    let model = Arc::new(ScriptedModel::new(vec![
+        ModelResponse {
+            text: String::new(),
+            capability_calls: vec![test_call("c1"), test_call("c2"), test_call("c3")],
+            truncated: true,
+        },
+        ModelResponse {
+            text: "Recovered.".to_owned(),
+            capability_calls: Vec::new(),
+            truncated: false,
+        },
+    ]));
+    let completion_appends = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(CountingStore {
+        inner: Arc::new(
+            SqliteRunStore::open(workspace.path().join("renoa.db")).expect("run store must open"),
+        ),
+        completion_appends: Arc::clone(&completion_appends),
+    });
+    let engine = Engine::new(
+        model,
+        Arc::new(PanicOnSecondCapability),
+        store,
+        EngineConfig::default(),
+    );
+    let mut agent = test_agent();
+    agent.capability_grants = vec!["test".to_owned()];
+
+    let result = engine
+        .run(test_command(), agent, CancellationToken::new())
+        .await
+        .expect("truncated turn completes cleanly");
+    assert_eq!(result.output, "Recovered.");
+    assert_eq!(
+        completion_appends.load(Ordering::SeqCst),
+        1,
+        "all truncated capability completions must be persisted in one append_events batch"
+    );
+}
+
+#[tokio::test]
+async fn synchronous_panic_in_capability_execute_fails_run_as_capability_task() {
+    struct SyncPanicCapability;
+    impl CapabilityHost for SyncPanicCapability {
+        fn specs(&self) -> Vec<CapabilitySpec> {
+            PanicOnSecondCapability.specs()
+        }
+        fn execute(
+            &self,
+            _request: CapabilityRequest,
+            _cancellation: CancellationToken,
+        ) -> BoxFuture<'_, CapabilityOutcome> {
+            panic!("synchronous panic before future creation");
+        }
+    }
+
+    let workspace = tempdir().expect("temporary workspace must be created");
+    let model = Arc::new(ScriptedModel::new(vec![ModelResponse {
+        text: String::new(),
+        capability_calls: vec![test_call("sync-panic")],
+        truncated: false,
+    }]));
+    let store = Arc::new(
+        SqliteRunStore::open(workspace.path().join("renoa.db")).expect("run store must open"),
+    );
+    let engine = Engine::new(
+        model.clone(),
+        Arc::new(SyncPanicCapability),
+        store.clone(),
+        EngineConfig::default(),
+    );
+    let mut agent = test_agent();
+    agent.capability_grants = vec!["test".to_owned()];
+
+    let error = engine
+        .run(test_command(), agent, CancellationToken::new())
+        .await
+        .expect_err("sync panic in execute() must fail the run");
+    assert!(matches!(
+        error,
+        EngineError::CapabilityTask(ref message)
+            if message.contains("synchronous panic before future creation")
+    ));
+    let transcript = store
+        .load_transcript(model.requests()[0].run_id)
+        .await
+        .expect("failed transcript must load");
+    assert_eq!(transcript.run.status, RunStatus::Failed);
+}
+
 fn test_call(call_id: &str) -> CapabilityCall {
     CapabilityCall {
         call_id: call_id.to_owned(),

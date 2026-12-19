@@ -1,34 +1,58 @@
-use std::{collections::HashMap, num::NonZeroU64};
+use std::collections::HashMap;
 
-use renoa_agent::{AssistantContent, Message, ModelRequest, ToolSpec};
+use renoa_agent::{AssistantContent, Message, ModelRequest, ToolResult, ToolSpec};
 
 use super::{
     CompactionCheckpoint, CompactionLimits, CompactionPlan, CompactionPlanningError, ContextSizer,
-    byte_budget::request_visible_json_bytes, format::summary_request,
+    byte_budget::request_visible_json_bytes, format::SummaryFormatter,
 };
 use crate::{ContextEntry, ContextInput, ContextProjector};
 
+#[derive(Clone, Copy)]
+pub(super) struct PlanRequest<'a> {
+    pub(super) checkpoint: Option<CompactionCheckpoint<'a>>,
+    pub(super) system_prompt: &'a str,
+    pub(super) tools: &'a [ToolSpec],
+    pub(super) sizer: &'a dyn ContextSizer,
+    pub(super) projector: Option<&'a dyn ContextProjector>,
+    pub(super) exclude_trailing_tool_group: bool,
+}
+
 pub(super) fn select_plan(
     context: &ContextInput,
-    checkpoint: Option<CompactionCheckpoint<'_>>,
-    system_prompt: &str,
-    tools: &[ToolSpec],
     limits: CompactionLimits,
-    sizer: &dyn ContextSizer,
-    projector: Option<&dyn ContextProjector>,
+    request: PlanRequest<'_>,
 ) -> Result<Option<CompactionPlan>, CompactionPlanningError> {
+    let PlanRequest {
+        checkpoint,
+        system_prompt,
+        tools,
+        sizer,
+        projector,
+        exclude_trailing_tool_group,
+    } = request;
     let all_entries = context.entries().collect::<Vec<_>>();
     let anchor = active_user_anchor(&all_entries, context.active_operation_id())?;
     let entries = entries_after_checkpoint(&all_entries, checkpoint)?;
-    let cuts = safe_cut_indices(entries, context.active_operation_id())?;
+    let mut cuts = safe_cut_indices(entries, context.active_operation_id())?;
+    if exclude_trailing_tool_group
+        && entries
+            .last()
+            .is_some_and(|last| matches!(last.message(), Message::Tool { .. }))
+    {
+        cuts.retain(|&index| index + 1 < entries.len());
+    }
     let byte_budget = limits.request_byte_budget();
-    let Some((last_fitting, last_request)) = last_fitting_summary(
+    let mut formatter = SummaryFormatter::new(
+        checkpoint.map(CompactionCheckpoint::summary),
         entries,
-        checkpoint,
+        limits.max_summary_tokens(),
+    );
+    let Some((last_fitting, last_request)) = last_fitting_summary(
+        &mut formatter,
         &cuts,
         limits.dispatch_limit_tokens().get(),
         byte_budget.map(|budget| budget.dispatch_limit_bytes().get()),
-        limits.max_summary_tokens(),
         sizer,
     )?
     else {
@@ -49,12 +73,7 @@ pub(super) fn select_plan(
     let summary_request = if selected == last_fitting {
         last_request
     } else {
-        summary_at(
-            entries,
-            checkpoint,
-            cuts[selected],
-            limits.max_summary_tokens(),
-        )?
+        formatter.request_through(cuts[selected])?
     };
     CompactionPlan::new(summary_request, entries[cuts[selected]].sequence()).map(Some)
 }
@@ -70,13 +89,16 @@ pub(super) fn select_explicit_plan(
     let entries = entries_after_checkpoint(&all_entries, checkpoint)?;
     let cuts = safe_cut_indices(entries, context.active_operation_id())?;
     let byte_budget = limits.request_byte_budget();
-    let Some((selected, summary_request)) = last_fitting_summary(
+    let mut formatter = SummaryFormatter::new(
+        checkpoint.map(CompactionCheckpoint::summary),
         entries,
-        checkpoint,
+        limits.max_summary_tokens(),
+    );
+    let Some((selected, summary_request)) = last_fitting_summary(
+        &mut formatter,
         &cuts,
         limits.dispatch_limit_tokens().get(),
         byte_budget.map(|budget| budget.dispatch_limit_bytes().get()),
-        limits.max_summary_tokens(),
         sizer,
     )?
     else {
@@ -85,18 +107,32 @@ pub(super) fn select_explicit_plan(
     CompactionPlan::new(summary_request, entries[cuts[selected]].sequence()).map(Some)
 }
 
-pub(super) fn validate_boundary(
+pub(super) fn safe_cut_sequences(
     context: &ContextInput,
-    covered_through_sequence: u64,
-) -> Result<(), CompactionPlanningError> {
+) -> Result<Vec<u64>, CompactionPlanningError> {
     let all_entries = context.entries().collect::<Vec<_>>();
     active_user_anchor(&all_entries, context.active_operation_id())?;
     let entries = entries_after_checkpoint(&all_entries, context.active_checkpoint())?;
     let cuts = safe_cut_indices(entries, context.active_operation_id())?;
-    if cuts
-        .iter()
-        .any(|index| entries[*index].sequence() == covered_through_sequence)
-    {
+    Ok(cuts
+        .into_iter()
+        .map(|index| entries[index].sequence())
+        .collect())
+}
+
+pub(super) fn validate_boundary(
+    context: &ContextInput,
+    covered_through_sequence: u64,
+) -> Result<(), CompactionPlanningError> {
+    let cuts = safe_cut_sequences(context)?;
+    validate_cut_membership(&cuts, covered_through_sequence)
+}
+
+pub(super) fn validate_cut_membership(
+    cuts: &[u64],
+    covered_through_sequence: u64,
+) -> Result<(), CompactionPlanningError> {
+    if cuts.contains(&covered_through_sequence) {
         Ok(())
     } else {
         Err(CompactionPlanningError::InvalidPlan(
@@ -177,12 +213,10 @@ fn entries_after_checkpoint<'a>(
 }
 
 fn last_fitting_summary(
-    entries: &[ContextEntry<'_>],
-    checkpoint: Option<CompactionCheckpoint<'_>>,
+    formatter: &mut SummaryFormatter<'_>,
     cuts: &[usize],
     dispatch_limit_tokens: u64,
     dispatch_limit_bytes: Option<u64>,
-    max_summary_tokens: NonZeroU64,
     sizer: &dyn ContextSizer,
 ) -> Result<Option<(usize, ModelRequest)>, CompactionPlanningError> {
     let mut first_unknown = 0;
@@ -190,7 +224,7 @@ fn last_fitting_summary(
     let mut best = None;
     while first_unknown < first_oversized {
         let position = first_unknown + (first_oversized - first_unknown) / 2;
-        let request = summary_at(entries, checkpoint, cuts[position], max_summary_tokens)?;
+        let request = formatter.request_through(cuts[position])?;
         if request_fits(sizer, &request, dispatch_limit_tokens, dispatch_limit_bytes)? {
             best = Some((position, request));
             first_unknown = position + 1;
@@ -210,17 +244,17 @@ fn first_tail_within_budget(
 ) -> Result<Option<usize>, CompactionPlanningError> {
     let mut first_unknown = 0;
     let mut first_fitting = last_fitting + 1;
+    let mut probe = ModelRequest {
+        system_prompt: sizing.request_shape.system_prompt.to_owned(),
+        messages: Vec::new(),
+        tools: sizing.request_shape.tools.to_vec(),
+    };
     while first_unknown < first_fitting {
         let position = first_unknown + (first_fitting - first_unknown) / 2;
-        let mut request = tail_request(entries, anchor, cuts[position], sizing.request_shape);
-        if let Some(projector) = sizing.projector {
-            request.messages = projector
-                .project(request.messages)
-                .map_err(CompactionPlanningError::Projection)?;
-        }
+        probe.messages = tail_messages(entries, anchor, cuts[position], sizing.projector)?;
         if request_fits(
             sizing.sizer,
-            &request,
+            &probe,
             sizing.budget_tokens,
             sizing.budget_bytes,
         )? {
@@ -249,26 +283,13 @@ fn request_fits(
     Ok(bytes <= limit)
 }
 
-fn summary_at(
-    entries: &[ContextEntry<'_>],
-    checkpoint: Option<CompactionCheckpoint<'_>>,
-    cut_index: usize,
-    max_summary_tokens: NonZeroU64,
-) -> Result<ModelRequest, CompactionPlanningError> {
-    summary_request(
-        checkpoint.map(CompactionCheckpoint::summary),
-        &entries[..=cut_index],
-        max_summary_tokens,
-    )
-}
-
 fn safe_cut_indices(
     entries: &[ContextEntry<'_>],
     active_operation_id: renoa_kernel::OperationId,
 ) -> Result<Vec<usize>, CompactionPlanningError> {
     let mut cuts = Vec::new();
     let mut operation = None;
-    let mut pending = HashMap::<String, String>::new();
+    let mut pending = HashMap::<&str, &str>::new();
     for (index, entry) in entries.iter().enumerate() {
         if operation != Some(entry.operation_id()) {
             if !pending.is_empty() {
@@ -294,9 +315,9 @@ fn safe_cut_indices(
     Ok(cuts)
 }
 
-fn update_tool_group(
-    message: &Message,
-    pending: &mut HashMap<String, String>,
+fn update_tool_group<'a>(
+    message: &'a Message,
+    pending: &mut HashMap<&'a str, &'a str>,
 ) -> Result<bool, CompactionPlanningError> {
     match message {
         Message::User { .. } => {
@@ -312,7 +333,9 @@ fn update_tool_group(
             }
             for block in content {
                 if let AssistantContent::ToolCall { call } = block
-                    && pending.insert(call.id.clone(), call.name.clone()).is_some()
+                    && pending
+                        .insert(call.id.as_str(), call.name.as_str())
+                        .is_some()
                 {
                     return invalid_history("assistant tool-call identifiers are duplicated");
                 }
@@ -320,7 +343,7 @@ fn update_tool_group(
         }
         Message::Tool { result } => {
             let expected = pending
-                .remove(&result.call_id)
+                .remove(result.call_id.as_str())
                 .ok_or_else(|| invalid_history_error("tool result has no pending call"))?;
             if expected != result.name {
                 return invalid_history("tool result name does not match its call");
@@ -331,26 +354,52 @@ fn update_tool_group(
     Ok(false)
 }
 
-fn tail_request(
+fn tail_messages(
     entries: &[ContextEntry<'_>],
     anchor: ContextEntry<'_>,
     cut_index: usize,
-    request_shape: TailRequestShape<'_>,
-) -> ModelRequest {
+    projector: Option<&dyn ContextProjector>,
+) -> Result<Vec<Message>, CompactionPlanningError> {
     let covered = entries[cut_index].sequence();
-    let mut messages = Vec::new();
-    if anchor.sequence() <= covered {
-        messages.push(anchor.message().clone());
+    let tail_slice = &entries[cut_index + 1..];
+    let include_anchor = anchor.sequence() <= covered;
+    let capacity = tail_slice.len().saturating_add(usize::from(include_anchor));
+    let mut messages = Vec::with_capacity(capacity);
+    if let Some(projector) = projector {
+        if include_anchor {
+            messages.push(anchor.message().clone());
+        }
+        messages.extend(tail_slice.iter().map(|entry| entry.message().clone()));
+        let projected = projector
+            .project(messages)
+            .map_err(CompactionPlanningError::Projection)?;
+        Ok(crate::context::model_visible_messages(projected))
+    } else {
+        if include_anchor {
+            messages.push(clone_model_visible(anchor.message()));
+        }
+        messages.extend(
+            tail_slice
+                .iter()
+                .map(|entry| clone_model_visible(entry.message())),
+        );
+        Ok(messages)
     }
-    messages.extend(
-        entries[cut_index + 1..]
-            .iter()
-            .map(|entry| entry.message().clone()),
-    );
-    ModelRequest {
-        system_prompt: request_shape.system_prompt.to_owned(),
-        messages: crate::context::model_visible_messages(messages),
-        tools: request_shape.tools.to_vec(),
+}
+
+fn clone_model_visible(message: &Message) -> Message {
+    match message {
+        Message::Tool { result } if result.details.is_some() => Message::Tool {
+            result: ToolResult {
+                call_id: result.call_id.clone(),
+                name: result.name.clone(),
+                content: result.content.clone(),
+                details: None,
+                is_error: result.is_error,
+                closing: result.closing.clone(),
+            },
+        },
+        other => other.clone(),
     }
 }
 

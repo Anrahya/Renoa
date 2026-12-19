@@ -308,7 +308,7 @@ an interrupted runtime under a different configuration.
 - Earlier pre-release session manifests used storage versions 1 and 2. This
   adapter rejects them explicitly instead of guessing at an execution or trace
   migration.
-- Agent-loop revision 18 and checkpoint schema 5 are forward-only for unfinished
+- Agent-loop revision 19 and checkpoint schema 6 are forward-only for unfinished
   operations. An operation frozen at an earlier revision needs its original
   runtime to finish; the current Host does not migrate frozen manifests. An
   older binary also cannot decode the new compact control command.

@@ -521,3 +521,130 @@ impl ContextSizer for CountingSizer {
         }
     }
 }
+
+#[test]
+fn summary_formatter_matches_unmemoized_summary_request_byte_for_byte() {
+    let first = OperationId::new();
+    let second = OperationId::new();
+    let active = OperationId::new();
+    let input = context(
+        active,
+        vec![
+            (first, Message::user_text("first question")),
+            (
+                first,
+                assistant(
+                    vec![AssistantContent::tool_call(tool_call("c1", "read"))],
+                    StopReason::ToolUse,
+                ),
+            ),
+            (first, tool_result("c1", "read", "x".repeat(20_000))),
+            (first, assistant_text("first answer")),
+            (second, Message::user_text("second question")),
+            (second, assistant_text("second answer")),
+            (active, Message::user_text("active")),
+        ],
+    );
+    let entries = input.entries().collect::<Vec<_>>();
+    let max_summary = NonZeroU64::new(1_000).expect("nz");
+    let mut formatter =
+        super::format::SummaryFormatter::new(Some("prev summary"), &entries, max_summary);
+    // Probe out-of-order just like binary search, then compare every prefix byte-for-byte.
+    for cut in [3usize, 5, 1, 5, 3, 0, 6] {
+        let memoized = formatter.request_through(cut).expect("memoized");
+        let direct =
+            super::format::summary_request(Some("prev summary"), &entries[..=cut], max_summary)
+                .expect("direct");
+        assert_eq!(memoized, direct, "mismatch at cut {cut}");
+    }
+}
+
+#[test]
+fn projector_inspects_tool_details_before_tail_sizing_strips_them() {
+    struct DetailsAwareProjector;
+    impl crate::ContextProjector for DetailsAwareProjector {
+        fn project(
+            &self,
+            mut messages: Vec<Message>,
+        ) -> Result<Vec<Message>, crate::ContextStrategyError> {
+            for message in &mut messages {
+                if let Message::Tool { result } = message
+                    && result
+                        .details
+                        .as_ref()
+                        .and_then(|value| value.get("collapse"))
+                        == Some(&serde_json::json!(true))
+                {
+                    result.content = vec![ContentBlock::text("collapsed")];
+                }
+            }
+            Ok(messages)
+        }
+    }
+
+    struct VisibleLengthSizer;
+    impl ContextSizer for VisibleLengthSizer {
+        fn estimate_input_tokens(&self, request: &ModelRequest) -> u64 {
+            if request.system_prompt != "system" {
+                return 5;
+            }
+            for message in &request.messages {
+                if let Message::Tool { result } = message {
+                    assert!(
+                        result.details.is_none(),
+                        "sizer must only see model-visible messages without ToolResult::details"
+                    );
+                }
+            }
+            let bytes = serde_json::to_vec(request).map_or(0, |v| v.len() as u64);
+            (bytes / 4).max(1)
+        }
+    }
+
+    let prior = OperationId::new();
+    let active = OperationId::new();
+    let limits = CompactionLimits::new(
+        NonZeroU64::new(5_000).expect("nz"),
+        500,
+        NonZeroU64::new(1_000).expect("nz"),
+        NonZeroU64::new(200).expect("nz"),
+    )
+    .expect("limits");
+    let planner = CompactionPlanner::new(limits);
+    let input = context(
+        active,
+        vec![
+            (prior, Message::user_text("old turn")),
+            (prior, assistant_text("old answer")),
+            (active, Message::user_text("current")),
+            (
+                active,
+                assistant(
+                    vec![AssistantContent::tool_call(tool_call("c1", "skill_load"))],
+                    StopReason::ToolUse,
+                ),
+            ),
+            (
+                active,
+                Message::Tool {
+                    result: ToolResult {
+                        call_id: "c1".to_owned(),
+                        name: "skill_load".to_owned(),
+                        content: vec![ContentBlock::text("B".repeat(8_000))],
+                        details: Some(serde_json::json!({ "collapse": true })),
+                        is_error: false,
+                        closing: None,
+                    },
+                },
+            ),
+        ],
+    );
+    let plan = planner
+        .plan_projected(&input, &VisibleLengthSizer, &DetailsAwareProjector, false)
+        .expect("plan")
+        .expect("plan exists");
+    // Because the projector saw `details.collapse == true` and collapsed the 8 KB body to
+    // "collapsed", the active tool result fits within tail_budget (800 tokens), so cut stops
+    // at the prior turn (seq 1) instead of summarizing the active tool result (seq 4)!
+    assert_eq!(plan.covered_through_sequence(), 1);
+}

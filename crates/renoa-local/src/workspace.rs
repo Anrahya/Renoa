@@ -5,7 +5,7 @@ use std::{
 };
 
 use renoa_agent::{Tool, ToolError};
-use renoa_agent_loop::AgentToolBinding;
+use renoa_agent_loop::{AgentToolBinding, ToolConcurrency};
 use renoa_kernel::EffectRecovery;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -80,14 +80,16 @@ impl LocalWorkspace {
                 selected.is_none_or(|names| names.contains(&binding.tool.spec().name))
             })
             .map(|binding| {
-                AgentToolBinding::new(
-                    binding.id,
-                    binding.tool,
-                    match binding.recovery {
-                        LocalRecovery::SafeToReplay => EffectRecovery::SafeToReplay,
-                        LocalRecovery::NeverReplay => EffectRecovery::NeverReplay,
-                    },
-                )
+                let (recovery, concurrency) = match binding.recovery {
+                    LocalRecovery::SafeToReplay => {
+                        (EffectRecovery::SafeToReplay, ToolConcurrency::ParallelSafe)
+                    }
+                    LocalRecovery::NeverReplay => {
+                        (EffectRecovery::NeverReplay, ToolConcurrency::Exclusive)
+                    }
+                };
+                AgentToolBinding::new(binding.id, binding.tool, recovery)
+                    .with_concurrency(concurrency)
             })
             .collect()
     }
@@ -351,6 +353,38 @@ mod tests {
             .expect("stream_sha256");
             assert_eq!(read, len as u64, "byte count for len={len}");
             assert_eq!(digest, hex_sha256(&payload), "digest for len={len}");
+        }
+    }
+
+    #[test]
+    fn read_only_workspace_tools_are_parallel_safe_and_mutating_tools_are_exclusive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = LocalWorkspace::open(dir.path()).expect("open workspace");
+        let bindings = workspace.kernel_tool_bindings();
+        let by_name: std::collections::BTreeMap<&str, ToolConcurrency> = bindings
+            .iter()
+            .map(|binding| (binding.tool_name(), binding.concurrency()))
+            .collect();
+        for parallel in [
+            "read_file",
+            "grep",
+            "find",
+            "git_changes",
+            "git_diff",
+            "git_show",
+        ] {
+            assert_eq!(
+                by_name.get(parallel),
+                Some(&ToolConcurrency::ParallelSafe),
+                "{parallel} should be ParallelSafe"
+            );
+        }
+        for exclusive in ["edit_file", "write_file", "bash"] {
+            assert_eq!(
+                by_name.get(exclusive),
+                Some(&ToolConcurrency::Exclusive),
+                "{exclusive} must remain Exclusive"
+            );
         }
     }
 }
