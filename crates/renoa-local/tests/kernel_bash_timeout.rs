@@ -15,8 +15,7 @@ use renoa_agent_loop::{
     AgentCommand, AgentLoopConfig, ContextBinding, ModelBinding, build_runtime,
 };
 use renoa_kernel::{
-    AgentId, Command, CommandId, DriveResult, EffectOutcome, EffectRecovery, Kernel,
-    OperationOutcome, SessionId,
+    AgentId, Command, CommandId, DriveResult, EffectRecovery, Kernel, OperationOutcome, SessionId,
 };
 use renoa_local::LocalWorkspace;
 use tempfile::tempdir;
@@ -107,13 +106,23 @@ async fn bash_timeout_stops_the_process_tree_and_reaches_the_model_durably() {
         operation.effect_batches[1].effects[0].recovery,
         EffectRecovery::NeverReplay
     );
-    let Some(EffectOutcome::Success(value)) = &operation.effect_batches[1].effects[0].outcome
-    else {
-        panic!("Bash timeout did not settle as a durable tool result")
-    };
-    let durable_result: ToolResult =
-        serde_json::from_value(value.clone()).expect("decode durable timeout result");
-    assert_timeout_result(&durable_result);
+    assert_eq!(
+        operation.effect_batches[1].effects[0].status,
+        renoa_kernel::EffectStatus::Settled
+    );
+    assert_eq!(operation.effect_batches[1].effects[0].request, None);
+    assert_eq!(operation.effect_batches[1].effects[0].outcome, None);
+    let events = kernel
+        .events_after(session_id, renoa_kernel::EventCursor::START)
+        .expect("read durable events")
+        .events;
+    let durable_tool_message: Message = events
+        .iter()
+        .filter(|event| event.kind == renoa_agent_loop::MESSAGE_EVENT_KIND)
+        .map(|event| serde_json::from_value(event.payload.clone()).expect("decode message"))
+        .find(|message| matches!(message, Message::Tool { .. }))
+        .expect("durable tool result event");
+    assert_timeout_result(tool_result(&durable_tool_message));
 }
 
 fn assert_timeout_result(result: &ToolResult) {

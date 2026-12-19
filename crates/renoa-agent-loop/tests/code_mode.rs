@@ -594,6 +594,122 @@ async fn code_mode_schema_includes_activity_and_strips_it_before_dispatch() {
     );
 }
 
+struct BigSnapshotEvaluator {
+    snapshot: String,
+    kernel: Arc<Kernel>,
+    session: SessionId,
+    checkpoint_bytes: Arc<Mutex<Vec<usize>>>,
+}
+
+impl EffectAdapter for BigSnapshotEvaluator {
+    fn invoke(&self, invocation: EffectInvocation) -> EffectFuture<'_> {
+        let snap = self
+            .kernel
+            .inspect(self.session)
+            .expect("inspect in-flight");
+        let cp = snap.operations[0]
+            .checkpoint
+            .as_ref()
+            .expect("in-flight AwaitingCodeStep checkpoint");
+        let len = serde_json::to_vec(cp.state()).expect("encode cp").len();
+        self.checkpoint_bytes.lock().expect("bytes lock").push(len);
+
+        let snapshot = self.snapshot.clone();
+        Box::pin(async move {
+            let request: CodeStepRequest =
+                serde_json::from_value(invocation.request).expect("step request");
+            let output = match request.step {
+                CodeStep::Start { .. } => CodeStepOutput::Suspended {
+                    snapshot,
+                    calls: vec![renoa_agent_loop::CodePluginCall {
+                        call_id: 1,
+                        reference: "demo.echo".to_owned(),
+                        arguments: json!({"v": 1}),
+                    }],
+                },
+                CodeStep::Resume { .. } => CodeStepOutput::Completed {
+                    result: json!("ok"),
+                    is_error: false,
+                },
+            };
+            EffectOutcome::Success(serde_json::to_value(output).expect("encode output")).into()
+        })
+    }
+}
+
+#[tokio::test]
+async fn awaiting_code_step_checkpoint_stays_compact_with_large_snapshot() {
+    let big_snapshot = "S".repeat(256 * 1024);
+    let checkpoint_bytes = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("kernel.sqlite3");
+    let kernel = Arc::new(Kernel::open(&database).expect("open kernel"));
+    let agent = AgentId::new();
+    let session = SessionId::new();
+    kernel.create_agent(agent).expect("agent");
+    kernel.create_session(session, agent).expect("session");
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                content: vec![AssistantContent::tool_call(code_call("outer-compact"))],
+                stop_reason: StopReason::ToolUse,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+            ModelResponse {
+                content: vec![AssistantContent::text("Done")],
+                stop_reason: StopReason::Stop,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+        ])),
+        requests,
+    });
+    let tool = Arc::new(ConcurrentMcpTool {
+        spec: ToolSpec {
+            name: "tool_execute".to_owned(),
+            description: "Hidden plugin executor".to_owned(),
+            input_schema: json!({"type": "object"}),
+        },
+        barrier: Arc::new(Barrier::new(1)),
+        dispatched,
+    });
+    let rt = runtime(
+        model,
+        tool,
+        Arc::new(BigSnapshotEvaluator {
+            snapshot: big_snapshot,
+            kernel: Arc::clone(&kernel),
+            session,
+            checkpoint_bytes: Arc::clone(&checkpoint_bytes),
+        }),
+    );
+    let command = serde_json::to_value(AgentCommand::text("Run big snapshot.")).expect("command");
+    kernel
+        .submit(session, Command::new(CommandId::new(), command))
+        .expect("submit");
+    assert!(matches!(
+        kernel.drive(session, &rt).await.expect("drive"),
+        DriveResult::Finished {
+            outcome: OperationOutcome::Completed,
+            ..
+        }
+    ));
+
+    let sizes = checkpoint_bytes.lock().expect("bytes lock");
+    assert_eq!(sizes.len(), 2, "Start and Resume code steps both ran");
+    for (idx, &size) in sizes.iter().enumerate() {
+        assert!(
+            size < 1024,
+            "AwaitingCodeStep checkpoint #{idx} must store a digest, not the 256 KiB snapshot (got {size} B)"
+        );
+    }
+}
+
 fn scripted_runtime(
     requests: &Arc<Mutex<Vec<ModelRequest>>>,
     dispatched: &Arc<Mutex<Vec<ToolCall>>>,

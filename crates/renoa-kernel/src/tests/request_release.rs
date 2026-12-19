@@ -25,8 +25,20 @@ fn stored_request_bytes(database: &std::path::Path) -> i64 {
         .expect("sum stored requests")
 }
 
+/// Every stored outcome byte, however it is shaped.
+fn stored_outcome_bytes(database: &std::path::Path) -> i64 {
+    open_connection(database)
+        .expect("open kernel database")
+        .query_row(
+            "SELECT coalesce(sum(length(CAST(outcome_json AS BLOB))), 0) FROM effects",
+            [],
+            |row| row.get(0),
+        )
+        .expect("sum stored outcomes")
+}
+
 #[tokio::test]
-async fn a_finished_operation_keeps_its_outcome_but_no_request() {
+async fn a_finished_operation_releases_its_requests_and_outcomes() {
     let directory = tempdir().expect("temporary directory");
     let database = directory.path().join("kernel.sqlite3");
     let (kernel, session_id) = kernel_with_command(&database);
@@ -65,12 +77,17 @@ async fn a_finished_operation_keeps_its_outcome_but_no_request() {
         0,
         "stored requests do not grow with calls times context"
     );
+    assert_eq!(
+        stored_outcome_bytes(&database),
+        0,
+        "stored outcomes are released once an operation finishes"
+    );
     let snapshot = kernel.inspect(session_id).expect("inspect session");
     for operation in &snapshot.operations {
         let effect = &operation.effect_batches[0].effects[0];
         assert_eq!(effect.binding, "external");
         assert_eq!(effect.status, EffectStatus::Settled);
-        assert!(effect.outcome.is_some());
+        assert_eq!(effect.outcome, None);
         assert_eq!(effect.request, None);
     }
 }
@@ -122,6 +139,7 @@ async fn an_operation_waiting_for_input_releases_its_requests() {
         }
     ));
     assert_eq!(stored_request_bytes(&database), 0);
+    assert_eq!(stored_outcome_bytes(&database), 0);
 }
 
 #[tokio::test]
@@ -151,6 +169,10 @@ async fn a_batch_with_an_unknown_child_keeps_every_request_through_abandonment()
     assert!(
         effects.iter().all(|effect| effect.request.is_some()),
         "an unknown outcome keeps its batch's requests to be examined"
+    );
+    assert!(
+        effects[0].outcome.is_some(),
+        "a settled sibling in an unknown batch keeps its outcome"
     );
     assert_eq!(
         kernel
@@ -189,8 +211,10 @@ async fn schema_three_releases_finished_requests_and_reclaims_their_space() {
         .execute_batch(
             "PRAGMA foreign_keys = OFF;
              DROP TABLE steer_requests;
-             DROP TRIGGER release_finished_effect_requests;
-             DROP VIEW finished_effect_requests;
+             DROP TRIGGER release_finished_effect_payloads;
+             DROP VIEW finished_effect_payloads;
+             DROP INDEX operations_unfinished;
+             DROP INDEX operations_queued;
              ALTER TABLE effects RENAME TO effects_v4;
              CREATE TABLE effects (
                 effect_id TEXT PRIMARY KEY NOT NULL,
@@ -216,7 +240,10 @@ async fn schema_three_releases_finished_requests_and_reclaims_their_space() {
              INSERT INTO effects SELECT effect_id, batch_id, position, binding,
                 binding_revision, recovery,
                 coalesce(request_json, json_object('context', printf('%.*c', 262144, 'x'))),
-                status, dispatch_count, outcome_json
+                status, dispatch_count,
+                CASE WHEN status = 'settled' THEN
+                    coalesce(outcome_json, json_object('status', 'success', 'value', json_object('payload', printf('%.*c', 65536, 'y'))))
+                ELSE outcome_json END
              FROM effects_v4;
              DROP TABLE effects_v4;
              PRAGMA user_version = 3;
@@ -238,6 +265,10 @@ async fn schema_three_releases_finished_requests_and_reclaims_their_space() {
         "a request of an operation finished before the upgrade is released"
     );
     assert_eq!(
+        snapshot.operations[0].effect_batches[0].effects[0].outcome, None,
+        "an outcome of an operation finished before the upgrade is released"
+    );
+    assert_eq!(
         snapshot.operations[1].effect_batches[0].effects[0].request,
         Some(serde_json::json!({"work": "pending"})),
         "an unknown outcome keeps its request"
@@ -253,7 +284,7 @@ async fn schema_three_releases_finished_requests_and_reclaims_their_space() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .expect("read upgraded storage");
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert_eq!(free, 0, "the released space is returned");
     assert!(pages < pages_before, "{pages} pages, {pages_before} before");
 }
@@ -456,7 +487,7 @@ fn a_kernel_without_the_release_fails_to_open() {
     drop(Kernel::open(&database).expect("create kernel"));
     open_connection(&database)
         .expect("open kernel database")
-        .execute_batch("DROP TRIGGER release_finished_effect_requests;")
+        .execute_batch("DROP TRIGGER release_finished_effect_payloads;")
         .expect("drop the release");
     assert!(matches!(
         Kernel::open(&database),

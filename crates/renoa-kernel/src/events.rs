@@ -65,13 +65,14 @@ impl Kernel {
         session_id: SessionId,
         cursor: EventCursor,
     ) -> Result<EventPage, KernelError> {
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
-            .map_err(sqlite_error)?;
-        let page = load_event_page(&transaction, session_id, cursor)?;
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(page)
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+                .map_err(sqlite_error)?;
+            let page = load_event_page(&transaction, session_id, cursor)?;
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(page)
+        })
     }
 }
 

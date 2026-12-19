@@ -1,14 +1,26 @@
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    Checkpoint, Command, EffectBatchId, KernelError, OperationId, OperationOutcome,
-    RuntimeManifest, SessionId,
-    admission::parse_command_id,
+    AgentId, Checkpoint, Command, EffectBatchId, Kernel, KernelError, OperationId,
+    OperationOutcome, RuntimeManifest, SessionId,
+    admission::{parse_agent_id, parse_command_id, parse_operation_id},
     effect_store::parse_effect_batch_id,
     operation_phase::OperationPhase,
     runtime::require_compatible_checkpoint,
     schema::{json_error, sqlite_error},
 };
+
+pub(crate) struct ActiveOperation {
+    pub(crate) agent_id: AgentId,
+    pub(crate) operation_id: OperationId,
+    pub(crate) command: Command,
+    pub(crate) manifest: RuntimeManifest,
+    pub(crate) checkpoint: Option<Checkpoint>,
+    pub(crate) transition_version: i64,
+    pub(crate) phase: OperationPhase,
+    pub(crate) input_effect_batch_id: Option<EffectBatchId>,
+    pub(crate) newly_activated: bool,
+}
 
 pub(crate) struct StoredOperation {
     pub(crate) command: Command,
@@ -118,7 +130,7 @@ pub(crate) fn load_operation(
         .transpose()
 }
 
-fn require_state_version(version: i64) -> Result<(), KernelError> {
+pub(crate) fn require_state_version(version: i64) -> Result<(), KernelError> {
     let supported = crate::schema::OPERATION_STATE_VERSION;
     match version.cmp(&i64::from(supported)) {
         std::cmp::Ordering::Equal => Ok(()),
@@ -130,4 +142,131 @@ fn require_state_version(version: i64) -> Result<(), KernelError> {
             "invalid operation state version {version}"
         ))),
     }
+}
+
+impl Kernel {
+    pub(crate) fn activate(
+        &self,
+        session_id: SessionId,
+        manifest: &RuntimeManifest,
+    ) -> Result<Option<ActiveOperation>, KernelError> {
+        self.database.with_connection(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            let (agent_id, active_id) = transaction
+                .query_row(
+                    "SELECT agent_id, active_operation_id FROM sessions WHERE session_id = ?1",
+                    [session_id.to_string()],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .map_err(sqlite_error)?
+                .ok_or(KernelError::SessionNotFound(session_id))?;
+            let agent_id = parse_agent_id(&agent_id)?;
+            let (operation_id, newly_activated) = if let Some(active_id) = active_id {
+                (parse_operation_id(&active_id)?, false)
+            } else {
+                let queued = transaction
+                    .query_row(
+                        "SELECT operation_id FROM operations
+                         WHERE session_id = ?1 AND phase = 'queued'
+                         ORDER BY position LIMIT 1",
+                        [session_id.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                let Some(queued) = queued else {
+                    transaction.commit().map_err(sqlite_error)?;
+                    return Ok(None);
+                };
+                let operation_id = parse_operation_id(&queued)?;
+                let manifest_json = serde_json::to_string(manifest).map_err(json_error)?;
+                let changed = transaction
+                    .execute(
+                        "UPDATE operations
+                         SET phase = 'need_decision', manifest_json = ?2,
+                             transition_version = transition_version + 1
+                         WHERE operation_id = ?1 AND phase = 'queued'
+                             AND manifest_json IS NULL",
+                        params![operation_id.to_string(), manifest_json],
+                    )
+                    .map_err(sqlite_error)?;
+                if changed != 1 {
+                    return Err(KernelError::Corrupt(
+                        "operation activation compare-and-set failed".to_owned(),
+                    ));
+                }
+                let changed = transaction
+                    .execute(
+                        "UPDATE sessions SET active_operation_id = ?2
+                         WHERE session_id = ?1 AND active_operation_id IS NULL",
+                        params![session_id.to_string(), operation_id.to_string()],
+                    )
+                    .map_err(sqlite_error)?;
+                if changed != 1 {
+                    return Err(KernelError::Corrupt(
+                        "session activation compare-and-set failed".to_owned(),
+                    ));
+                }
+                (operation_id, true)
+            };
+            let mut active = load_active_query(&transaction, agent_id, session_id, operation_id)?;
+            active.newly_activated = newly_activated;
+            transaction.commit().map_err(sqlite_error)?;
+            Ok(Some(active))
+        })
+    }
+
+    pub(crate) fn load_active(
+        &self,
+        session_id: SessionId,
+        operation_id: OperationId,
+    ) -> Result<ActiveOperation, KernelError> {
+        self.database.with_connection(|connection| {
+            let agent_id = connection
+                .query_row(
+                    "SELECT agent_id FROM sessions
+                     WHERE session_id = ?1 AND active_operation_id = ?2",
+                    params![session_id.to_string(), operation_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sqlite_error)?
+                .ok_or_else(|| {
+                    KernelError::Corrupt("active operation pointer changed".to_owned())
+                })?;
+            load_active_query(
+                connection,
+                parse_agent_id(&agent_id)?,
+                session_id,
+                operation_id,
+            )
+        })
+    }
+}
+
+fn load_active_query(
+    connection: &rusqlite::Connection,
+    agent_id: AgentId,
+    session_id: SessionId,
+    operation_id: OperationId,
+) -> Result<ActiveOperation, KernelError> {
+    let stored = load_operation(connection, session_id, operation_id)?
+        .ok_or_else(|| KernelError::Corrupt("active operation is missing".to_owned()))?;
+    let manifest = stored.manifest.ok_or_else(|| {
+        KernelError::Corrupt("active operation has no runtime manifest".to_owned())
+    })?;
+    Ok(ActiveOperation {
+        agent_id,
+        operation_id,
+        command: stored.command,
+        manifest,
+        checkpoint: stored.checkpoint,
+        transition_version: stored.transition_version,
+        phase: stored.phase,
+        input_effect_batch_id: stored.input_effect_batch_id,
+        newly_activated: false,
+    })
 }

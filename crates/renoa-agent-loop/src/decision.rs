@@ -135,7 +135,7 @@ impl AgentLoop {
                 })
             }
             ContextPreparation::Compact { plan, max_attempts } => {
-                self.invoke_compaction(model_turns, plan, max_attempts)
+                self.invoke_compaction(model_turns, &plan, max_attempts)
             }
             ContextPreparation::CapacityExceeded {
                 estimated_input_tokens,
@@ -159,7 +159,7 @@ impl AgentLoop {
             &encode("model request", expected_request)?,
         )?;
         let output = match effect.outcome {
-            EffectOutcome::Success(output) => decode("model effect output", output)?,
+            EffectOutcome::Success(output) => decode("model effect output", &output)?,
             EffectOutcome::Failure { message } => {
                 return Ok(LoopDecision::Fail {
                     checkpoint: checkpoint(LoopPhase::Terminal)?,
@@ -409,7 +409,7 @@ impl AgentLoop {
             &encode("tool request", call)?,
         )?;
         let mut result = match effect.outcome {
-            EffectOutcome::Success(result) => decode::<ToolResult>("tool result", result)?,
+            EffectOutcome::Success(result) => decode::<ToolResult>("tool result", &result)?,
             EffectOutcome::Failure { message } => {
                 return Self::fail_tool(&pending, message);
             }
@@ -477,9 +477,9 @@ fn encode<T: serde::Serialize>(
 
 fn decode<T: serde::de::DeserializeOwned>(
     description: &str,
-    value: serde_json::Value,
+    value: &serde_json::Value,
 ) -> Result<T, LoopError> {
-    serde_json::from_value(value)
+    T::deserialize(value)
         .map_err(|error| LoopError::new(format!("{description} is invalid: {error}")))
 }
 

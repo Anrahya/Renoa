@@ -1,14 +1,17 @@
-use renoa_agent::{Message, ToolCall, ToolResult};
+use renoa_agent::{Message, ModelRequest, ToolCall, ToolResult};
 use renoa_kernel::{
     CancellationInput, CancellationTransition, EffectBatchFacts, EffectFact, EffectOutcome,
     LoopDecision, LoopError, LoopInput, LoopPlugin, UnknownEffectAbandonment, UnknownEffectInput,
 };
 
-use super::effect_input::require_effect_request_identity;
+use super::effect_input::{
+    require_effect_request_digest_identity, require_effect_request_identity,
+};
 use super::{
     AgentLoop, COMPACTION_EFFECT_BINDING, LoopPhase, MODEL_EFFECT_BINDING, checkpoint, decode,
     encode, unavailable_result,
 };
+use crate::CompactionPlan;
 use crate::format::{decode_checkpoint, message_events};
 use crate::pending_tools::PendingToolCalls;
 
@@ -24,15 +27,38 @@ impl LoopPlugin for AgentLoop {
             LoopPhase::AwaitingModel { model_turns } => self.settle_model(model_turns, input),
             LoopPhase::AwaitingCompaction {
                 model_turns,
-                plan,
+                covered_through_sequence,
+                request_digest,
                 max_attempts,
                 attempt,
-            } => self.settle_compaction(model_turns, plan, max_attempts, attempt, input),
+                prior_usage,
+            } => self.settle_compaction(
+                model_turns,
+                super::compaction::CompactionState {
+                    covered_through_sequence,
+                    request_digest: &request_digest,
+                    max_attempts,
+                    attempt,
+                    prior_usage,
+                },
+                input,
+            ),
             LoopPhase::AwaitingExplicitCompaction {
-                plan,
+                covered_through_sequence,
+                request_digest,
                 max_attempts,
                 attempt,
-            } => self.settle_explicit_compaction(plan, max_attempts, attempt, input),
+                prior_usage,
+            } => self.settle_explicit_compaction(
+                super::compaction::CompactionState {
+                    covered_through_sequence,
+                    request_digest: &request_digest,
+                    max_attempts,
+                    attempt,
+                    prior_usage,
+                },
+                input,
+            ),
             LoopPhase::NeedTool {
                 model_turns,
                 pending,
@@ -45,8 +71,14 @@ impl LoopPlugin for AgentLoop {
                 model_turns,
                 pending,
                 run,
-                request,
-            } => self.settle_code_step(model_turns, pending, run, &request, input.effect_batch),
+                request_digest,
+            } => self.settle_code_step(
+                model_turns,
+                pending,
+                run,
+                &request_digest,
+                input.effect_batch,
+            ),
             LoopPhase::AwaitingCodeCalls {
                 model_turns,
                 pending,
@@ -68,14 +100,25 @@ impl LoopPlugin for AgentLoop {
         self.validate_code_phase(&phase, input.operation_id)?;
         match phase {
             LoopPhase::AwaitingModel { .. } => self.abandon_unknown_model(&input),
-            LoopPhase::AwaitingCompaction { plan, .. }
-            | LoopPhase::AwaitingExplicitCompaction { plan, .. } => {
-                Self::abandon_unknown_compaction(&plan, &input)
+            LoopPhase::AwaitingCompaction {
+                covered_through_sequence,
+                request_digest,
+                ..
+            }
+            | LoopPhase::AwaitingExplicitCompaction {
+                covered_through_sequence,
+                request_digest,
+                ..
+            } => {
+                Self::abandon_unknown_compaction(covered_through_sequence, &request_digest, &input)
             }
             LoopPhase::AwaitingTool { pending, .. } => self.abandon_unknown_tool(&pending, &input),
             LoopPhase::AwaitingCodeStep {
-                pending, request, ..
-            } => self.abandon_unknown_code_step(&pending, &request, &input),
+                pending,
+                run,
+                request_digest,
+                ..
+            } => self.abandon_unknown_code_step(&pending, &run, &request_digest, &input),
             LoopPhase::AwaitingCodeCalls {
                 pending,
                 run,
@@ -104,15 +147,24 @@ impl LoopPlugin for AgentLoop {
                 cancelled(Vec::new())
             }
             LoopPhase::AwaitingModel { .. } => self.cancel_model(&input),
-            LoopPhase::AwaitingCompaction { plan, .. }
-            | LoopPhase::AwaitingExplicitCompaction { plan, .. } => {
-                Self::cancel_compaction(&plan, &input)
+            LoopPhase::AwaitingCompaction {
+                covered_through_sequence,
+                request_digest,
+                ..
             }
+            | LoopPhase::AwaitingExplicitCompaction {
+                covered_through_sequence,
+                request_digest,
+                ..
+            } => Self::cancel_compaction(covered_through_sequence, &request_digest, &input),
             LoopPhase::NeedTool { pending, .. } => Self::cancel_planned_tools(&pending, &input),
             LoopPhase::AwaitingTool { pending, .. } => self.cancel_current_tool(&pending, &input),
             LoopPhase::AwaitingCodeStep {
-                pending, request, ..
-            } => self.cancel_code_step(&pending, &request, &input),
+                pending,
+                run,
+                request_digest,
+                ..
+            } => self.cancel_code_step(&pending, &run, &request_digest, &input),
             LoopPhase::AwaitingCodeCalls {
                 pending,
                 run,
@@ -144,14 +196,18 @@ impl AgentLoop {
     }
 
     fn abandon_unknown_compaction(
-        plan: &crate::CompactionPlan,
+        covered_through_sequence: u64,
+        request_digest: &str,
         input: &UnknownEffectInput,
     ) -> Result<UnknownEffectAbandonment, LoopError> {
-        require_unknown_effect_identity(
+        let actual_request = require_unknown_effect_digest_identity(
             &input.effect_batch,
             COMPACTION_EFFECT_BINDING,
-            &encode("compaction request", plan.summary_request())?,
+            request_digest,
         )?;
+        let summary_request: ModelRequest = decode("compaction request", actual_request)?;
+        CompactionPlan::new(summary_request, covered_through_sequence)
+            .map_err(|error| LoopError::new(format!("compaction request is invalid: {error}")))?;
         Ok(UnknownEffectAbandonment {
             checkpoint: checkpoint(LoopPhase::Terminal)?,
             events: Vec::new(),
@@ -200,17 +256,21 @@ impl AgentLoop {
     }
 
     fn cancel_compaction(
-        plan: &crate::CompactionPlan,
+        covered_through_sequence: u64,
+        request_digest: &str,
         input: &CancellationInput,
     ) -> Result<CancellationTransition, LoopError> {
         let effect_batch = input.effect_batch.as_ref().ok_or_else(|| {
             LoopError::new("an awaiting compaction checkpoint has no cancellation effect batch")
         })?;
-        require_cancellation_effect_identity(
+        let (_fact, actual_request) = require_cancellation_effect_digest_identity(
             effect_batch,
             COMPACTION_EFFECT_BINDING,
-            &encode("compaction request", plan.summary_request())?,
+            request_digest,
         )?;
+        let summary_request: ModelRequest = decode("compaction request", actual_request)?;
+        CompactionPlan::new(summary_request, covered_through_sequence)
+            .map_err(|error| LoopError::new(format!("compaction request is invalid: {error}")))?;
         cancelled(Vec::new())
     }
 
@@ -277,7 +337,7 @@ impl AgentLoop {
 fn settled_tool_result(call: &ToolCall, outcome: &EffectOutcome) -> Result<ToolResult, LoopError> {
     match outcome {
         EffectOutcome::Success(value) => {
-            let mut result = decode::<ToolResult>("tool result", value.clone())?;
+            let mut result = decode::<ToolResult>("tool result", value)?;
             if result.call_id != call.id || result.name != call.name {
                 return Err(LoopError::new(
                     "tool result identity differs from its persisted request",
@@ -325,22 +385,68 @@ pub(super) fn require_unknown_effect_identity(
     )
 }
 
+pub(super) fn require_unknown_effect_digest_identity<'a>(
+    batch: &'a EffectBatchFacts,
+    binding: &str,
+    expected_digest: &str,
+) -> Result<&'a serde_json::Value, LoopError> {
+    let effect = require_single_effect_fact(batch, "unknown")?;
+    let EffectFact::OutcomeUnknown(effect) = effect else {
+        return Err(LoopError::new(
+            "unknown effect batch contains a child that is not unknown",
+        ));
+    };
+    require_effect_request_digest_identity(
+        "unknown",
+        &effect.binding,
+        &effect.request,
+        binding,
+        expected_digest,
+    )?;
+    Ok(&effect.request)
+}
+
 pub(super) fn require_cancellation_effect_identity<'a>(
     batch: &'a EffectBatchFacts,
     binding: &str,
     request: &serde_json::Value,
 ) -> Result<&'a EffectFact, LoopError> {
     let effect = require_single_effect_fact(batch, "cancellation")?;
-    let (kind, actual_binding, actual_request) = match effect {
-        EffectFact::NotDispatched(effect) => {
-            ("not-dispatched", effect.binding.as_str(), &effect.request)
-        }
-        EffectFact::Settled(effect) => ("settled", effect.binding.as_str(), &effect.request),
-        EffectFact::OutcomeUnknown(effect) => ("unknown", effect.binding.as_str(), &effect.request),
-        _ => return Err(LoopError::new("cancellation effect version is unsupported")),
-    };
+    let (kind, actual_binding, actual_request) = extract_effect_fact(effect)?;
     require_effect_request_identity(kind, actual_binding, actual_request, binding, request)?;
     Ok(effect)
+}
+
+pub(super) fn require_cancellation_effect_digest_identity<'a>(
+    batch: &'a EffectBatchFacts,
+    binding: &str,
+    expected_digest: &str,
+) -> Result<(&'a EffectFact, &'a serde_json::Value), LoopError> {
+    let effect = require_single_effect_fact(batch, "cancellation")?;
+    let (kind, actual_binding, actual_request) = extract_effect_fact(effect)?;
+    require_effect_request_digest_identity(
+        kind,
+        actual_binding,
+        actual_request,
+        binding,
+        expected_digest,
+    )?;
+    Ok((effect, actual_request))
+}
+
+fn extract_effect_fact(
+    effect: &EffectFact,
+) -> Result<(&'static str, &str, &serde_json::Value), LoopError> {
+    match effect {
+        EffectFact::NotDispatched(effect) => {
+            Ok(("not-dispatched", effect.binding.as_str(), &effect.request))
+        }
+        EffectFact::Settled(effect) => Ok(("settled", effect.binding.as_str(), &effect.request)),
+        EffectFact::OutcomeUnknown(effect) => {
+            Ok(("unknown", effect.binding.as_str(), &effect.request))
+        }
+        _ => Err(LoopError::new("cancellation effect version is unsupported")),
+    }
 }
 
 fn require_single_effect_fact<'a>(

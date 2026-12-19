@@ -13,7 +13,8 @@ use crate::{
 
 /// The oldest schema whose sessions and operations tables match the current
 /// ones. Observation reads nothing else and never migrates, so a session not
-/// opened since schema 4 released requests is still observed.
+/// opened since schema 4 released requests or schema 6 added partial indexes
+/// and released outcomes is still observed.
 const OBSERVED_SINCE: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,8 +46,11 @@ pub fn observe_session(
     path: &Path,
     session_id: SessionId,
 ) -> Result<SessionObservation, KernelError> {
-    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(sqlite_error)?;
+    let mut db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_error)?;
     db.busy_timeout(Duration::from_secs(5))
         .map_err(sqlite_error)?;
     let tx = db.transaction().map_err(sqlite_error)?;
@@ -73,12 +77,12 @@ pub fn observe_session(
     let active_operation = active
         .as_deref()
         .map(|id| {
-            operation(&tx, session_id, Some(id))?.ok_or_else(|| {
+            operation_by_id(&tx, session_id, id)?.ok_or_else(|| {
                 KernelError::Corrupt("active operation does not belong to its session".to_owned())
             })
         })
         .transpose()?;
-    let latest_operation = operation(&tx, session_id, None)?;
+    let latest_operation = latest_operation(&tx, session_id)?;
     let snapshot = SessionObservation {
         agent_id: parse_agent_id(&agent)?,
         event_count: from_sql_integer(event_count, "event count")?,
@@ -90,37 +94,66 @@ pub fn observe_session(
     Ok(snapshot)
 }
 
-fn operation(
+fn operation_by_id(
     db: &Connection,
     session: SessionId,
-    id: Option<&str>,
+    id: &str,
 ) -> Result<Option<OperationObservation>, KernelError> {
-    let mut query = db
-        .prepare(
-            "SELECT operation_id, command_id, position, phase, state_version FROM operations
-         WHERE session_id=?1 AND (?2 IS NULL OR operation_id=?2) ORDER BY position DESC LIMIT 1",
-        )
-        .map_err(sqlite_error)?;
-    let mut rows = query
-        .query(rusqlite::params![session.to_string(), id])
-        .map_err(sqlite_error)?;
-    let Some(row) = rows.next().map_err(sqlite_error)? else {
-        return Ok(None);
-    };
-    let version: u32 = row.get(4).map_err(sqlite_error)?;
+    db.query_row(
+        "SELECT operation_id, command_id, position, phase, state_version FROM operations
+         WHERE session_id = ?1 AND operation_id = ?2",
+        rusqlite::params![session.to_string(), id],
+        read_operation_row,
+    )
+    .optional()
+    .map_err(sqlite_error)?
+    .map(decode_operation_row)
+    .transpose()
+}
+
+fn latest_operation(
+    db: &Connection,
+    session: SessionId,
+) -> Result<Option<OperationObservation>, KernelError> {
+    db.query_row(
+        "SELECT operation_id, command_id, position, phase, state_version FROM operations
+         WHERE session_id = ?1 ORDER BY position DESC LIMIT 1",
+        [session.to_string()],
+        read_operation_row,
+    )
+    .optional()
+    .map_err(sqlite_error)?
+    .map(decode_operation_row)
+    .transpose()
+}
+
+fn read_operation_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, String, i64, String, u32)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn decode_operation_row(
+    (operation_id, command_id, position, phase, version): (String, String, i64, String, u32),
+) -> Result<OperationObservation, KernelError> {
     if version != OPERATION_STATE_VERSION {
         return Err(KernelError::UnsupportedStateVersion {
             found: version,
             supported: OPERATION_STATE_VERSION,
         });
     }
-    Ok(Some(OperationObservation {
-        operation_id: parse_operation_id(&row.get::<_, String>(0).map_err(sqlite_error)?)?,
-        command_id: parse_command_id(&row.get::<_, String>(1).map_err(sqlite_error)?)?,
-        position: from_sql_integer(row.get(2).map_err(sqlite_error)?, "operation position")?,
-        status: OperationPhase::from_database(&row.get::<_, String>(3).map_err(sqlite_error)?)?
-            .status(),
-    }))
+    Ok(OperationObservation {
+        operation_id: parse_operation_id(&operation_id)?,
+        command_id: parse_command_id(&command_id)?,
+        position: from_sql_integer(position, "operation position")?,
+        status: OperationPhase::from_database(&phase)?.status(),
+    })
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use renoa_agent::{ContentBlock, Message, TokenUsage};
 use renoa_agent_loop::{AgentCommand, COMPACTION_RESULT_EVENT_KIND, MESSAGE_EVENT_KIND};
 use renoa_kernel::{
     CancellationId, Command, CommandId, DriveResult, EventCursor, KernelError, OperationId,
-    OperationOutcome, OperationSnapshot, Runtime,
+    OperationOutcome, Runtime,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -21,21 +21,21 @@ impl LocalSession {
         command_id: CommandId,
         content: &[ContentBlock],
     ) -> Result<Option<LocalTurnOutcome>, LocalSessionError> {
-        let snapshot = self.kernel.inspect(self.session_id)?;
-        let Some(operation) = snapshot
-            .operations
-            .iter()
-            .find(|operation| operation.command_id == command_id)
+        let Some(operation) = self
+            .kernel
+            .operation_by_command(self.session_id, command_id)?
         else {
             return Ok(None);
         };
-        let stored = decode_command(operation)?;
+        let stored = decode_command(operation.operation_id, &operation.command)?;
         if stored.prompt_content() != Some(content) {
-            return Err(command_conflict(operation));
+            return Err(command_conflict(
+                operation.command_id,
+                operation.operation_id,
+            ));
         }
         operation
             .outcome
-            .clone()
             .map(|outcome| self.project_outcome(operation.operation_id, outcome))
             .transpose()
     }
@@ -49,20 +49,23 @@ impl LocalSession {
         &self,
         command_id: CommandId,
     ) -> Result<Option<LocalTurnOutcome>, LocalSessionError> {
-        let snapshot = self.kernel.inspect(self.session_id)?;
-        let Some(operation) = snapshot
-            .operations
-            .iter()
-            .find(|operation| operation.command_id == command_id)
+        let Some(operation) = self
+            .kernel
+            .operation_by_command(self.session_id, command_id)?
         else {
             return Ok(None);
         };
-        if decode_command(operation)?.prompt_content().is_some() {
-            return Err(command_conflict(operation));
+        if decode_command(operation.operation_id, &operation.command)?
+            .prompt_content()
+            .is_some()
+        {
+            return Err(command_conflict(
+                operation.command_id,
+                operation.operation_id,
+            ));
         }
         operation
             .outcome
-            .clone()
             .map(|outcome| self.project_outcome(operation.operation_id, outcome))
             .transpose()
     }
@@ -73,20 +76,21 @@ impl LocalSession {
         content: Option<&[ContentBlock]>,
         cancellation_id: CancellationId,
     ) -> Result<Option<LocalTurnOutcome>, LocalSessionError> {
-        let snapshot = self.kernel.inspect(self.session_id)?;
-        let Some(operation) = snapshot
-            .operations
-            .iter()
-            .find(|operation| operation.command_id == command_id)
+        let Some(operation) = self
+            .kernel
+            .operation_by_command(self.session_id, command_id)?
         else {
             // No kernel terminal fact is invented. The admitting surface keeps
             // its cancellation and result durably so this request cannot restart.
             return Ok(Some(LocalTurnOutcome::Cancelled));
         };
-        if decode_command(operation)?.prompt_content() != content {
-            return Err(command_conflict(operation));
+        if decode_command(operation.operation_id, &operation.command)?.prompt_content() != content {
+            return Err(command_conflict(
+                operation.command_id,
+                operation.operation_id,
+            ));
         }
-        if let Some(outcome) = operation.outcome.clone() {
+        if let Some(outcome) = operation.outcome {
             return self
                 .project_outcome(operation.operation_id, outcome)
                 .map(Some);
@@ -161,10 +165,8 @@ impl LocalSession {
         if cancellation.is_cancelled()
             && !self
                 .kernel
-                .inspect(self.session_id)?
-                .operations
-                .iter()
-                .any(|operation| operation.command_id == command_id)
+                .command_standing(self.session_id, command_id)?
+                .admitted
         {
             return Ok(LocalTurnOutcome::Cancelled);
         }
@@ -262,23 +264,33 @@ impl LocalSession {
         command_id: CommandId,
         content: &[ContentBlock],
     ) -> Result<PromptAdmission, LocalSessionError> {
-        let snapshot = self.kernel.inspect(self.session_id)?;
-        if let Some(operation) = snapshot
-            .operations
-            .iter()
-            .find(|operation| operation.command_id == command_id)
+        if let Some(operation) = self
+            .kernel
+            .operation_by_command(self.session_id, command_id)?
         {
-            let command = decode_command(operation)?;
+            let command = decode_command(operation.operation_id, &operation.command)?;
             if command.prompt_content() != Some(content) {
-                return Err(command_conflict(operation));
+                return Err(command_conflict(
+                    operation.command_id,
+                    operation.operation_id,
+                ));
             }
             return Ok(PromptAdmission::Admitted(command));
         }
-        let previous_observed_at = snapshot
-            .operations
+        let commands = self.kernel.session_commands_rev(self.session_id)?;
+        if let Some((operation_id, stored)) = commands
             .iter()
-            .rev()
-            .map(decode_command)
+            .find(|(_, cmd)| cmd.command_id() == command_id)
+        {
+            let command = decode_command(*operation_id, stored)?;
+            if command.prompt_content() != Some(content) {
+                return Err(command_conflict(command_id, *operation_id));
+            }
+            return Ok(PromptAdmission::Admitted(command));
+        }
+        let previous_observed_at = commands
+            .iter()
+            .map(|(op_id, cmd)| decode_command(*op_id, cmd))
             .find_map(|command| match command {
                 Ok(command) => command.observed_at_unix_ms().map(Ok),
                 Err(error) => Some(Err(error)),
@@ -295,13 +307,14 @@ impl LocalSession {
         &self,
         mut keep: impl FnMut(CommandId, &AgentCommand) -> Result<bool, E>,
     ) -> Result<Result<Option<i64>, E>, LocalSessionError> {
-        let snapshot = self.kernel.inspect(self.session_id)?;
-        for operation in snapshot.operations.iter().rev() {
-            let command = decode_command(operation)?;
+        let commands = self.kernel.session_commands_rev(self.session_id)?;
+        for (operation_id, stored) in commands {
+            let command_id = stored.command_id();
+            let command = decode_command(operation_id, &stored)?;
             let Some(observed_at) = command.observed_at_unix_ms() else {
                 continue;
             };
-            match keep(operation.command_id, &command) {
+            match keep(command_id, &command) {
                 Ok(true) => return Ok(Ok(Some(observed_at))),
                 Ok(false) => {}
                 Err(error) => return Ok(Err(error)),
@@ -351,25 +364,20 @@ impl LocalSession {
         &self,
         operation_id: OperationId,
     ) -> Result<Option<OperationOutcome>, LocalSessionError> {
-        let snapshot = self.kernel.inspect(self.session_id)?;
-        let admitted = snapshot
-            .operations
-            .iter()
-            .find(|operation| operation.operation_id == operation_id)
+        let admitted = self
+            .kernel
+            .admitted_operation(self.session_id, operation_id)?
             .ok_or(LocalSessionError::AdmissionMissing(operation_id))?;
         if admitted.outcome.is_none()
-            && let Some(operation) = snapshot
-                .operations
-                .iter()
-                .find(|operation| operation.outcome.is_none())
-            && operation.operation_id != operation_id
+            && let Some((unfinished_op, unfinished_cmd)) = admitted.first_unfinished
+            && unfinished_op != operation_id
         {
             return Err(LocalSessionError::UnfinishedOperation {
-                operation_id: operation.operation_id,
-                command_id: operation.command_id,
+                operation_id: unfinished_op,
+                command_id: unfinished_cmd,
             });
         }
-        Ok(admitted.outcome.clone())
+        Ok(admitted.outcome)
     }
 }
 
@@ -379,19 +387,22 @@ pub(super) fn encode_command(
     serde_json::to_value(command).map_err(LocalSessionError::CommandEncoding)
 }
 
-fn decode_command(operation: &OperationSnapshot) -> Result<AgentCommand, LocalSessionError> {
-    serde_json::from_value(operation.command.content().clone()).map_err(|source| {
+fn decode_command(
+    operation_id: OperationId,
+    command: &Command,
+) -> Result<AgentCommand, LocalSessionError> {
+    serde_json::from_value(command.content().clone()).map_err(|source| {
         LocalSessionError::CommandInvalid {
-            operation_id: operation.operation_id,
+            operation_id,
             source,
         }
     })
 }
 
-fn command_conflict(operation: &OperationSnapshot) -> LocalSessionError {
+fn command_conflict(command_id: CommandId, operation_id: OperationId) -> LocalSessionError {
     LocalSessionError::CommandConflict {
-        command_id: operation.command_id,
-        operation_id: operation.operation_id,
+        command_id,
+        operation_id,
     }
 }
 

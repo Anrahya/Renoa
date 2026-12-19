@@ -1,15 +1,19 @@
 use std::num::NonZeroU32;
 
+use renoa_agent::ModelRequest;
 use renoa_kernel::{EffectOutcome, EffectRequest, LoopDecision, LoopError, LoopInput};
 
 use super::{
-    AgentLoop, COMPACTION_EFFECT_BINDING, LoopPhase, checkpoint, decode, encode, require_effect,
-    require_effect_identity,
+    AgentLoop, COMPACTION_EFFECT_BINDING, LoopPhase, checkpoint, decode,
+    effect_input::require_effect_digest_identity, encode, require_effect,
 };
 use crate::{
     CompactionPlan,
     context::{ContextPreparation, ExplicitCompactionPreparation},
-    format::{ModelEffectOutput, compaction_result_event, context_checkpoint_event},
+    format::{
+        CompactionUsage, ModelEffectOutput, compaction_result_event, context_checkpoint_event,
+        digest_json_value,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -18,11 +22,20 @@ enum CompactionContinuation {
     Explicit,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CompactionState<'a> {
+    pub(super) covered_through_sequence: u64,
+    pub(super) request_digest: &'a str,
+    pub(super) max_attempts: NonZeroU32,
+    pub(super) attempt: NonZeroU32,
+    pub(super) prior_usage: CompactionUsage,
+}
+
 impl AgentLoop {
     pub(super) fn invoke_compaction(
         &self,
         model_turns: u32,
-        plan: CompactionPlan,
+        plan: &CompactionPlan,
         max_attempts: NonZeroU32,
     ) -> Result<LoopDecision, LoopError> {
         self.invoke_compaction_attempt(
@@ -30,28 +43,36 @@ impl AgentLoop {
             plan,
             max_attempts,
             NonZeroU32::MIN,
+            CompactionUsage::None,
         )
     }
 
     fn invoke_compaction_attempt(
         &self,
         continuation: CompactionContinuation,
-        plan: CompactionPlan,
+        plan: &CompactionPlan,
         max_attempts: NonZeroU32,
         attempt: NonZeroU32,
+        prior_usage: CompactionUsage,
     ) -> Result<LoopDecision, LoopError> {
+        let covered_through_sequence = plan.covered_through_sequence();
         let request = encode("compaction request", plan.summary_request())?;
+        let request_digest = digest_json_value(&request);
         let phase = match continuation {
             CompactionContinuation::Model { model_turns } => LoopPhase::AwaitingCompaction {
                 model_turns,
-                plan,
+                covered_through_sequence,
+                request_digest,
                 max_attempts,
                 attempt,
+                prior_usage,
             },
             CompactionContinuation::Explicit => LoopPhase::AwaitingExplicitCompaction {
-                plan,
+                covered_through_sequence,
+                request_digest,
                 max_attempts,
                 attempt,
+                prior_usage,
             },
         };
         Ok(LoopDecision::InvokeEffects {
@@ -91,9 +112,10 @@ impl AgentLoop {
                 Self::validate_explicit_compaction_plan(&context, &plan)?;
                 self.invoke_compaction_attempt(
                     CompactionContinuation::Explicit,
-                    plan,
+                    &plan,
                     max_attempts,
                     NonZeroU32::MIN,
+                    CompactionUsage::None,
                 )
             }
             ExplicitCompactionPreparation::CapacityExceeded {
@@ -112,44 +134,38 @@ impl AgentLoop {
     pub(super) fn settle_compaction(
         &self,
         model_turns: u32,
-        plan: CompactionPlan,
-        max_attempts: NonZeroU32,
-        attempt: NonZeroU32,
+        state: CompactionState<'_>,
         input: LoopInput,
     ) -> Result<LoopDecision, LoopError> {
-        self.settle_compaction_for(
-            CompactionContinuation::Model { model_turns },
-            plan,
-            max_attempts,
-            attempt,
-            input,
-        )
+        self.settle_compaction_for(CompactionContinuation::Model { model_turns }, state, input)
     }
 
     pub(super) fn settle_explicit_compaction(
         &self,
-        plan: CompactionPlan,
-        max_attempts: NonZeroU32,
-        attempt: NonZeroU32,
+        state: CompactionState<'_>,
         input: LoopInput,
     ) -> Result<LoopDecision, LoopError> {
-        self.settle_compaction_for(
-            CompactionContinuation::Explicit,
-            plan,
-            max_attempts,
-            attempt,
-            input,
-        )
+        self.settle_compaction_for(CompactionContinuation::Explicit, state, input)
     }
 
     fn settle_compaction_for(
         &self,
         continuation: CompactionContinuation,
-        plan: CompactionPlan,
-        max_attempts: NonZeroU32,
-        attempt: NonZeroU32,
+        state: CompactionState<'_>,
         input: LoopInput,
     ) -> Result<LoopDecision, LoopError> {
+        let CompactionState {
+            covered_through_sequence,
+            request_digest,
+            max_attempts,
+            attempt,
+            prior_usage,
+        } = state;
+        let effect = require_effect(input.effect_batch, "compaction result")?;
+        require_effect_digest_identity(&effect, COMPACTION_EFFECT_BINDING, request_digest)?;
+        let summary_request: ModelRequest = decode("compaction request", &effect.request)?;
+        let plan = CompactionPlan::new(summary_request, covered_through_sequence)
+            .map_err(|error| LoopError::new(format!("compaction request is invalid: {error}")))?;
         let explicit_context = match continuation {
             CompactionContinuation::Model { .. } => {
                 self.validate_compaction_plan(input.operation_id, &input.events, &plan)?;
@@ -161,14 +177,8 @@ impl AgentLoop {
                 Some(context)
             }
         };
-        let effect = require_effect(input.effect_batch, "compaction result")?;
-        require_effect_identity(
-            &effect,
-            COMPACTION_EFFECT_BINDING,
-            &encode("compaction request", plan.summary_request())?,
-        )?;
         let output = match effect.outcome {
-            EffectOutcome::Success(output) => decode("compaction model output", output)?,
+            EffectOutcome::Success(output) => decode("compaction model output", &output)?,
             EffectOutcome::Failure { message } => {
                 return Self::compaction_failure(message);
             }
@@ -180,6 +190,7 @@ impl AgentLoop {
         };
         match output {
             ModelEffectOutput::Completed { response } => {
+                let usage = prior_usage.record(response.usage);
                 match self.context.validate_compaction(&plan, &response) {
                     Ok(summary) => match continuation {
                         CompactionContinuation::Model { model_turns } => {
@@ -188,6 +199,7 @@ impl AgentLoop {
                                 events: vec![context_checkpoint_event(
                                     plan.covered_through_sequence(),
                                     summary,
+                                    usage.into_option(),
                                 )?],
                             })
                         }
@@ -209,6 +221,7 @@ impl AgentLoop {
                                     context_checkpoint_event(
                                         plan.covered_through_sequence(),
                                         summary,
+                                        usage.into_option(),
                                     )?,
                                     compaction_result_event(estimated_input_tokens)?,
                                 ],
@@ -217,9 +230,10 @@ impl AgentLoop {
                     },
                     Err(error) => self.retry_or_fail_compaction(
                         continuation,
-                        plan,
+                        &plan,
                         max_attempts,
                         attempt,
+                        usage,
                         error.to_string(),
                     ),
                 }
@@ -248,7 +262,7 @@ impl AgentLoop {
         }
         match self.prepare_context(operation_id, events, true)? {
             ContextPreparation::Compact { plan, max_attempts } => {
-                self.invoke_compaction(model_turns, plan, max_attempts)
+                self.invoke_compaction(model_turns, &plan, max_attempts)
             }
             ContextPreparation::CapacityExceeded {
                 estimated_input_tokens,
@@ -311,9 +325,10 @@ impl AgentLoop {
     fn retry_or_fail_compaction(
         &self,
         continuation: CompactionContinuation,
-        plan: CompactionPlan,
+        plan: &CompactionPlan,
         max_attempts: NonZeroU32,
         attempt: NonZeroU32,
+        prior_usage: CompactionUsage,
         reason: String,
     ) -> Result<LoopDecision, LoopError> {
         if attempt >= max_attempts {
@@ -324,7 +339,7 @@ impl AgentLoop {
             .checked_add(1)
             .and_then(NonZeroU32::new)
             .ok_or_else(|| LoopError::new("compaction attempt counter overflowed"))?;
-        self.invoke_compaction_attempt(continuation, plan, max_attempts, next)
+        self.invoke_compaction_attempt(continuation, plan, max_attempts, next, prior_usage)
     }
 
     fn compaction_failure(reason: String) -> Result<LoopDecision, LoopError> {

@@ -1,11 +1,10 @@
+use std::sync::Arc;
+
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    AgentId, Checkpoint, Command, DriveResult, EffectBatchId, EffectCompletion, EffectRecovery,
-    EventCursor, Kernel, KernelError, LoopDecision, LoopInput, OperationId, Runtime,
-    RuntimeManifest, SemanticEvent, SessionId,
-    admission::{parse_agent_id, parse_operation_id},
+    DriveResult, EffectCompletion, EffectRecovery, EventCursor, Kernel, KernelError, LoopDecision,
+    LoopInput, Runtime, SemanticEvent, SessionId, StoreError, StoreErrorKind,
     decision_store::CommittedDecision,
     effect_store::{
         EffectBatchFinish, EffectBatchStart, EffectIntentCommit, NewEffectBatchIntent,
@@ -13,8 +12,7 @@ use crate::{
     },
     effect_supervision::{SessionDriveLease, supervise_effect},
     operation_phase::OperationPhase,
-    operation_store::load_operation,
-    schema::{json_error, sqlite_error},
+    operation_store::ActiveOperation,
 };
 
 /// Dispatch count at which a live adapter-reported unknown outcome becomes
@@ -31,16 +29,39 @@ use crate::{
 /// after a crash records its next unknown outcome without another live replay.
 const MAX_LIVE_DISPATCHES_BEFORE_UNKNOWN: u64 = 2;
 
-struct ActiveOperation {
-    agent_id: AgentId,
-    operation_id: OperationId,
-    command: Command,
-    manifest: RuntimeManifest,
-    checkpoint: Option<Checkpoint>,
-    transition_version: i64,
-    phase: OperationPhase,
-    input_effect_batch_id: Option<EffectBatchId>,
-    newly_activated: bool,
+enum PreStep {
+    Cancelled(crate::OperationOutcome),
+    Events(Vec<SemanticEvent>),
+}
+
+/// Runs synchronous SQLite or loop-plugin work off Tokio worker threads while
+/// holding `lease` until `op` returns or unwinds and preserving exact panic
+/// propagation for loop panics and test crash points.
+async fn run_blocking<T, F>(lease: &SessionDriveLease, op: F) -> Result<T, KernelError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, KernelError> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let task_lease = lease.clone();
+            match handle
+                .spawn_blocking(move || {
+                    let _task_lease = task_lease;
+                    op()
+                })
+                .await
+            {
+                Ok(result) => result,
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => Err(KernelError::Store(StoreError::message(
+                    StoreErrorKind::Sqlite,
+                    format!("kernel worker task cancelled: {error}"),
+                ))),
+            }
+        }
+        Err(_) => op(),
+    }
 }
 
 impl Kernel {
@@ -57,11 +78,11 @@ impl Kernel {
     ///
     /// Dropping this future cancels any in-flight adapter invocation. The
     /// process-local session lease and database writer lease remain held until
-    /// the adapter resolves after cleanup. The next drive then applies the
-    /// persisted recovery class if no outcome was durably settled.
-    /// [`Kernel::request_cancellation`] instead persists an exact user request,
-    /// signals this operation, waits for the same cleanup rule, and lets the
-    /// loop close its semantic state before this method returns.
+    /// any in-flight blocking step or adapter cleanup resolves. The next drive
+    /// then applies the persisted recovery class if no outcome was durably
+    /// settled. [`Kernel::request_cancellation`] instead persists an exact user
+    /// request, signals this operation, waits for the same cleanup rule, and
+    /// lets the loop close its semantic state before this method returns.
     ///
     /// # Panics
     ///
@@ -73,7 +94,11 @@ impl Kernel {
         runtime: &Runtime,
     ) -> Result<DriveResult, KernelError> {
         let lease = SessionDriveLease::acquire(&self.running_sessions, &self.database, session_id)?;
-        let Some(mut active) = self.activate(session_id, runtime.manifest())? else {
+        let kernel = self.clone_handle();
+        let manifest = runtime.manifest().clone();
+        let Some(mut active) =
+            run_blocking(&lease, move || kernel.activate(session_id, &manifest)).await?
+        else {
             return Ok(DriveResult::Idle);
         };
         lease.bind(active.operation_id)?;
@@ -85,21 +110,41 @@ impl Kernel {
             self.crash_if(crate::CrashPoint::ActivationCommitted);
         }
         loop {
-            if let Some(outcome) =
-                self.close_requested_cancellation(session_id, active.operation_id, runtime)?
-            {
-                return Ok(DriveResult::Finished {
-                    operation_id: active.operation_id,
-                    outcome,
-                });
-            }
-            let events = self.events_after(session_id, EventCursor::START)?.events;
+            let kernel = self.clone_handle();
+            let plugin = Arc::clone(&runtime.plugin);
+            let manifest = runtime.manifest().clone();
+            let op_id = active.operation_id;
+            let pre_step = run_blocking(&lease, move || {
+                if let Some(outcome) = kernel.close_requested_cancellation(
+                    session_id,
+                    op_id,
+                    plugin.as_ref(),
+                    &manifest,
+                )? {
+                    return Ok(PreStep::Cancelled(outcome));
+                }
+                let events = kernel.events_after(session_id, EventCursor::START)?.events;
+                Ok(PreStep::Events(events))
+            })
+            .await?;
+            let events = match pre_step {
+                PreStep::Cancelled(outcome) => {
+                    return Ok(DriveResult::Finished {
+                        operation_id: active.operation_id,
+                        outcome,
+                    });
+                }
+                PreStep::Events(events) => events,
+            };
             if matches!(
                 active.phase,
                 OperationPhase::EffectIntent | OperationPhase::EffectDispatched
             ) {
-                self.drive_effect_phase(&active, runtime, &lease).await?;
-                active = self.load_active(session_id, active.operation_id)?;
+                self.drive_effect_phase(session_id, &active, runtime, &lease)
+                    .await?;
+                let kernel = self.clone_handle();
+                active =
+                    run_blocking(&lease, move || kernel.load_active(session_id, op_id)).await?;
                 continue;
             }
             if active.phase == OperationPhase::OutcomeUnknown {
@@ -113,10 +158,18 @@ impl Kernel {
                     active.phase.as_str()
                 )));
             }
-            let input = self.load_loop_input(session_id, &active, events)?;
-            let decision = runtime.plugin.decide(input).map_err(KernelError::Loop)?;
-            if let Some(outcome) =
-                self.apply_loop_decision(session_id, &active, runtime, decision)?
+            let kernel = self.clone_handle();
+            let plugin = Arc::clone(&runtime.plugin);
+            let (active_back, decision) = run_blocking(&lease, move || {
+                let input = kernel.load_loop_input(session_id, &active, events)?;
+                let decision = plugin.decide(input).map_err(KernelError::Loop)?;
+                Ok((active, decision))
+            })
+            .await?;
+            active = active_back;
+            if let Some(outcome) = self
+                .apply_loop_decision(session_id, &active, runtime, decision, &lease)
+                .await?
             {
                 #[cfg(test)]
                 self.crash_if(crate::CrashPoint::TerminalCommitted);
@@ -125,22 +178,26 @@ impl Kernel {
                     outcome,
                 });
             }
-            active = self.load_active(session_id, active.operation_id)?;
+            let kernel = self.clone_handle();
+            active = run_blocking(&lease, move || kernel.load_active(session_id, op_id)).await?;
         }
     }
 
-    fn apply_loop_decision(
+    async fn apply_loop_decision(
         &self,
         session_id: SessionId,
         active: &ActiveOperation,
         runtime: &Runtime,
         decision: LoopDecision,
+        lease: &SessionDriveLease,
     ) -> Result<Option<crate::OperationOutcome>, KernelError> {
         let found = decision.checkpoint().schema_version();
         let expected = active.manifest.checkpoint_schema_version;
         if found != expected {
             return Err(KernelError::CheckpointSchemaMismatch { expected, found });
         }
+        let op_id = active.operation_id;
+        let transition_version = active.transition_version;
         if let LoopDecision::InvokeEffects {
             checkpoint,
             effects,
@@ -172,23 +229,23 @@ impl Kernel {
                 checkpoint,
                 effects: intents,
             };
-            if self.commit_effect_batch_intent(
-                active.operation_id,
-                active.transition_version,
-                &intent,
-            )? == EffectIntentCommit::Committed
-            {
+            let kernel = self.clone_handle();
+            let committed = run_blocking(lease, move || {
+                kernel.commit_effect_batch_intent(session_id, op_id, transition_version, &intent)
+            })
+            .await?;
+            if committed == EffectIntentCommit::Committed {
                 #[cfg(test)]
                 self.crash_if(crate::CrashPoint::EffectIntentCommitted);
             }
             return Ok(None);
         }
-        match self.commit_decision(
-            session_id,
-            active.operation_id,
-            active.transition_version,
-            decision,
-        )? {
+        let kernel = self.clone_handle();
+        let committed = run_blocking(lease, move || {
+            kernel.commit_decision(session_id, op_id, transition_version, decision)
+        })
+        .await?;
+        match committed {
             CommittedDecision::Continue | CommittedDecision::CancellationPending => Ok(None),
             CommittedDecision::Finished(outcome) => Ok(Some(outcome)),
         }
@@ -196,17 +253,24 @@ impl Kernel {
 
     async fn drive_effect_phase(
         &self,
+        session_id: SessionId,
         active: &ActiveOperation,
         runtime: &Runtime,
         lease: &SessionDriveLease,
     ) -> Result<(), KernelError> {
-        let pending =
-            match self.prepare_effect_batch(active.operation_id, active.transition_version)? {
-                EffectBatchStart::Invoke(pending) => pending,
-                EffectBatchStart::Settled
-                | EffectBatchStart::Blocked
-                | EffectBatchStart::CancellationPending => return Ok(()),
-            };
+        let op_id = active.operation_id;
+        let transition_version = active.transition_version;
+        let kernel = self.clone_handle();
+        let pending = match run_blocking(lease, move || {
+            kernel.prepare_effect_batch(session_id, op_id, transition_version)
+        })
+        .await?
+        {
+            EffectBatchStart::Invoke(pending) => pending,
+            EffectBatchStart::Settled
+            | EffectBatchStart::Blocked
+            | EffectBatchStart::CancellationPending => return Ok(()),
+        };
         let executor =
             tokio::runtime::Handle::try_current().map_err(|_| KernelError::RuntimeUnavailable)?;
         let batch_id = pending.batch_id;
@@ -246,6 +310,47 @@ impl Kernel {
                 )
             });
         }
+        let (expected_transition, batch_finished) = self
+            .settle_effect_attempts(op_id, batch_id, lease, &mut attempts)
+            .await?;
+        let expected_transition = expected_transition.ok_or_else(|| {
+            KernelError::Corrupt("effect batch prepared no child invocations".to_owned())
+        })?;
+        if batch_finished {
+            return Ok(());
+        }
+        let kernel = self.clone_handle();
+        match run_blocking(lease, move || {
+            kernel.finish_effect_batch_attempt(session_id, op_id, batch_id, expected_transition)
+        })
+        .await?
+        {
+            EffectBatchFinish::Retry
+            | EffectBatchFinish::Settled
+            | EffectBatchFinish::Blocked
+            | EffectBatchFinish::CancellationPending => {}
+        }
+        Ok(())
+    }
+
+    async fn settle_effect_attempts<F>(
+        &self,
+        op_id: crate::OperationId,
+        batch_id: crate::EffectBatchId,
+        lease: &SessionDriveLease,
+        attempts: &mut FuturesUnordered<F>,
+    ) -> Result<(Option<i64>, bool), KernelError>
+    where
+        F: std::future::Future<
+                Output = (
+                    crate::EffectId,
+                    EffectRecovery,
+                    u64,
+                    i64,
+                    Result<EffectCompletion, KernelError>,
+                ),
+            >,
+    {
         let mut expected_transition = None;
         let mut batch_finished = false;
         while let Some((effect_id, recovery, dispatch_count, transition, completion)) =
@@ -257,13 +362,11 @@ impl Kernel {
             self.crash_if(crate::CrashPoint::EffectCompletedBeforeSettlement);
             match completion {
                 EffectCompletion::Settled(outcome) => {
-                    batch_finished |= self.settle_batch_effect(
-                        active.operation_id,
-                        batch_id,
-                        effect_id,
-                        transition,
-                        &outcome,
-                    )?;
+                    let kernel = self.clone_handle();
+                    batch_finished |= run_blocking(lease, move || {
+                        kernel.settle_batch_effect(op_id, batch_id, effect_id, transition, &outcome)
+                    })
+                    .await?;
                     #[cfg(test)]
                     self.crash_if(crate::CrashPoint::EffectSettlementCommitted);
                 }
@@ -271,32 +374,15 @@ impl Kernel {
                     if recovery == EffectRecovery::SafeToReplay
                         && dispatch_count < MAX_LIVE_DISPATCHES_BEFORE_UNKNOWN => {}
                 EffectCompletion::OutcomeUnknown => {
-                    batch_finished |= self.record_batch_effect_unknown(
-                        active.operation_id,
-                        batch_id,
-                        effect_id,
-                        transition,
-                    )?;
+                    let kernel = self.clone_handle();
+                    batch_finished |= run_blocking(lease, move || {
+                        kernel.record_batch_effect_unknown(op_id, batch_id, effect_id, transition)
+                    })
+                    .await?;
                 }
             }
         }
-        let expected_transition = expected_transition.ok_or_else(|| {
-            KernelError::Corrupt("effect batch prepared no child invocations".to_owned())
-        })?;
-        if batch_finished {
-            return Ok(());
-        }
-        match self.finish_effect_batch_attempt(
-            active.operation_id,
-            batch_id,
-            expected_transition,
-        )? {
-            EffectBatchFinish::Retry
-            | EffectBatchFinish::Settled
-            | EffectBatchFinish::Blocked
-            | EffectBatchFinish::CancellationPending => {}
-        }
-        Ok(())
+        Ok((expected_transition, batch_finished))
     }
 
     fn load_loop_input(
@@ -320,11 +406,9 @@ impl Kernel {
                 }
             }
         }
-        let steers = crate::steering::pending_steers(
-            &self.database.connection()?,
-            session_id,
-            active.command.command_id(),
-        )?;
+        let steers = self.database.with_connection(|connection| {
+            crate::steering::pending_steers(connection, session_id, active.command.command_id())
+        })?;
         Ok(LoopInput {
             agent_id: active.agent_id,
             session_id,
@@ -337,125 +421,4 @@ impl Kernel {
             steers,
         })
     }
-
-    fn activate(
-        &self,
-        session_id: SessionId,
-        manifest: &RuntimeManifest,
-    ) -> Result<Option<ActiveOperation>, KernelError> {
-        let mut connection = self.database.connection()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
-        let (agent_id, active_id) = transaction
-            .query_row(
-                "SELECT agent_id, active_operation_id FROM sessions WHERE session_id = ?1",
-                [session_id.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .optional()
-            .map_err(sqlite_error)?
-            .ok_or(KernelError::SessionNotFound(session_id))?;
-        let agent_id = parse_agent_id(&agent_id)?;
-        let (operation_id, newly_activated) = if let Some(active_id) = active_id {
-            (parse_operation_id(&active_id)?, false)
-        } else {
-            let queued = transaction
-                .query_row(
-                    "SELECT operation_id FROM operations
-                     WHERE session_id = ?1 AND phase = 'queued'
-                     ORDER BY position LIMIT 1",
-                    [session_id.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(sqlite_error)?;
-            let Some(queued) = queued else {
-                transaction.commit().map_err(sqlite_error)?;
-                return Ok(None);
-            };
-            let operation_id = parse_operation_id(&queued)?;
-            let manifest_json = serde_json::to_string(manifest).map_err(json_error)?;
-            let changed = transaction
-                .execute(
-                    "UPDATE operations
-                     SET phase = 'need_decision', manifest_json = ?2,
-                         transition_version = transition_version + 1
-                     WHERE operation_id = ?1 AND phase = 'queued'
-                         AND manifest_json IS NULL",
-                    params![operation_id.to_string(), manifest_json],
-                )
-                .map_err(sqlite_error)?;
-            if changed != 1 {
-                return Err(KernelError::Corrupt(
-                    "operation activation compare-and-set failed".to_owned(),
-                ));
-            }
-            let changed = transaction
-                .execute(
-                    "UPDATE sessions SET active_operation_id = ?2
-                     WHERE session_id = ?1 AND active_operation_id IS NULL",
-                    params![session_id.to_string(), operation_id.to_string()],
-                )
-                .map_err(sqlite_error)?;
-            if changed != 1 {
-                return Err(KernelError::Corrupt(
-                    "session activation compare-and-set failed".to_owned(),
-                ));
-            }
-            (operation_id, true)
-        };
-        let mut active = load_active_query(&transaction, agent_id, session_id, operation_id)?;
-        active.newly_activated = newly_activated;
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(Some(active))
-    }
-
-    fn load_active(
-        &self,
-        session_id: SessionId,
-        operation_id: OperationId,
-    ) -> Result<ActiveOperation, KernelError> {
-        let connection = self.database.connection()?;
-        let agent_id = connection
-            .query_row(
-                "SELECT agent_id FROM sessions
-                 WHERE session_id = ?1 AND active_operation_id = ?2",
-                params![session_id.to_string(), operation_id.to_string()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sqlite_error)?
-            .ok_or_else(|| KernelError::Corrupt("active operation pointer changed".to_owned()))?;
-        load_active_query(
-            &connection,
-            parse_agent_id(&agent_id)?,
-            session_id,
-            operation_id,
-        )
-    }
-}
-
-fn load_active_query(
-    connection: &rusqlite::Connection,
-    agent_id: AgentId,
-    session_id: SessionId,
-    operation_id: OperationId,
-) -> Result<ActiveOperation, KernelError> {
-    let stored = load_operation(connection, session_id, operation_id)?
-        .ok_or_else(|| KernelError::Corrupt("active operation is missing".to_owned()))?;
-    let manifest = stored.manifest.ok_or_else(|| {
-        KernelError::Corrupt("active operation has no runtime manifest".to_owned())
-    })?;
-    Ok(ActiveOperation {
-        agent_id,
-        operation_id,
-        command: stored.command,
-        manifest,
-        checkpoint: stored.checkpoint,
-        transition_version: stored.transition_version,
-        phase: stored.phase,
-        input_effect_batch_id: stored.input_effect_batch_id,
-        newly_activated: false,
-    })
 }

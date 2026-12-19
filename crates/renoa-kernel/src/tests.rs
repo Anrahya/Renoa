@@ -5,6 +5,7 @@ use std::sync::{
 
 use tempfile::tempdir;
 
+mod optimization;
 mod request_release;
 mod steering;
 
@@ -513,29 +514,34 @@ fn command_standing_and_exclusive_admission_agree_in_every_phase() {
     let mut stored = Vec::new();
     for (index, phase) in phases.into_iter().enumerate() {
         let (kernel, session_id) = kernel_with_command(&directory.path().join(format!("{index}")));
-        let connection = kernel.database.connection().expect("connection");
-        if index == 0 {
-            let schema: String = connection
-                .query_row(
-                    "SELECT sql FROM sqlite_master WHERE name = 'operations'",
-                    [],
-                    |row| row.get(0),
-                )
-                .expect("operations schema");
-            let listed = &schema[schema.find("phase IN (").expect("phase check") + 10..];
-            stored = listed[..listed.find(')').expect("phase list")]
-                .split(',')
-                .map(|phase| phase.trim().trim_matches('\'').to_owned())
-                .collect();
-        }
-        let outcome = outcome_stored_with(phase)
-            .map(|outcome| serde_json::to_string(&outcome).expect("outcome json"));
-        connection
-            .execute(
-                "UPDATE operations SET phase = ?1, outcome_json = ?2",
-                rusqlite::params![phase.as_str(), outcome],
-            )
-            .expect("set the phase");
+        kernel
+            .database
+            .with_connection(|connection| {
+                if index == 0 {
+                    let schema: String = connection
+                        .query_row(
+                            "SELECT sql FROM sqlite_master WHERE name = 'operations'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .expect("operations schema");
+                    let listed = &schema[schema.find("phase IN (").expect("phase check") + 10..];
+                    stored = listed[..listed.find(')').expect("phase list")]
+                        .split(',')
+                        .map(|phase| phase.trim().trim_matches('\'').to_owned())
+                        .collect();
+                }
+                let outcome = outcome_stored_with(phase)
+                    .map(|outcome| serde_json::to_string(&outcome).expect("outcome json"));
+                connection
+                    .execute(
+                        "UPDATE operations SET phase = ?1, outcome_json = ?2",
+                        rusqlite::params![phase.as_str(), outcome],
+                    )
+                    .expect("set the phase");
+                Ok(())
+            })
+            .expect("connection");
         let probe = CommandId::new();
         let standing = kernel
             .command_standing(session_id, probe)

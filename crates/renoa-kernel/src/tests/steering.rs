@@ -372,6 +372,10 @@ fn schema_four_gains_the_table_of_steers() {
         .expect("open database")
         .execute_batch(
             "DROP TABLE steer_requests;
+             DROP TRIGGER release_finished_effect_payloads;
+             DROP VIEW finished_effect_payloads;
+             DROP INDEX operations_unfinished;
+             DROP INDEX operations_queued;
              PRAGMA user_version = 4;",
         )
         .expect("represent schema four");
@@ -392,7 +396,7 @@ fn schema_four_gains_the_table_of_steers() {
         .expect("reopen")
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 }
 
 /// Runs one effect, then tries to accept steers instead of deciding on it.
