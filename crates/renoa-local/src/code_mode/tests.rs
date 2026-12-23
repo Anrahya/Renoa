@@ -364,3 +364,136 @@ async fn exact_worker_injects_globals_for_automation_check_scripts() {
         }
     );
 }
+
+#[test]
+fn revision_pins_monty_1_7_0_and_binary_hash() {
+    assert_eq!(
+        MontyEvaluator::revision(),
+        "monty-pool/1.7.0/binary-8b82cdca3d0caf1be04df071f4fa349e7d033cff83393cc7fc850ac2b59fd4ba/limits-v2"
+    );
+}
+
+#[tokio::test]
+async fn exact_worker_supports_1_7_stdlib_and_rejects_unconverted_decimal() {
+    let Some(worker) = std::env::var_os("RENOA_TEST_MONTY_WORKER").map(PathBuf::from) else {
+        return;
+    };
+    let evaluator = MontyEvaluator::new(&worker).expect("verify exact worker");
+    let source = "\
+import csv, hashlib, statistics
+from decimal import Decimal
+rows = list(csv.reader(['k,v', 'a,1']))
+{
+    'sum': str(Decimal('0.1') + Decimal('0.2')),
+    'mean': statistics.mean([10, 20, 30]),
+    'rows': rows,
+    'sha256': hashlib.sha256(b'renoa').hexdigest(),
+}";
+    let out = evaluator
+        .evaluate(CodeStepRequest {
+            run_id: "test-stdlib-1-7".to_owned(),
+            step: CodeStep::Start {
+                source: source.to_owned(),
+            },
+        })
+        .await
+        .expect("evaluate 1.7 stdlib");
+    assert_eq!(
+        out,
+        CodeStepOutput::Completed {
+            result: json!({
+                "sum": "0.3",
+                "mean": 20,
+                "rows": [["k", "v"], ["a", "1"]],
+                "sha256": "eeef89c5ee86d8d234d539d2d0c1d5e8509d412ca4399fc10aeecdc3e2dc5536",
+            }),
+            is_error: false,
+        }
+    );
+
+    let raw_decimal = evaluator
+        .evaluate(CodeStepRequest {
+            run_id: "test-raw-decimal".to_owned(),
+            step: CodeStep::Start {
+                source: "from decimal import Decimal\nDecimal('0.3')".to_owned(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(raw_decimal, Err(EvaluationError::User(ref message)) if message.contains("Decimal")),
+        "unexpected raw Decimal outcome: {raw_decimal:?}"
+    );
+}
+
+#[tokio::test]
+async fn exact_worker_rejects_dag_expansion_and_spoofed_dict_class() {
+    let Some(worker) = std::env::var_os("RENOA_TEST_MONTY_WORKER").map(PathBuf::from) else {
+        return;
+    };
+    let evaluator = MontyEvaluator::new(&worker).expect("verify exact worker");
+
+    let dag = evaluator
+        .evaluate(CodeStepRequest {
+            run_id: "test-dag-bomb".to_owned(),
+            step: CodeStep::Start {
+                source: "x = [1] * 10\nfor _ in range(15):\n    x = [x] * 10\nx".to_owned(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(dag, Err(EvaluationError::User(ref message)) if message.contains("size limit")),
+        "unexpected DAG outcome: {dag:?}"
+    );
+
+    let repeated_str = evaluator
+        .evaluate(CodeStepRequest {
+            run_id: "test-repeated-str".to_owned(),
+            step: CodeStep::Start {
+                source: "s = 'a' * 100000\n[s] * 20".to_owned(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(repeated_str, Err(EvaluationError::User(ref message)) if message.contains("size limit")),
+        "unexpected repeated string outcome: {repeated_str:?}"
+    );
+
+    let spoofed_dict = evaluator
+        .evaluate(CodeStepRequest {
+            run_id: "test-spoofed-dict".to_owned(),
+            step: CodeStep::Start {
+                source: "class dict:\n    def __init__(self):\n        self.a = 1\ndict()"
+                    .to_owned(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(
+            spoofed_dict,
+            Err(EvaluationError::User(ref message))
+                if message.contains("cannot cross the Code Mode JSON boundary")
+        ),
+        "unexpected spoofed dict outcome: {spoofed_dict:?}"
+    );
+
+    let corrupt_snapshot = evaluator
+        .evaluate(CodeStepRequest {
+            run_id: "test-corrupt-snapshot".to_owned(),
+            step: CodeStep::Resume {
+                snapshot: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b"not-a-monty-dump",
+                ),
+                results: BTreeMap::new(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(
+            corrupt_snapshot,
+            Err(EvaluationError::Infrastructure(ref message))
+                if message.contains("could not be restored")
+        ),
+        "unexpected corrupt snapshot outcome: {corrupt_snapshot:?}"
+    );
+}
