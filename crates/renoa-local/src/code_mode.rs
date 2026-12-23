@@ -31,9 +31,9 @@ use tokio::sync::OnceCell;
 
 use self::value::{from_json, plugin_call, to_json};
 
-const MONTY_VERSION: &str = "1.0.0-beta.2";
+const MONTY_VERSION: &str = "1.7.0";
 const MONTY_BINARY_SHA256: &str =
-    "f596526655da1026bfbd928e4fa26bdbbe461e3130a351cea77208acd2bae140";
+    "8b82cdca3d0caf1be04df071f4fa349e7d033cff83393cc7fc850ac2b59fd4ba";
 
 /// Preflights the exact worker without starting a process or opening Host state.
 ///
@@ -195,8 +195,14 @@ impl MontyEvaluator {
                         "persisted Monty snapshot is invalid: {error}"
                     ))
                 })?;
-                let (restored, _) = checkout.restore(state, Vec::new(), &mut on_print).await?;
-                let Some(TurnEvent::ResolveFutures { pending_call_ids }) = restored else {
+                let (restored, _) = checkout
+                    .restore(state, Vec::new(), &mut on_print)
+                    .await
+                    .map_err(|error| restore_error(&error))?;
+                let Some(TurnEvent::ResolveFutures {
+                    pending_call_ids, ..
+                }) = restored
+                else {
                     return Err(EvaluationError::Infrastructure(
                         "persisted Monty snapshot is not awaiting plugin futures".to_owned(),
                     ));
@@ -302,13 +308,42 @@ enum EvaluationError {
 impl From<PoolError> for EvaluationError {
     fn from(error: PoolError) -> Self {
         match error {
-            PoolError::Runtime(_) | PoolError::Typing(_) => Self::User(error.to_string()),
+            PoolError::Runtime(_) | PoolError::Typing(_) | PoolError::CpuLimit { .. } => {
+                Self::User(error.to_string())
+            }
             PoolError::Crashed { .. }
             | PoolError::Timeout { .. }
             | PoolError::Disconnected { .. }
             | PoolError::Shutdown { .. } => Self::Retryable,
-            _ => Self::Infrastructure(error.to_string()),
+            PoolError::Protocol(_)
+            | PoolError::Exhausted
+            | PoolError::Spawn(_)
+            | PoolError::Connect { .. }
+            | PoolError::Configuration(_)
+            | PoolError::Refused { .. }
+            | PoolError::Finished => Self::Infrastructure(error.to_string()),
         }
+    }
+}
+
+fn restore_error(error: &PoolError) -> EvaluationError {
+    match error {
+        PoolError::Crashed { .. }
+        | PoolError::Timeout { .. }
+        | PoolError::Disconnected { .. }
+        | PoolError::Shutdown { .. } => EvaluationError::Retryable,
+        PoolError::Runtime(_)
+        | PoolError::Typing(_)
+        | PoolError::CpuLimit { .. }
+        | PoolError::Protocol(_)
+        | PoolError::Exhausted
+        | PoolError::Spawn(_)
+        | PoolError::Connect { .. }
+        | PoolError::Configuration(_)
+        | PoolError::Refused { .. }
+        | PoolError::Finished => EvaluationError::Infrastructure(format!(
+            "persisted Monty snapshot could not be restored: {error}"
+        )),
     }
 }
 
@@ -323,6 +358,7 @@ async fn drive(
             TurnEvent::NameLookup {
                 name,
                 object_id: None,
+                ..
             } if name == "plugin" => checkout
                 .resume_name_lookup(
                     MontyObject::function(
@@ -353,7 +389,9 @@ async fn drive(
                 checkout.resume(ResumeValue::NotFound, on_print).await?
             }
             TurnEvent::OsCall { .. } => checkout.resume(ResumeValue::NotHandled, on_print).await?,
-            TurnEvent::ResolveFutures { pending_call_ids } => {
+            TurnEvent::ResolveFutures {
+                pending_call_ids, ..
+            } => {
                 let pending: HashSet<u32> = pending_call_ids.into_iter().collect();
                 let known: HashSet<u32> = calls.iter().map(|call| call.call_id).collect();
                 if pending.is_empty() || pending != known {
@@ -375,7 +413,8 @@ async fn drive(
                         "Code Mode plugin calls must be awaited before Python returns".to_owned(),
                     ));
                 }
-                let result = to_json(result.as_ref(), 0).map_err(EvaluationError::User)?;
+                let result = to_json(result.as_ref(), MAX_CODE_RESULT_BYTES)
+                    .map_err(EvaluationError::User)?;
                 let encoded = serde_json::to_vec(&result)
                     .map_err(|error| EvaluationError::Infrastructure(error.to_string()))?;
                 if encoded.len() > MAX_CODE_RESULT_BYTES {

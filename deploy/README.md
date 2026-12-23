@@ -138,13 +138,13 @@ configuration stay manual steps; the sections below describe them.
 Code Mode is enabled Host-wide by its worker configuration. It uses the Node.js
 MCP adapter for remote calls and one
 exact Monty subprocess binary; it does not download a runtime during a turn.
-This release uses `monty-pool`/`monty-types` `1.0.0-beta.2` and the Monty
-upstream [commit `64662cc`](https://github.com/pydantic/monty/commit/64662cc567c5c0e515121cc1ba42cb115a19ffd6)
+This release uses `monty-pool`/`monty-types` `1.7.0` and the Monty
+upstream [commit `46a2daa`](https://github.com/pydantic/monty/commit/46a2daa8a6273216bd3969d23576bfcfa998b460)
 (MIT license). The official Linux x86-64 `manylinux_2_28` worker comes from
-`pydantic-monty-runtime==1.0.0b2`. Its wheel SHA-256 is
-`f2b31e47835f13b0d2735c4f30470eb796c6c42fe381b6ece19cac148c784c5b`; the extracted
+`pydantic-monty-runtime==1.7.0`. Its wheel SHA-256 is
+`e7636925b62abb56d411ca49c9be243858e2725c70658d8bd8bd87414901024a`; the extracted
 `monty` executable SHA-256 is
-`f596526655da1026bfbd928e4fa26bdbbe461e3130a351cea77208acd2bae140`.
+`8b82cdca3d0caf1be04df071f4fa349e7d033cff83393cc7fc850ac2b59fd4ba`.
 The Host verifies the executable hash before opening mutable Host state and
 refuses a different worker. `rust-toolchain.toml` pins the build to Rust 1.98.1;
 rustup installs it on the first `cargo` command in the checkout.
@@ -153,15 +153,15 @@ Stage and verify the worker before setting a Host configuration field:
 
 ```sh
 monty_stage=$(mktemp -d)
-python3 -m pip download --pre --no-deps --only-binary=:all: \
-  --dest "$monty_stage" 'pydantic-monty-runtime==1.0.0b2'
-monty_wheel="$monty_stage/pydantic_monty_runtime-1.0.0b2-py3-none-manylinux_2_28_x86_64.whl"
+python3 -m pip download --no-deps --only-binary=:all: \
+  --dest "$monty_stage" 'pydantic-monty-runtime==1.7.0'
+monty_wheel="$monty_stage/pydantic_monty_runtime-1.7.0-py3-none-manylinux_2_28_x86_64.whl"
 sha256sum "$monty_wheel"
 unzip -j "$monty_wheel" \
-  'pydantic_monty_runtime-1.0.0b2.data/scripts/monty' -d "$monty_stage"
+  'pydantic_monty_runtime-1.7.0.data/scripts/monty' -d "$monty_stage"
 sha256sum "$monty_stage/monty"
 sudo install -D -o root -g root -m 0755 "$monty_stage/monty" \
-  /opt/renoa/libexec/monty/f596526655da1026bfbd928e4fa26bdbbe461e3130a351cea77208acd2bae140/monty
+  /opt/renoa/libexec/monty/8b82cdca3d0caf1be04df071f4fa349e7d033cff83393cc7fc850ac2b59fd4ba/monty
 ```
 
 Compare both printed hashes with the values above before installing. Use an
