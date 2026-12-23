@@ -387,6 +387,7 @@ async fn host_local_turn_without_peer_command_refuses_message_agent_cleanly() {
         super::TurnCommands {
             command_id: Some(renoa_kernel::CommandId::new()),
             peer_command_id: None,
+            direct_principal: None,
         },
         crate::speaker::ToolAccess::Granted,
     )

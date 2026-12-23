@@ -31,6 +31,7 @@ fn setup() -> (
         command: None,
         workspace: dir.path().to_path_buf(),
         principal: Some(Uuid::new_v4()),
+        direct_principal: None,
         site_origin: None,
     });
     (dir, tools)

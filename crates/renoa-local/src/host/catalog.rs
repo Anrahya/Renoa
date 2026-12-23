@@ -69,7 +69,7 @@ pub(crate) use time_plugin::restore_schema_40;
 #[cfg(test)]
 pub(crate) use upstox_plugin::restore_schema_59;
 
-const SCHEMA_VERSION: u32 = 61;
+const SCHEMA_VERSION: u32 = 62;
 pub(crate) use renoa_home::HOST_DATABASE_PATH as HOST_DATABASE;
 
 #[derive(Debug, Error)]
@@ -270,6 +270,10 @@ fn upgrade(
     if version < 61 {
         automation_checks::add_cooldown(transaction)?;
     }
+    if version < 62 {
+        crate::host::owner_rhythm::initialize(transaction)?;
+        crate::plugins::host::memory::nudge_budget::initialize(transaction)?;
+    }
     Ok(purged)
 }
 
@@ -290,7 +294,7 @@ fn initialize_connection(connection: &mut Connection) -> Result<(), HostCatalogE
             transaction.commit()?;
             Ok(())
         }
-        28..=60 => {
+        28..=61 => {
             let metadata = transaction.query_row(
                 "SELECT schema_version FROM host_metadata WHERE singleton = 1",
                 [],
@@ -332,6 +336,8 @@ fn initialize_connection(connection: &mut Connection) -> Result<(), HostCatalogE
             crate::host::feed::add_wakes(&transaction)?;
             memory_reminders::add_reminders(&transaction)?;
             registry_sync::record_sync_failures(&transaction)?;
+            crate::host::owner_rhythm::initialize(&transaction)?;
+            crate::plugins::host::memory::nudge_budget::initialize(&transaction)?;
             transaction.execute(
                 "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
                 [SCHEMA_VERSION],
@@ -413,6 +419,16 @@ fn restrict_file_mode(path: &Path, optional: bool) -> Result<(), HostCatalogErro
 #[cfg(not(unix))]
 fn restrict_database_permissions(_path: &Path) -> Result<(), HostCatalogError> {
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn restore_schema_61(connection: &Connection) {
+    connection
+        .execute_batch(
+            "DROP TABLE IF EXISTS host_owner_activity;
+             DROP TABLE IF EXISTS host_memory_nudge_state;",
+        )
+        .expect("restore schema 61");
 }
 
 #[cfg(test)]

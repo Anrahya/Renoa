@@ -1738,3 +1738,52 @@ fn cached_reader_recovers_from_panicking_or_non_autocommit_op_and_detects_schema
     });
     assert!(matches!(drift_err, Err(HostCatalogError::Invalid(_))));
 }
+
+#[test]
+fn schema_62_upgrades_from_61_and_supports_cutover_idempotently() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("host.sqlite3");
+    initialize(&database).expect("init schema 62");
+    {
+        let conn = open_verified(&database).expect("open 62");
+        super::restore_schema_61(&conn);
+        conn.execute_batch(
+            "UPDATE host_metadata SET schema_version = 61 WHERE singleton = 1;
+             PRAGMA user_version = 61;",
+        )
+        .expect("mark schema 61");
+    }
+    initialize(&database).expect("upgrade 61 -> 62");
+    initialize(&database).expect("reopen 62");
+    let conn = open_verified(&database).expect("verify 62");
+    for table in ["host_owner_activity", "host_memory_nudge_state"] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("table exists");
+        assert_eq!(count, 0, "{table} starts empty");
+    }
+    drop(conn);
+
+    // Also prove cutover path upgrades 61 -> 62 cleanly.
+    {
+        let conn = rusqlite::Connection::open(&database).expect("open raw");
+        super::restore_schema_61(&conn);
+        conn.execute_batch(
+            "UPDATE host_metadata SET schema_version = 61 WHERE singleton = 1;
+             PRAGMA user_version = 61;",
+        )
+        .expect("mark schema 61 for cutover");
+    }
+    cutover(&database).expect("cutover 61 -> 62");
+    let conn = open_verified(&database).expect("verify after cutover");
+    for table in ["host_owner_activity", "host_memory_nudge_state"] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .expect("table exists after cutover");
+        assert!(exists, "{table} exists after cutover");
+    }
+}

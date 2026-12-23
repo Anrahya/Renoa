@@ -415,9 +415,10 @@ it; a crash between leaves an open item.
 line of 1 to 140 characters with the sequence it was written through, while no
 open `ask` or `problem` is newer than that sequence; otherwise it is the Host's
 line from the count of open items that need the owner ("2 things need you.",
-or "All quiet."). Only `set_today`, in a heartbeat's run, writes a sentence
-(see "Reaching the owner"); it stands through the newest sequence the feed held
-when it was written.
+or "All quiet."). `set_today` writes a sentence on direct owner turns of the
+Host's main agent (when `host_memory_conversations` names that single owner)
+or during any agent's own heartbeat run (see "Reaching the owner"); it stands
+through the newest sequence the feed held when it was written.
 
 An item is kept 30 days from its creation, and the feed keeps its newest 200;
 an open item that needs the owner, an `ask` or a `problem`, is exempt from
@@ -543,36 +544,65 @@ reconcile across `renoa-node` restarts without interrupting live processes: befo
 then re-checks each app under its lock and stops units no app owns.
 
 An agent's heartbeat is `renoa.owner`'s trigger: a steady check-in at
-minute 0 every `heartbeat_hours` from 08:00 to 22:00 in the agent's
-`renoa.time` zone (or the notebook zone when `renoa.memory` is active), falling
+minute 0 every `heartbeat_hours` across the agent's waking hours (in its
+`renoa.time` zone, or the notebook zone when `renoa.memory` is active), falling
 back to UTC for a zone without an IANA name, plus an optional one-shot idle
 check-in `idle_check_minutes` after the owner's last message in a single-principal
 conversation. The setting is `renoa.owner`'s,
-`{"heartbeat_hours": n, "idle_check_minutes": m}` with `n` from 0 to 24 and `m`
-from 0 to 240 (0 turns idle check off). For the main agent, when unset it defaults to every 3 hours with
-a 30-minute idle check-in; for other agents it defaults to off until the owner
-sets it with `PUT /v1/host/agents/{id}/heartbeat`
-(`{operation_id, heartbeat_hours}`, which returns `{heartbeat_hours}`, as `GET`
-does), or the agent sets it with `plugin_manage`. No heartbeat runs while the
-plugin is off for the agent; the scheduler converges a change before it next
-admits a run, and keeps a heartbeat it no longer wants disabled. Like
+`{"heartbeat_hours": n, "idle_check_minutes": m, "quiet_hours": "auto" | "off" | {"start_hour": h1, "end_hour": h2}}`
+with `n` from 0 to 24, `m` from 0 to 240 (0 turns idle check off), and
+`quiet_hours` defaulting to `"auto"` (`start_hour` and `end_hour` distinct
+integers in `0..=23`). Under `"auto"`, the Host records 1-minute-coalesced UTC
+owner activity buckets in `host_owner_activity` (schema 62, 21-day retention)
+from direct messages to the main agent and feed `see`/`dismiss` state changes,
+and infers the quietest 8-hour local window once at least 4 distinct active days
+and 16 buckets fall in the trailing 14 days (falling back to 22:00–08:00 for
+heartbeat scheduling before then). Turning `renoa.owner` off disables quiet-hours
+wake holding as well as heartbeats. A 90-minute live-awake override treats the
+owner as awake while actively interacting even inside quiet hours. For the main
+agent, when unset it defaults to every 3 hours with a 30-minute idle check-in;
+for other agents it defaults to off until the owner sets it with
+`PUT /v1/host/agents/{id}/heartbeat` (`{operation_id, heartbeat_hours}`, which
+returns `{heartbeat_hours}`, as `GET` does, preserving `idle_check_minutes` and
+`quiet_hours`), or the agent sets it with `plugin_manage`. No heartbeat runs
+while the plugin is off for the agent; the scheduler converges a change before
+it next admits a run, and keeps a heartbeat it no longer wants disabled. Like
 `renoa.memory`'s triggers, a heartbeat runs inside the Host (`HOST_RUN`) as a
 background turn rather than through the coordinator, targeting the agent's
 latest single-principal `renoa.memory` conversation when one exists (and an
-isolated session otherwise). Its raw prompt and tool steps stay out of the chat
-surface and collapse in later LLM context to a compact receipt (or nothing on a
-no-op), and incoming owner activity preempts an in-flight heartbeat cleanly.
-An agent whose settings cannot be read, such as a zone the Host no longer knows,
-has no heartbeat and is logged as `heartbeat_unschedulable`. It makes no feed
-item of its own, as no plugin's run does: only what its `notify_owner` and
-`ask_owner` calls write reaches the owner. `set_today` takes one `sentence`, one
-line of at most 140 characters, and refuses any turn that is not a run of the
-calling agent's heartbeat, which it knows by the run's id being the command's.
+isolated session otherwise). Steady heartbeats skip during quiet hours unless
+the live-awake override applies, and receive a bounded read-only
+`<active_watches>` digest of armed Code Mode watches, recurring automations,
+follow-ups, and 24-hour run outcomes (no duplicate watchlist store). Pending
+`next_session` (`notify`) nudges are budgeted and decayed via
+`host_memory_nudge_state` (schema 62): at most 1 per fresh human return and 2
+per local day, expiring untimed nudges after 14 days from first sight or 4
+separate surfaced days without action. On heartbeats, only nudges explicitly
+handled or dismissed via `memory_nudge` count against the daily budget (silent
+or unrelated `notify_owner` heartbeats do not), and `first_seen_ms`
+initialization and expiry run when a clean heartbeat finishes. Its raw prompt
+and tool steps stay out of the chat surface and collapse in later LLM context
+to a compact receipt (or nothing on a no-op), and incoming owner activity
+preempts an in-flight heartbeat cleanly. An agent whose settings cannot be
+read, such as a zone the Host no longer knows, has no heartbeat and is logged
+as `heartbeat_unschedulable`. It makes no feed item of its own, as no plugin's
+run does: only what its `notify_owner` and `ask_owner` calls write reaches the
+owner. `set_today` takes one `sentence`, one line of at most 140 characters,
+and works on direct turns of the single known owner on the Host's main agent
+(failing closed when zero or multiple principals exist in
+`host_memory_conversations`, on peer/unidentified/guest turns, and on
+non-heartbeat automations) or during the calling agent's own heartbeat
+(recognized by the run's id being the command's); other turns are refused.
 The scheduler's liveness heartbeat is a different thing.
 
 An open item whose urgency is `soon` or `now` is owed a wake of the owner's
 phone; `whenever` never wakes it, and an item answered or dismissed first is
-owed nothing. The node that serves the Host reads the owed items every second,
+owed nothing. During quiet hours (when not overridden by recent owner activity),
+`HostFeed::owed_wakes` holds `soon` items until the owner wakes up while letting
+`now` ring through immediately; under `"auto"` before enough activity history
+accumulates, `soon` items are not held. Once awake, any `soon` item already
+covered by `seen_through` is skipped. The node that serves the Host reads the
+owed items every second,
 oldest first, and asks the coordinator for each with `request_wake` under the
 item's id, `now` as a ring and `soon` as the wake a reply sends. The Android
 app shows a ring at once; Home lists the feed, read when the app connects and

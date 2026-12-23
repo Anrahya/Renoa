@@ -30,6 +30,14 @@ pub(super) struct FrozenHeartbeat {
     pub(super) local_now: String,
     pub(super) quiet_session_ids: Vec<String>,
     pub(super) quiet_timed: Vec<(String, String)>,
+    #[serde(default)]
+    pub(super) now_ms: i64,
+    #[serde(default)]
+    pub(super) expired_session_ids: Vec<String>,
+    #[serde(default)]
+    pub(super) observed_session_ids: Vec<String>,
+    #[serde(default)]
+    pub(super) selected_session_ids: Vec<String>,
     /// Set once `close_stale` has settled this pin in the kernel, so later
     /// owner turns do not re-replay it while waiting for the scheduler to
     /// finalize the automation run.

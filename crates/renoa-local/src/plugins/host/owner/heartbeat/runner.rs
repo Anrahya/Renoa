@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     AgentSession, AutomationRun, LocalHost, LocalHostError, LocalTurnOutcome, RunStatus,
-    host::catalog,
+    host::{catalog, owner_rhythm},
     plugins::{
         PluginError,
         host::{
@@ -108,20 +108,28 @@ async fn run_fresh(
     let agent = run.agent_id;
     let is_idle = run.automation_id == idle_id(agent);
     let database = host.database().to_path_buf();
-    let (enabled, steady_hours, idle_min, conversation) =
+    let (enabled, steady_hours, idle_min, conversation, quiet_now) =
         tokio::task::spawn_blocking(move || -> Result<_, PluginError> {
             let db = catalog::open_verified(&database)?;
             let enabled = state::enabled_in(&db, agent, HostPluginId::Owner)?;
             let steady_hours = hours(&db, agent)?;
             let idle_min = idle_minutes(&db, agent)?;
             let conversation = latest_conversation(&db, agent)?;
-            Ok((enabled, steady_hours, idle_min, conversation))
+            let quiet_now = if is_idle {
+                false
+            } else {
+                owner_rhythm::is_quiet_for_heartbeat(&db, agent, now_ms)?.is_quiet()
+            };
+            Ok((enabled, steady_hours, idle_min, conversation, quiet_now))
         })
         .await?
         .map_err(LocalHostError::from)?;
 
     if !enabled || steady_hours == 0 || (is_idle && idle_min == 0) {
         return Ok(skipped("Heartbeat is turned off for this agent."));
+    }
+    if quiet_now {
+        return Ok(skipped("Owner is in quiet hours; skipped."));
     }
     if let Some(reason) = guard_activity(conversation.as_ref(), is_idle, idle_min, now_ms) {
         return Ok(skipped(reason));
@@ -165,6 +173,10 @@ async fn run_fresh(
             .into_iter()
             .map(|(id, due)| (id, due.to_string()))
             .collect(),
+        now_ms,
+        expired_session_ids: built.expired_session_ids,
+        observed_session_ids: built.observed_session_ids,
+        selected_session_ids: built.selected_session_ids,
         closed: false,
     };
     let data_directory = host.home().path().to_path_buf();
@@ -260,21 +272,25 @@ async fn settle_frozen(
             // Only mark quiet nudges fired when the turn stopped cleanly with
             // zero tool failures; if a tool failed (e.g. expired auth), keep
             // the quiet nudges live so a later heartbeat retries once fixed.
+            let has_nudge_updates = !pin.quiet_session_ids.is_empty()
+                || !pin.quiet_timed.is_empty()
+                || !pin.expired_session_ids.is_empty()
+                || pin.now_ms != 0;
             if failed == 0
                 && let Some(principal) = pin.principal
-                && (!pin.quiet_session_ids.is_empty() || !pin.quiet_timed.is_empty())
+                && has_nudge_updates
             {
+                let database = host.database().to_path_buf();
                 let data_directory = host.home().path().to_path_buf();
+                let surfaced_ids = prompt::surfaced_from_turn(messages, &pin.selected_session_ids);
                 let pin = pin.clone();
                 let recorded = tokio::task::spawn_blocking(move || {
-                    let local_now = pin.parsed_local_now()?;
-                    let timed = pin.parsed_quiet_timed()?;
-                    record_quiet_fired(
+                    prompt::settle_nudges(
+                        &database,
                         &data_directory,
                         principal,
-                        local_now,
-                        &pin.quiet_session_ids,
-                        &timed,
+                        &pin,
+                        &surfaced_ids,
                     )
                 })
                 .await?;
@@ -282,7 +298,7 @@ async fn settle_frozen(
                     renoa_telemetry::event(
                         "renoa.host",
                         "warn",
-                        "heartbeat_quiet_nudge_unrecorded",
+                        "heartbeat_nudge_settle_failed",
                         &serde_json::json!({
                             "agent_id": agent,
                             "principal_id": principal,
@@ -455,29 +471,4 @@ fn latest_conversation(
         workspace: PathBuf::from(workspace),
         last_activity_ms,
     }))
-}
-
-fn record_quiet_fired(
-    data_directory: &std::path::Path,
-    principal: Uuid,
-    now: jiff::civil::DateTime,
-    session_ids: &[String],
-    timed: &[(String, jiff::civil::DateTime)],
-) -> Result<(), PluginError> {
-    let Some(memory) = memory::for_jobs(data_directory, principal)
-        .map_err(|error| PluginError::Unavailable(error.to_string()))?
-    else {
-        return Ok(());
-    };
-    for id in session_ids {
-        memory
-            .record_fired(id, None, now)
-            .map_err(|error| PluginError::Unavailable(error.to_string()))?;
-    }
-    for (id, due) in timed {
-        memory
-            .record_fired(id, Some(*due), now)
-            .map_err(|error| PluginError::Unavailable(error.to_string()))?;
-    }
-    Ok(())
 }

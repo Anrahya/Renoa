@@ -306,22 +306,34 @@ pub(crate) fn asks_answered(
     )
 }
 
-/// Marks item `id` done at `now_ms` unless it is already. Returns whether the
-/// item exists. A producer marks its own item done this way, as the owner's
-/// dismissal does.
-pub(super) fn done(tx: &Connection, id: Uuid, now_ms: i64) -> rusqlite::Result<bool> {
+/// Outcome of marking a feed item done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DoneState {
+    MarkedDone,
+    AlreadyDone,
+    NotFound,
+}
+
+/// Marks item `id` done at `now_ms` unless it is already. A producer marks its
+/// own item done this way, as the owner's dismissal does.
+pub(super) fn done(tx: &Connection, id: Uuid, now_ms: i64) -> rusqlite::Result<DoneState> {
     let changed = tx.execute(
         "UPDATE host_feed_items SET done_at_ms = ?2 WHERE id = ?1 AND done_at_ms IS NULL",
         params![id.to_string(), now_ms],
     )?;
     if changed > 0 {
-        return Ok(true);
+        return Ok(DoneState::MarkedDone);
     }
-    tx.query_row(
+    let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM host_feed_items WHERE id = ?1)",
         [id.to_string()],
         |row| row.get(0),
-    )
+    )?;
+    Ok(if exists {
+        DoneState::AlreadyDone
+    } else {
+        DoneState::NotFound
+    })
 }
 
 struct NewItem<'a> {

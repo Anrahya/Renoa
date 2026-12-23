@@ -202,14 +202,24 @@ impl HostFeed {
     }
 
     /// The open items whose urgency wakes the owner's phone and whose wake
-    /// was not yet acknowledged, oldest first, a page at a time.
+    /// was not yet acknowledged, oldest first, a page at a time. During quiet
+    /// hours only `now` items are returned; `soon` items are held until awake
+    /// and skipped if already past `seen_through`.
     ///
     /// # Errors
     /// Returns catalog and stored-data failures.
     pub async fn owed_wakes(&self) -> Result<Vec<FeedWake>, FeedError> {
+        self.owed_wakes_at(jiff::Timestamp::now().as_millisecond())
+            .await
+    }
+
+    pub(crate) async fn owed_wakes_at(&self, now_ms: i64) -> Result<Vec<FeedWake>, FeedError> {
         let database = self.database.clone();
         let reader = Arc::clone(&self.reader);
-        tokio::task::spawn_blocking(move || reader.query(&database, wakes::owed_on)).await?
+        tokio::task::spawn_blocking(move || {
+            reader.query(&database, |db| wakes::owed_on(db, now_ms))
+        })
+        .await?
     }
 
     /// Records that the coordinator acknowledged item `id`'s wake at

@@ -32,6 +32,7 @@ pub(crate) mod fixtures;
 pub(crate) mod jobs;
 pub(crate) mod nightly;
 pub(crate) mod note_pass;
+pub(crate) mod nudge_budget;
 pub(crate) mod pass;
 pub(crate) mod reminders;
 pub(crate) mod sessions;

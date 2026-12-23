@@ -23,6 +23,9 @@ pub(crate) struct RuntimeRequest<'a> {
     /// `None` for Host-local runs (such as heartbeat or note pass) that have no
     /// coordinator `from_command`.
     pub(crate) peer_command_id: Option<CommandId>,
+    /// The known human directly authoring this prompt (`None` for peer agents,
+    /// guests, unidentified speakers, and background runs).
+    pub(crate) direct_principal: Option<uuid::Uuid>,
     pub(crate) model: &'a ModelChoice,
     pub(crate) reasoning: ReasoningLevel,
     pub(crate) workspace: &'a LocalWorkspace,
@@ -35,6 +38,7 @@ pub(crate) struct RuntimeRequest<'a> {
 struct TurnCommands {
     command_id: Option<CommandId>,
     peer_command_id: Option<CommandId>,
+    direct_principal: Option<uuid::Uuid>,
 }
 
 /// Resolves one agent's runtime from its stored definition.
@@ -51,6 +55,7 @@ pub(crate) async fn resolve_runtime(
         session_id,
         command_id,
         peer_command_id,
+        direct_principal,
         model,
         reasoning,
         workspace,
@@ -65,6 +70,7 @@ pub(crate) async fn resolve_runtime(
         TurnCommands {
             command_id,
             peer_command_id,
+            direct_principal,
         },
         tools,
     )?);
@@ -233,6 +239,7 @@ pub(crate) fn protocol_bindings(
         TurnCommands {
             command_id,
             peer_command_id: command_id,
+            direct_principal: None,
         },
         access,
         git,
@@ -272,6 +279,7 @@ fn protocol_bindings_with_commands(
             command: command_id,
             workspace: workspace.to_path_buf(),
             principal: definition.principal(),
+            direct_principal: commands.direct_principal,
             site_origin: host.site_origin.clone(),
         },
     ));

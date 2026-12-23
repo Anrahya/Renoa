@@ -404,6 +404,7 @@ impl AgentSession {
                 session_id: renoa_kernel::SessionId::from_uuid(self.id),
                 command_id: None,
                 peer_command_id: None,
+                direct_principal: None,
                 model,
                 reasoning,
                 workspace: &workspace,

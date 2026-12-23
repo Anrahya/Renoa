@@ -153,6 +153,7 @@ impl LocalHost {
                 session_id,
                 command_id: None,
                 peer_command_id: None,
+                direct_principal: None,
                 model,
                 reasoning,
                 workspace: &workspace,

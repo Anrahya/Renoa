@@ -133,6 +133,10 @@ pub(super) fn list(database: &Path, before: Option<i64>) -> Result<FeedPage, Fee
 }
 
 pub(super) fn see(database: &Path, through: u64) -> Result<FeedSeen, FeedError> {
+    see_at(database, through, jiff::Timestamp::now().as_millisecond())
+}
+
+pub(super) fn see_at(database: &Path, through: u64, now_ms: i64) -> Result<FeedSeen, FeedError> {
     let mut db = catalog::open_verified(database)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let newest = newest(&tx)?;
@@ -140,12 +144,23 @@ pub(super) fn see(database: &Path, through: u64) -> Result<FeedSeen, FeedError> 
         .ok()
         .filter(|through| *through <= newest)
         .ok_or(FeedError::AheadOfFeed { through, newest })?;
+    let previous_seen: i64 = tx
+        .query_row(
+            "SELECT seen_through FROM host_feed_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
     tx.execute(
         "INSERT INTO host_feed_state(singleton, seen_through) VALUES (1, ?1)
          ON CONFLICT(singleton) DO UPDATE SET seen_through = max(seen_through, excluded.seen_through)",
         [through],
     )?;
     let (seen_through, unread) = read_state(&tx)?;
+    if through > previous_seen {
+        crate::host::owner_rhythm::record_activity(&tx, now_ms)?;
+    }
     tx.commit()?;
     Ok(FeedSeen {
         seen_through,
@@ -156,14 +171,24 @@ pub(super) fn see(database: &Path, through: u64) -> Result<FeedSeen, FeedError> 
 pub(super) fn dismiss(database: &Path, id: Uuid, now_ms: i64) -> Result<FeedItem, FeedError> {
     let mut db = catalog::open_verified(database)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !produce::done(&tx, id, now_ms)? {
-        return Err(FeedError::NotFound(id));
-    }
+    let marked = match produce::done(&tx, id, now_ms)? {
+        produce::DoneState::MarkedDone => true,
+        produce::DoneState::AlreadyDone => false,
+        produce::DoneState::NotFound => return Err(FeedError::NotFound(id)),
+    };
     let dismissed = tx.query_row(
         &format!("SELECT {ITEM_COLUMNS} WHERE i.id = ?1"),
         [id.to_string()],
         item,
     )?;
+    if marked
+        && crate::host::owner_rhythm::within_future_skew(
+            now_ms,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+    {
+        crate::host::owner_rhythm::record_activity(&tx, now_ms)?;
+    }
     tx.commit()?;
     Ok(dismissed)
 }

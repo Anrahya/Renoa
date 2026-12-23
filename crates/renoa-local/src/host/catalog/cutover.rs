@@ -61,7 +61,7 @@ fn migrate(
         transaction.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
     match version {
         SCHEMA_VERSION => {}
-        57..=60 => {
+        57..=61 => {
             if version < 58 {
                 crate::library::initialize(&transaction)?;
             }
@@ -71,7 +71,11 @@ fn migrate(
             if version < 60 {
                 super::upstox_plugin::admit_upstox_plugin(&transaction)?;
             }
-            super::automation_checks::add_cooldown(&transaction)?;
+            if version < 61 {
+                super::automation_checks::add_cooldown(&transaction)?;
+            }
+            crate::host::owner_rhythm::initialize(&transaction)?;
+            crate::plugins::host::memory::nudge_budget::initialize(&transaction)?;
             transaction.execute(
                 "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
                 [SCHEMA_VERSION],
@@ -124,6 +128,8 @@ fn migrate(
             super::mcp_stdio::upgrade(&transaction)?;
             crate::library::initialize(&transaction)?;
             super::automation_checks::upgrade(&transaction)?;
+            crate::host::owner_rhythm::initialize(&transaction)?;
+            crate::plugins::host::memory::nudge_budget::initialize(&transaction)?;
             transaction.execute(
                 "UPDATE host_metadata SET schema_version=?1 WHERE singleton=1",
                 [SCHEMA_VERSION],
