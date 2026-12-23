@@ -44,6 +44,7 @@ fn fixture() -> Fixture {
         command: None,
         workspace: workspace.clone(),
         principal: Some(person),
+        direct_principal: Some(person),
         site_origin: None,
     });
     Fixture {

@@ -245,6 +245,18 @@ async fn a_heartbeat_reaches_the_owner_only_through_its_tools() {
         host.set_heartbeat_hours(fixture.agent_id, 1, Uuid::new_v4())
             .await
             .expect("turn the heartbeat on");
+        let catalog = rusqlite::Connection::open(host.home().host_database()).expect("catalog");
+        assert_eq!(
+            catalog
+                .execute(
+                    "UPDATE host_agent_plugin_settings
+                     SET settings_json = '{\"heartbeat_hours\":1,\"quiet_hours\":\"off\"}'
+                     WHERE agent_id = ?1 AND plugin_id = 'renoa.owner'",
+                    [fixture.agent_id.to_string()],
+                )
+                .expect("disable quiet hours for deterministic wall-clock test"),
+            1
+        );
         let now = renoa_local::TurnObservation::now()
             .expect("now")
             .unix_milliseconds();
@@ -253,7 +265,6 @@ async fn a_heartbeat_reaches_the_owner_only_through_its_tools() {
             .next_run(now, false)
             .await
             .expect("converge the heartbeat");
-        let catalog = rusqlite::Connection::open(host.home().host_database()).expect("catalog");
         let heartbeat: String = catalog
             .query_row(
                 "SELECT automation_id FROM host_plugin_triggers WHERE plugin_id = 'renoa.owner'",

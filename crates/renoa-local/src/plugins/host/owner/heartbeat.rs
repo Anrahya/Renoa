@@ -3,10 +3,12 @@
 //! waking-hours cadence plus an optional one-shot idle check after the owner
 //! goes quiet.
 //!
-//! For the Host's main agent, heartbeat defaults to every 3 hours between
-//! 08:00 and 22:00 plus a 30-minute idle check; for other agents it stays off
-//! until explicitly configured. Setting `heartbeat_hours` to 0 turns both off.
-//! `set_today` works only inside a heartbeat run ([`is_run`]).
+//! For the Host's main agent, heartbeat defaults to every 3 hours during
+//! waking hours (learned from owner activity, falling back to 08:00-22:00)
+//! plus a 30-minute idle check; for other agents it stays off until explicitly
+//! configured. Setting `heartbeat_hours` to 0 turns both off. `set_today` works
+//! on direct turns of the single known owner on the Host's main agent or inside
+//! an agent's heartbeat run ([`is_run`]).
 //!
 //! This is not the scheduler's liveness heartbeat (`host_automation_scheduler`).
 
@@ -19,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     AutomationSchedule, AutomationSpec,
-    host::definition::main_agent,
+    host::{definition::main_agent, owner_rhythm},
     plugins::{
         PluginError,
         host::{HostPluginId, settings, state, time::TimeSettings, triggers},
@@ -32,6 +34,8 @@ pub(crate) mod receipt;
 mod runner;
 
 pub(crate) use pin::remove as remove_pin;
+#[cfg(test)]
+pub(crate) use prompt::{prompt_for_test, surfaced_from_turn as surfaced_from_turn_for_test};
 pub(crate) use runner::{close_stale, run};
 
 const NAME: &str = "Heartbeat";
@@ -39,11 +43,6 @@ const IDLE_NAME: &str = "Heartbeat (idle check)";
 const TASK: &str =
     "Run the owner heartbeat check-in quietly in the agent's latest owner conversation.";
 const IDLE_TASK: &str = "Run the one-shot quiet idle check-in after owner inactivity.";
-
-/// The first and last hour of the waking day a steady heartbeat runs in, in the
-/// agent's zone.
-const FIRST_HOUR: u8 = 8;
-const LAST_HOUR: u8 = 22;
 
 /// Default steady cadence for the Host's main agent when unset.
 pub(crate) const DEFAULT_MAIN_HOURS: u8 = 3;
@@ -58,7 +57,8 @@ const MOST_IDLE_MINUTES: u16 = 240;
 const IDLE_STALE_MS: i64 = 2 * 3_600_000;
 
 /// The settings `renoa.owner` accepts. Absent fields use the defaults for the
-/// Host's main agent (3h steady, 30m idle check) and stay off for other agents.
+/// Host's main agent (3h steady, 30m idle check, `quiet_hours: "auto"`) and
+/// stay off for other agents.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnerSettings {
@@ -66,6 +66,8 @@ pub(crate) struct OwnerSettings {
     heartbeat_hours: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_check_minutes: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quiet_hours: Option<owner_rhythm::QuietPolicy>,
 }
 
 impl OwnerSettings {
@@ -73,7 +75,7 @@ impl OwnerSettings {
     pub(crate) fn validate(value: Value) -> Result<Self, PluginError> {
         let invalid = || {
             PluginError::Invalid(format!(
-                "renoa.owner takes {{\"heartbeat_hours\": n, \"idle_check_minutes\": m}}: heartbeat_hours is 1 to {MOST_HOURS} between {FIRST_HOUR}:00 and {LAST_HOUR}:00 (0 turns heartbeat off); idle_check_minutes is 1 to {MOST_IDLE_MINUTES} minutes after inactivity (0 turns idle check off)."
+                "renoa.owner takes {{\"heartbeat_hours\": n, \"idle_check_minutes\": m, \"quiet_hours\": \"auto\" | \"off\" | {{\"start_hour\": h1, \"end_hour\": h2}}}}: heartbeat_hours is 1 to {MOST_HOURS} (0 turns heartbeat off); idle_check_minutes is 1 to {MOST_IDLE_MINUTES} minutes after inactivity (0 turns idle check off); quiet_hours start_hour and end_hour are distinct integers from 0 to 23."
             ))
         };
         let settings: Self = serde_json::from_value(value).map_err(|_| invalid())?;
@@ -89,8 +91,15 @@ impl OwnerSettings {
         Ok(settings)
     }
 
+    pub(crate) const fn quiet_hours(&self) -> owner_rhythm::QuietPolicy {
+        match self.quiet_hours {
+            Some(policy) => policy,
+            None => owner_rhythm::QuietPolicy::Auto,
+        }
+    }
+
     /// These settings with the heartbeat `hours` apart; 0 is off. Preserves
-    /// any stored `idle_check_minutes` from `existing`.
+    /// any stored `idle_check_minutes` and `quiet_hours` from `existing`.
     pub(crate) fn with_heartbeat_preserving(
         existing: Value,
         hours: u8,
@@ -163,7 +172,7 @@ pub(crate) fn wanted(
         if !state::enabled_in(db, agent, HostPluginId::Owner)? {
             continue;
         }
-        match steady_spec(db, agent) {
+        match steady_spec(db, agent, now_ms) {
             Ok(Some(spec)) => wanted.push((steady_id(agent), spec)),
             Ok(None) => continue,
             Err(PluginError::Invalid(error)) => {
@@ -187,18 +196,31 @@ pub(crate) fn wanted(
 }
 
 /// `agent`'s steady heartbeat, or `None` while it is off.
-fn steady_spec(db: &Connection, agent: AgentId) -> Result<Option<AutomationSpec>, PluginError> {
+fn steady_spec(
+    db: &Connection,
+    agent: AgentId,
+    now_ms: i64,
+) -> Result<Option<AutomationSpec>, PluginError> {
     let hours = hours(db, agent)?;
     if hours == 0 {
         return Ok(None);
     }
     let zone = TimeSettings::zone_of(db, Some(agent))?;
+    let cron_hours: Vec<u8> = match owner_rhythm::resolve_heartbeat_window(db, agent, now_ms)? {
+        Some((window, _)) => window.waking_hours_with_step(hours),
+        None => (0_u8..24).step_by(usize::from(hours)).collect(),
+    };
+    let hour_list = cron_hours
+        .into_iter()
+        .map(|h| h.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     Ok(Some(AutomationSpec {
         agent_id: agent,
         name: NAME.to_owned(),
         prompt: TASK.to_owned(),
         schedule: AutomationSchedule::Cron {
-            expression: format!("0 {FIRST_HOUR}-{LAST_HOUR}/{hours} * * *"),
+            expression: format!("0 {hour_list} * * *"),
             timezone: zone.iana_name().unwrap_or("UTC").to_owned(),
         },
         enabled: true,

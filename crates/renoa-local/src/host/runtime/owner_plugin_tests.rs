@@ -362,6 +362,7 @@ async fn a_replay_keeps_one_item_and_an_unsaved_ask_lets_the_turn_go_on() {
             command: Some(renoa_kernel::CommandId::new()),
             workspace: root.to_path_buf(),
             principal: None,
+            direct_principal: None,
             site_origin: None,
         })
     };
@@ -466,7 +467,7 @@ async fn deleting_a_conversation_removes_its_asks() {
 }
 
 const HOUR_MS: i64 = 3_600_000;
-const NOT_A_HEARTBEAT: &str = "set_today only works during your heartbeat, and this turn is not one. To tell the owner something now, use notify_owner.";
+const NOT_ALLOWED_TODAY: &str = "set_today works on direct turns of the single known owner on the Host's main agent or during your own heartbeat, and this turn is neither. To tell the owner something now, use notify_owner.";
 
 fn now_ms() -> i64 {
     TurnObservation::now().expect("now").unix_milliseconds()
@@ -493,9 +494,15 @@ fn heartbeat(host: &LocalHost, agent: renoa_kernel::AgentId) -> Option<(serde_js
 
 fn every(hours: u8) -> serde_json::Value {
     let zone = jiff::tz::TimeZone::try_system().unwrap_or(jiff::tz::TimeZone::UTC);
+    let expr = match hours {
+        2 => "0 8,10,12,14,16,18,20 * * *",
+        3 => "0 8,11,14,17,20 * * *",
+        6 => "0 8,14,20 * * *",
+        _ => panic!("unexpected test interval {hours}"),
+    };
     json!({
         "kind": "cron",
-        "expression": format!("0 8-22/{hours} * * *"),
+        "expression": expr,
         "timezone": zone.iana_name().unwrap_or("UTC"),
     })
 }
@@ -575,32 +582,141 @@ async fn a_heartbeat_follows_its_agents_setting_and_switch() {
     );
 }
 
-/// A heartbeat's run goes to its agent, quiet, on a task of its own, with
-/// the standing task; `set_today` refuses in any other turn, a run of the
-/// agent's other automations and another agent's turn under the run's id
-/// included, and sets the Today line in that one. `renoa.memory` is off, so
-/// no nightly run is due before the heartbeat.
+fn insert_conv_row(
+    database: &std::path::Path,
+    agent: renoa_kernel::AgentId,
+    principal: Uuid,
+    workspace: &std::path::Path,
+    at_ms: i64,
+) {
+    rusqlite::Connection::open(database)
+        .expect("catalog")
+        .execute(
+            "INSERT INTO host_memory_conversations
+             (session_id, agent_id, principal_id, workspace, last_activity_ms, user_chars, range_since_ms, range_since_note)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, 0)",
+            rusqlite::params![
+                Uuid::new_v4().to_string(),
+                agent.to_string(),
+                principal.to_string(),
+                workspace.display().to_string(),
+                at_ms,
+            ],
+        )
+        .expect("insert principal");
+}
+
+async fn current_today(root: &Path) -> String {
+    HostFeed::open(&root.join("data"))
+        .expect("feed")
+        .list(None)
+        .await
+        .expect("list")
+        .today
+}
+
+/// Outside a heartbeat run, `set_today` only succeeds on a direct turn of the
+/// single known owner on the Host's main agent. Zero rows, non-main agents,
+/// peer agents, unidentified speakers, other principals, non-heartbeat
+/// automations, and multi-principal hosts are all refused.
 #[tokio::test]
-async fn set_today_works_only_in_a_run_of_the_agents_heartbeat() {
+async fn set_today_requires_single_known_owner_direct_turn_outside_heartbeat() {
     let directory = tempfile::tempdir().expect("directory");
     let root = directory.path();
     let host = host(root);
     let (agent, session) = renoa(&host, root).await;
-    let owner = Speaker::Principal(Uuid::new_v4());
-    let today = || async {
-        HostFeed::open(&root.join("data"))
-            .expect("feed")
-            .list(None)
-            .await
-            .expect("list")
-            .today
-    };
+    let (scout_session, _) = scout(&host, root).await;
+    let owner_id = Uuid::new_v4();
+    let owner = Speaker::Principal(owner_id);
+    let other_id = Uuid::new_v4();
+    let refused = format!("error: {NOT_ALLOWED_TODAY}");
+
+    assert_eq!(say(&scout_session, owner, "today").await, refused);
+    assert_eq!(say(&session, owner, "today").await, refused, "0 rows");
+    assert_eq!(current_today(root).await, "All quiet.");
+
+    let db = rusqlite::Connection::open(&host.config.database).expect("catalog");
+    db.execute("DELETE FROM host_memory_conversations", [])
+        .expect("reset conv rows");
+    insert_conv_row(
+        &host.config.database,
+        agent,
+        owner_id,
+        &root.join("workspace"),
+        now_ms(),
+    );
 
     assert_eq!(
         say(&session, owner, "today").await,
-        format!("error: {NOT_A_HEARTBEAT}")
+        "The owner's home shows this line now."
     );
-    assert_eq!(today().await, "All quiet.");
+    assert_eq!(current_today(root).await, "Your 3pm call moved to 4.");
+    db.execute("DELETE FROM host_today", [])
+        .expect("clear today");
+    assert_eq!(current_today(root).await, "All quiet.");
+
+    assert_eq!(
+        say(
+            &session,
+            Speaker::PeerAgent {
+                principal: owner_id,
+            },
+            "today",
+        )
+        .await,
+        refused,
+        "peer agent"
+    );
+    assert_eq!(
+        say(&session, Speaker::Unidentified, "today").await,
+        refused,
+        "unidentified"
+    );
+    let ordinary = ordinary_run(&host, agent, now_ms()).await;
+    let LocalTurnOutcome::Completed { output, .. } =
+        turn_as(&session, ordinary, owner, "today").await
+    else {
+        panic!("ordinary run completes");
+    };
+    assert_eq!(output, refused, "non-heartbeat automation");
+    assert_eq!(
+        say(&session, Speaker::Principal(other_id), "today").await,
+        refused,
+        "second principal first turn"
+    );
+
+    insert_conv_row(
+        &host.config.database,
+        agent,
+        other_id,
+        &root.join("workspace"),
+        now_ms(),
+    );
+    assert_eq!(say(&session, owner, "today").await, refused, "2 principals");
+    assert_eq!(current_today(root).await, "All quiet.");
+}
+
+/// Inside an agent's own heartbeat run, `set_today` works even when the main
+/// agent has multiple principals, while refusing ordinary automations and
+/// another agent running under the heartbeat's run id.
+#[tokio::test]
+async fn set_today_works_in_agents_own_heartbeat_and_rejects_others() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let host = host(root);
+    let (agent, session) = renoa(&host, root).await;
+    let (scout_session, _) = scout(&host, root).await;
+    let owner = Speaker::Principal(Uuid::new_v4());
+    let refused = format!("error: {NOT_ALLOWED_TODAY}");
+    for _ in 0..2 {
+        insert_conv_row(
+            &host.config.database,
+            agent,
+            Uuid::new_v4(),
+            &root.join("workspace"),
+            now_ms(),
+        );
+    }
 
     host.set_heartbeat_hours(agent, 1, Uuid::new_v4())
         .await
@@ -648,23 +764,22 @@ async fn set_today_works_only_in_a_run_of_the_agents_heartbeat() {
     );
 
     let digest_run = ordinary_run(&host, agent, due_ms).await;
-    let refused = format!("error: {NOT_A_HEARTBEAT}");
-    for (session, command, what) in [
+    for (target, command, what) in [
         (&session, digest_run, "another automation's run"),
         (
-            &scout(&host, root).await.0,
+            &scout_session,
             due.run.id,
             "another agent under the run's id",
         ),
     ] {
         let LocalTurnOutcome::Completed { output, .. } =
-            turn_as(session, command, owner, "today").await
+            turn_as(target, command, owner, "today").await
         else {
             panic!("{what}: the turn completes");
         };
         assert_eq!(output, refused, "{what}");
     }
-    assert_eq!(today().await, "All quiet.");
+    assert_eq!(current_today(root).await, "All quiet.");
 
     let LocalTurnOutcome::Completed { output, .. } =
         turn_as(&session, due.run.id, owner, "today").await
@@ -672,7 +787,7 @@ async fn set_today_works_only_in_a_run_of_the_agents_heartbeat() {
         panic!("the heartbeat's turn completes");
     };
     assert_eq!(output, "The owner's home shows this line now.");
-    assert_eq!(today().await, "Your 3pm call moved to 4.");
+    assert_eq!(current_today(root).await, "Your 3pm call moved to 4.");
 }
 
 /// Schema 50 lets `renoa.owner` keep settings and triggers, and keeps every
@@ -1046,13 +1161,13 @@ async fn idle_heartbeat_runs_receipted_in_main_chat_and_fires_quiet_nudges() {
     );
 
     // 7. Changing heartbeat_hours via set_heartbeat_hours preserves custom
-    //    idle_check_minutes AND replays idempotently under the same operation
-    //    id even after idle_check_minutes changes again.
+    //    idle_check_minutes and quiet_hours AND replays idempotently under the
+    //    same operation id even after other fields change again.
     crate::plugins::host::settings::configure(
         &host.config.database,
         agent,
         HostPluginId::Owner,
-        json!({"heartbeat_hours": 3, "idle_check_minutes": 45}),
+        json!({"heartbeat_hours": 3, "idle_check_minutes": 45, "quiet_hours": {"start_hour": 11, "end_hour": 19}}),
         "custom-idle",
     )
     .expect("set custom idle");
@@ -1068,6 +1183,14 @@ async fn idle_heartbeat_runs_receipted_in_main_chat_and_fires_quiet_nudges() {
     assert_eq!(
         idle_after, 45,
         "set_heartbeat_hours preserves idle_check_minutes"
+    );
+    let stored_owner =
+        crate::plugins::host::settings::read(&host.config.database, agent, HostPluginId::Owner)
+            .expect("read owner settings");
+    assert_eq!(
+        stored_owner.get("quiet_hours"),
+        Some(&json!({"start_hour": 11, "end_hour": 19})),
+        "set_heartbeat_hours preserves quiet_hours"
     );
     crate::plugins::host::settings::configure(
         &host.config.database,
@@ -1406,5 +1529,273 @@ async fn heartbeat_preserves_quiet_nudges_on_tool_failure_and_ask_owner() {
             .iter()
             .any(|item| item.id == "ask-owner-nudge"),
         "quiet nudge must NOT be burned when heartbeat pauses on ask_owner"
+    );
+}
+
+fn seed_quiet_watch_and_nudges(
+    host: &LocalHost,
+    root: &std::path::Path,
+    agent: renoa_kernel::AgentId,
+    owner: Uuid,
+    awake_ms: i64,
+) -> std::path::PathBuf {
+    let utc = jiff::tz::TimeZone::UTC;
+    let local = |ms: i64| {
+        jiff::Timestamp::from_millisecond(ms)
+            .expect("ts")
+            .to_zoned(utc.clone())
+            .datetime()
+    };
+    crate::plugins::host::settings::configure(
+        &host.config.database,
+        agent,
+        HostPluginId::Time,
+        json!({"timezone": "Asia/Kolkata"}),
+        "tz",
+    )
+    .expect("tz");
+    crate::plugins::host::settings::configure(
+        &host.config.database,
+        agent,
+        HostPluginId::Owner,
+        json!({"heartbeat_hours": 3, "quiet_hours": {"start_hour": 11, "end_hour": 19}}),
+        "quiet",
+    )
+    .expect("quiet");
+
+    let watch_id = Uuid::new_v4();
+    let db = rusqlite::Connection::open(&host.config.database).expect("db");
+    db.execute(
+        "INSERT INTO host_automations(id, agent_id, name, prompt, schedule_json, enabled, revision, next_due_ms)
+         VALUES (?1, ?2, 'IPO Watch', 'check', '{\"kind\":\"interval\",\"every_seconds\":30}', 1, 1, ?3)",
+        rusqlite::params![watch_id.to_string(), agent.to_string(), awake_ms + 30_000],
+    ).expect("insert watch");
+    db.execute(
+        "INSERT INTO host_automation_checks(automation_id, script, disarm_on_trigger, cooldown_seconds, consecutive_failures)
+         VALUES (?1, 'return False', 0, 0, 0)",
+        [watch_id.to_string()],
+    ).expect("insert check");
+
+    let notebook = crate::plugins::host::memory::fixtures::notebook(&root.join("data"), owner);
+    let memory = mnem::memory::Memory::create(&notebook).expect("notebook");
+    let note_at = local(awake_ms - 15 * 86_400_000);
+    memory
+        .note("Renoa", "Old nudge context", note_at)
+        .expect("note 0");
+    memory
+        .note("Renoa", "Fresh nudge context", note_at)
+        .expect("note 1");
+    let job = memory
+        .dream_job(mnem::dream::Trigger::Compact, None, note_at)
+        .expect("dream job")
+        .expect("due");
+    memory
+        .apply_dream(
+            &job.id,
+            mnem::model::Answer::Reply(
+                "<reflection>Seed nudges.</reflection>\n<mind>\n## Durable\n## Active\n\
+             ## Hunches\n## Nudges\n\
+             - stale-nudge | next session | - | Old item | Old (#0) | notify\n\
+             - fresh-nudge | next session | - | Fresh item | Fresh (#1) | notify\n</mind>\n"
+                    .to_owned(),
+            ),
+            note_at,
+        )
+        .expect("apply dream");
+    notebook
+}
+
+fn hb_run(agent: renoa_kernel::AgentId, sequence: i64, at_ms: i64) -> crate::AutomationRun {
+    crate::AutomationRun {
+        sequence,
+        id: Uuid::new_v4(),
+        automation_id: crate::plugins::host::owner::heartbeat::steady_id(agent),
+        agent_id: agent,
+        due_ms: at_ms,
+        admitted_at_ms: at_ms,
+        submission: "steady".to_owned(),
+        result: None,
+    }
+}
+
+fn ist_ms(hour: i8) -> i64 {
+    let ist = jiff::tz::TimeZone::get("Asia/Kolkata").expect("IST");
+    jiff::civil::date(2026, 12, 23)
+        .at(hour, 0, 0, 0)
+        .to_zoned(ist)
+        .expect("zoned")
+        .timestamp()
+        .as_millisecond()
+}
+
+fn align_seed_and_stale_nudge(
+    database: &Path,
+    agent: renoa_kernel::AgentId,
+    owner: Uuid,
+    seed_ms: i64,
+    awake_ms: i64,
+) {
+    let db = rusqlite::Connection::open(database).expect("db");
+    db.execute(
+        "UPDATE host_memory_conversations SET last_activity_ms = ?1 WHERE agent_id = ?2",
+        rusqlite::params![seed_ms, agent.to_string()],
+    )
+    .expect("align");
+    db.execute("DELETE FROM host_owner_activity", [])
+        .expect("clear activity");
+    db.execute(
+        "INSERT INTO host_owner_activity(bucket_ms) VALUES (?1)",
+        [(seed_ms / 60_000) * 60_000],
+    )
+    .expect("seed activity");
+    db.execute(
+        "INSERT INTO host_memory_nudge_state(principal_id, nudge_id, first_seen_ms, last_surfaced_day, surfaced_today_count, surfaced_days, last_command_id)
+         VALUES (?1, 'stale-nudge', ?2, '2026-12-01', 1, 1, NULL)
+         ON CONFLICT(principal_id, nudge_id) DO UPDATE SET first_seen_ms = excluded.first_seen_ms, last_surfaced_day = excluded.last_surfaced_day",
+        rusqlite::params![owner.to_string(), awake_ms - 15 * 86_400_000],
+    )
+    .expect("seed stale nudge");
+}
+
+/// Steady heartbeat skips inside quiet hours when the owner has been quiet
+/// longer than the live-awake override, includes `<active_watches>` when
+/// awake, settles expired untimed `next_session` nudges via `record_fired`,
+/// and avoids spending daily nudge budget on a silent no-op heartbeat.
+#[tokio::test]
+async fn heartbeat_respects_quiet_hours_includes_watches_and_expires_stale_nudges() {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let host = host(root);
+    let (agent, session) = renoa(&host, root).await;
+    let owner = Uuid::new_v4();
+    let quiet_ms = ist_ms(14);
+    let awake_ms = ist_ms(20);
+    let seed_ms = quiet_ms - 3 * HOUR_MS;
+    let notebook = seed_quiet_watch_and_nudges(&host, root, agent, owner, awake_ms);
+
+    session
+        .execute_turn_observed_with_cancellation(
+            Uuid::new_v4(),
+            vec![ContentBlock::text("Earlier chat")],
+            TurnObservation::from_unix_milliseconds(seed_ms).expect("obs"),
+            Arc::new(Quiet),
+            CancellationToken::new(),
+            Speaker::Principal(owner),
+        )
+        .await
+        .expect("seed turn");
+    align_seed_and_stale_nudge(&host.config.database, agent, owner, seed_ms, awake_ms);
+
+    let quiet_ended =
+        crate::plugins::host::owner::heartbeat::run(&host, &hb_run(agent, 1, quiet_ms), quiet_ms)
+            .await
+            .expect("quiet heartbeat");
+    assert_eq!(quiet_ended.status, crate::RunStatus::Skipped);
+    assert!(quiet_ended.output.contains("quiet hours"));
+
+    let built = crate::plugins::host::owner::heartbeat::prompt_for_test(
+        &rusqlite::Connection::open(&host.config.database).expect("db"),
+        host.home().path(),
+        agent,
+        Some(owner),
+        None,
+        awake_ms,
+    )
+    .expect("prompt");
+    assert!(
+        built.contains("<active_watches>")
+            && built.contains("IPO Watch")
+            && built.contains("Owner quiet hours: 11:00-19:00 (configured)")
+            && built.contains("fresh-nudge")
+            && !built.contains("stale-nudge"),
+        "{built}"
+    );
+
+    let awake_run = hb_run(agent, 2, awake_ms);
+    let awake_ended = crate::plugins::host::owner::heartbeat::run(&host, &awake_run, awake_ms)
+        .await
+        .expect("awake heartbeat");
+    assert_eq!(awake_ended.status, crate::RunStatus::Succeeded);
+    crate::plugins::host::owner::heartbeat::remove_pin(host.home().path(), awake_run.id);
+
+    let local_awake = jiff::Timestamp::from_millisecond(awake_ms)
+        .expect("ts")
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .datetime();
+    let agenda_after = mnem::memory::Memory::open_read_only(&notebook)
+        .expect("open")
+        .agenda(local_awake)
+        .expect("agenda");
+    assert!(
+        agenda_after
+            .next_session
+            .iter()
+            .all(|item| item.id != "stale-nudge")
+            && agenda_after
+                .next_session
+                .iter()
+                .any(|item| item.id == "fresh-nudge")
+    );
+    let (fresh_count, fresh_first_seen): (i64, i64) = rusqlite::Connection::open(&host.config.database)
+        .expect("db")
+        .query_row(
+            "SELECT surfaced_today_count, first_seen_ms FROM host_memory_nudge_state WHERE principal_id = ?1 AND nudge_id = 'fresh-nudge'",
+            [owner.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("fresh nudge tracked");
+    assert_eq!(
+        (fresh_count, fresh_first_seen),
+        (0, awake_ms),
+        "silent heartbeat leaves budget at 0 while recording first_seen_ms"
+    );
+}
+
+#[test]
+fn surfaced_from_turn_tracks_only_explicit_memory_nudge_calls() {
+    let tool_msg = |details: serde_json::Value, is_error: bool| renoa_agent::Message::Tool {
+        result: renoa_agent::ToolResult {
+            call_id: "call".to_owned(),
+            name: "tool".to_owned(),
+            content: vec![ContentBlock::text("ok")],
+            details: Some(details),
+            is_error,
+            closing: None,
+        },
+    };
+    let selected = vec!["nudge-a".to_owned(), "nudge-b".to_owned()];
+    let notify_only = vec![tool_msg(
+        json!({"kind": crate::plugins::host::owner::NOTIFY_DETAIL_KIND, "text": "unrelated"}),
+        false,
+    )];
+    assert!(
+        crate::plugins::host::owner::heartbeat::surfaced_from_turn_for_test(
+            &notify_only,
+            &selected
+        )
+        .is_empty(),
+        "unrelated notify_owner must not consume nudge budget"
+    );
+    let mixed = vec![
+        tool_msg(
+            json!({"kind": crate::plugins::host::memory::NUDGE_DETAIL_KIND, "id": "nudge-b"}),
+            true,
+        ),
+        tool_msg(
+            json!({"kind": crate::plugins::host::memory::NUDGE_DETAIL_KIND, "id": "other"}),
+            false,
+        ),
+        tool_msg(
+            json!({"kind": crate::plugins::host::memory::NUDGE_DETAIL_KIND, "id": "nudge-b"}),
+            false,
+        ),
+        tool_msg(
+            json!({"kind": crate::plugins::host::memory::NUDGE_DETAIL_KIND, "id": "nudge-b"}),
+            false,
+        ),
+    ];
+    assert_eq!(
+        crate::plugins::host::owner::heartbeat::surfaced_from_turn_for_test(&mixed, &selected),
+        vec!["nudge-b".to_owned()]
     );
 }

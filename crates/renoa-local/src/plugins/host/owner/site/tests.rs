@@ -61,6 +61,7 @@ impl Fixture {
             command: None,
             workspace: self.workspace.clone(),
             principal: Some(self.person),
+            direct_principal: Some(self.person),
             site_origin: self.site_origin.clone(),
         };
         HostPlugins::new(self.database.clone(), self.agent, bindings(turn).into())

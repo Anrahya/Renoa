@@ -9,12 +9,11 @@
 use std::path::Path;
 
 use jiff::{Timestamp, fmt::strtime, tz::TimeZone};
-use mnem::heartbeat::SessionNudgeInput;
 use renoa_agent_loop::ContextContribution;
 use renoa_kernel::{AgentId, CommandId};
 use uuid::Uuid;
 
-use super::{NOTE, NUDGE, PLUGIN_ID, local_time, mind, read_only};
+use super::{NUDGE, PLUGIN_ID, local_time, mind, nudge_budget, read_only};
 use crate::{
     host::definition::main_agent,
     plugins::{
@@ -86,11 +85,21 @@ pub(crate) fn message_entry(
         .map_err(|error| PluginError::Invalid(error.to_string()))
 }
 
-/// The `message_context` hint surfacing live `next_session` (`notify`) nudges
-/// for the main agent on a fresh human return (first message of a conversation,
-/// or after [`SESSION_GAP_MS`] since the owner's previous human message).
-/// Scheduled reminder and automation turns are excluded both as targets and
-/// from resetting the human-activity gap.
+/// Selected `next_session` nudge context plus the metadata needed to record
+/// its surfacing once the kernel admits the prompt.
+#[derive(Clone, Debug)]
+pub(crate) struct NextSessionEntry {
+    pub(crate) contribution: ContextContribution,
+    pub(crate) nudge_id: String,
+    pub(crate) local_day: String,
+    pub(crate) observed_at_ms: i64,
+}
+
+/// The `message_context` hint surfacing a single budgeted `next_session`
+/// (`notify`) nudge for the main agent on a fresh human return (first message
+/// of a conversation, or after [`SESSION_GAP_MS`] since the owner's previous
+/// human message). Scheduled reminder and automation turns are excluded both
+/// as targets and from resetting the human-activity gap.
 #[expect(
     clippy::too_many_arguments,
     reason = "needs command id and kernel session to exclude scheduled reminders/automations and measure human gaps"
@@ -104,11 +113,11 @@ pub(crate) fn next_session_entry(
     principal: Uuid,
     observed_at_ms: i64,
     previous_ms: Option<i64>,
-) -> Result<Option<ContextContribution>, PluginError> {
+) -> Result<Option<NextSessionEntry>, PluginError> {
     if !state::enabled_in(db, agent, HostPluginId::Memory)? || main_agent(db)? != Some(agent) {
         return Ok(None);
     }
-    if is_automation_run(db, command)? {
+    if crate::host::automations::is_run(db, command)? {
         return Ok(None);
     }
     if let Some(previous) = previous_ms
@@ -119,7 +128,9 @@ pub(crate) fn next_session_entry(
         // as a peer-agent message) must not reset the owner's own silence gap.
         let last_human_ms = kernel
             .previous_observed_matching(|id, cmd| {
-                Ok::<_, PluginError>(!cmd.is_indirect() && !is_automation_run(db, id)?)
+                Ok::<_, PluginError>(
+                    !cmd.is_indirect() && !crate::host::automations::is_run(db, id)?,
+                )
             })
             .map_err(|error| PluginError::Unavailable(error.to_string()))??;
         if let Some(human_ms) = last_human_ms
@@ -136,31 +147,30 @@ pub(crate) fn next_session_entry(
     let at = Timestamp::from_millisecond(observed_at_ms)
         .map_err(|error| PluginError::Invalid(error.to_string()))?;
     let now = local_time(&notebook_zone(db)?, at);
-    let Some(run) = memory
-        .next_session_run(&SessionNudgeInput {
-            now,
-            notify: true,
-            note_tool: NOTE,
-        })
-        .map_err(|error| PluginError::Unavailable(error.to_string()))?
-    else {
+    let agenda = memory
+        .agenda(now)
+        .map_err(|error| PluginError::Unavailable(error.to_string()))?;
+    let local_day = now.date().to_string();
+    let plan = nudge_budget::plan(
+        db,
+        principal,
+        &agenda.next_session,
+        &local_day,
+        observed_at_ms,
+        nudge_budget::RETURN_LIMIT,
+    )?;
+    let Some(nudge_id) = plan.selected.first().cloned() else {
         return Ok(None);
     };
-    if run.ids.is_empty() {
-        return Ok(None);
-    }
-    let text = format_next_session_hint(&run.ids);
-    ContextContribution::plugin(NUDGE_CONTEXT_SOURCE, text)
-        .map(Some)
-        .map_err(|error| PluginError::Invalid(error.to_string()))
-}
-
-fn is_automation_run(db: &rusqlite::Connection, command: CommandId) -> Result<bool, PluginError> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM host_automation_runs WHERE id = ?1)",
-        [command.to_string()],
-        |row| row.get(0),
-    )?)
+    let text = format_next_session_hint(&plan.selected);
+    let contribution = ContextContribution::plugin(NUDGE_CONTEXT_SOURCE, text)
+        .map_err(|error| PluginError::Invalid(error.to_string()))?;
+    Ok(Some(NextSessionEntry {
+        contribution,
+        nudge_id,
+        local_day,
+        observed_at_ms,
+    }))
 }
 
 /// Distinct plugin-namespaced source for `next_session` hints so they never

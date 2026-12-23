@@ -23,6 +23,23 @@ pub(crate) struct TurnNudgeScope<'a> {
     pub(crate) command: CommandId,
 }
 
+/// Metadata for a budgeted `next_session` nudge included in an admitted prompt,
+/// persisted only after the kernel confirms admission.
+#[derive(Clone, Debug)]
+pub(crate) struct SurfacedNudge {
+    pub(crate) principal: uuid::Uuid,
+    pub(crate) nudge_id: String,
+    pub(crate) local_day: String,
+    pub(crate) observed_at_ms: i64,
+}
+
+/// Output of [`admit`].
+pub(crate) struct AdmittedContext {
+    pub(crate) context: TurnContext,
+    pub(crate) skipped: Vec<Skipped>,
+    pub(crate) surfaced_nudge: Option<SurfacedNudge>,
+}
+
 /// The context for a prompt from `speaker` admitted at `observed_at_ms`, after
 /// a previous prompt admitted at `previous_ms`, whose surface described where
 /// it was written as `surface`. Plugins contribute only when the speaker
@@ -36,9 +53,10 @@ pub(crate) fn admit(
     surface: Option<&str>,
     observed_at_ms: i64,
     previous_ms: Option<i64>,
-) -> (TurnContext, Vec<Skipped>) {
+) -> AdmittedContext {
     let mut context = TurnContext::default();
     let mut skipped = Vec::new();
+    let mut surfaced_nudge = None;
     if let Some(text) = surface {
         let added = ContextContribution::surface(text)
             .map_err(|error| PluginError::Invalid(error.to_string()))
@@ -46,7 +64,11 @@ pub(crate) fn admit(
         add(&mut context, &mut skipped, "surface", added);
     }
     if !speaker.admits_plugin_context() {
-        return (context, skipped);
+        return AdmittedContext {
+            context,
+            skipped,
+            surfaced_nudge,
+        };
     }
     let db = match catalog::open_verified(database) {
         Ok(db) => db,
@@ -55,7 +77,11 @@ pub(crate) fn admit(
                 source: "*",
                 reason: error.to_string(),
             });
-            return (context, skipped);
+            return AdmittedContext {
+                context,
+                skipped,
+                surfaced_nudge,
+            };
         }
     };
     for plugin in HostPluginId::ALL {
@@ -65,7 +91,7 @@ pub(crate) fn admit(
             && let (Some(scope), Some(principal)) =
                 (nudge_scope.as_ref(), speaker.direct_principal())
         {
-            let nudges = memory::next_session_entry(
+            match memory::next_session_entry(
                 &db,
                 scope.data_directory,
                 agent,
@@ -74,11 +100,34 @@ pub(crate) fn admit(
                 principal,
                 observed_at_ms,
                 previous_ms,
-            );
-            add(&mut context, &mut skipped, plugin.id(), nudges);
+            ) {
+                Ok(Some(entry)) => {
+                    let prev_len = context.entries().len();
+                    add(
+                        &mut context,
+                        &mut skipped,
+                        plugin.id(),
+                        Ok(Some(entry.contribution)),
+                    );
+                    if context.entries().len() > prev_len {
+                        surfaced_nudge = Some(SurfacedNudge {
+                            principal,
+                            nudge_id: entry.nudge_id,
+                            local_day: entry.local_day,
+                            observed_at_ms: entry.observed_at_ms,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => add(&mut context, &mut skipped, plugin.id(), Err(error)),
+            }
         }
     }
-    (context, skipped)
+    AdmittedContext {
+        context,
+        skipped,
+        surfaced_nudge,
+    }
 }
 
 /// Appends one contributor's entry, or records why it is left out. Only that

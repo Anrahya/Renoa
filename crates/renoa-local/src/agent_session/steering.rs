@@ -46,7 +46,7 @@ impl AgentSession {
         let observed_at = observation.unix_milliseconds();
         // Reading plugin state is blocking catalog I/O. A contributor left out
         // is left out of this message only, as for any message.
-        let (entries, _skipped) = tokio::task::spawn_blocking(move || {
+        let admitted = tokio::task::spawn_blocking(move || {
             message_context::admit(
                 &database,
                 None,
@@ -58,7 +58,7 @@ impl AgentSession {
             )
         })
         .await?;
-        let command = AgentCommand::observed(content, observed_at, entries)
+        let command = AgentCommand::observed(content, observed_at, admitted.context)
             .map_err(crate::LocalSessionError::from)?;
         Ok(self
             .kernel

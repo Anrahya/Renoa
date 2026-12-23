@@ -1,8 +1,9 @@
 //! `renoa.owner`: an agent reaches the owner on their phone. `ask_owner` asks
 //! one question and ends the turn, and the owner's next message answers it;
 //! `notify_owner` tells them one thing and the turn goes on. Its heartbeat
-//! (see `heartbeat`) checks in every few hours, and only there may the agent
-//! `set_today`, the line above the owner's feed. `share_file` hands them a
+//! (see `heartbeat`) checks in during waking hours, and `set_today` updates
+//! the line above the owner's feed (from the single-owner main agent on any
+//! turn, or from any agent during its own heartbeat). `share_file` hands them a
 //! file from the agent's workspace as a link, and `stop_sharing` takes it back
 //! (see `share`).
 //!
@@ -39,7 +40,7 @@ mod today;
 use input::{Input, Kind};
 
 pub(crate) const PLUGIN_ID: &str = "renoa.owner";
-pub(crate) const DESCRIPTION: &str = "Ask the owner a question, tell them something on their phone, share a file from your workspace with them as a link, save durable living boards in their Library with library, publish a static site folder with site_manage, or run a live web app with app_manage. Your heartbeat checks in quietly in the background (default every 3 hours plus a 30-minute idle check for the main agent, off for others); adjust with configure_plugin settings {\"heartbeat_hours\": n, \"idle_check_minutes\": m}, or 0 to turn off.";
+pub(crate) const DESCRIPTION: &str = "Ask the owner a question, tell them something on their phone, share a file from your workspace with them as a link, save durable living boards in their Library with library, publish a static site folder with site_manage, or run a live web app with app_manage. Your heartbeat checks in quietly in the background during waking hours (default every 3 hours plus a 30-minute idle check for the main agent, off for others); adjust with configure_plugin settings {\"heartbeat_hours\": n, \"idle_check_minutes\": m, \"quiet_hours\": \"auto\" | \"off\" | {\"start_hour\": h1, \"end_hour\": h2}}, or heartbeat_hours 0 to turn off.";
 pub(crate) const ASK: &str = "ask_owner";
 pub(crate) const NOTIFY: &str = "notify_owner";
 pub(crate) const TODAY: &str = "set_today";
@@ -63,6 +64,9 @@ pub(crate) struct OwnerTurn {
     /// The person this turn talks to; a share is theirs alone. None for a
     /// turn with no person, whose shares are the Host owner's.
     pub(crate) principal: Option<uuid::Uuid>,
+    /// The known human directly authoring this prompt (`None` for peer agents,
+    /// guests, unidentified speakers, and background runs).
+    pub(crate) direct_principal: Option<uuid::Uuid>,
     /// The site gateway's origin, which `site_manage` links to; none when the
     /// node serves no sites.
     pub(crate) site_origin: Option<String>,

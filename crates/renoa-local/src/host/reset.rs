@@ -25,6 +25,8 @@ const AGENT_OWNED_TABLES: &[&str] = &[
     "host_feed_items",
     "host_feed_state",
     "host_today",
+    "host_owner_activity",
+    "host_memory_nudge_state",
     "host_memory_passes",
     "host_memory_conversations",
     "host_memory_sessions",

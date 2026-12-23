@@ -151,6 +151,33 @@ impl AgentSession {
             }
         }
         let at = self.pass_ref();
+        let rhythm_db = at.database.clone();
+        let rhythm_agent = at.agent;
+        let rhythm_ms = said.1;
+        let rhythm = tokio::task::spawn_blocking(move || -> Result<(), PluginError> {
+            if !crate::host::owner_rhythm::within_future_skew(
+                rhythm_ms,
+                jiff::Timestamp::now().as_millisecond(),
+            ) {
+                return Ok(());
+            }
+            let db = crate::host::catalog::open_verified(&rhythm_db)?;
+            crate::host::owner_rhythm::record_owner_message(
+                &db,
+                rhythm_agent,
+                request_id,
+                rhythm_ms,
+            )
+        })
+        .await;
+        if let Err(error) = rhythm.map_err(PluginError::from).flatten() {
+            renoa_telemetry::event(
+                "renoa.host",
+                "warn",
+                "owner_activity_unrecorded",
+                &serde_json::json!({ "session_id": self.id, "error": error.to_string() }),
+            );
+        }
         let first = tokio::task::spawn_blocking(move || note_pass::first_followed(&at)).await;
         // The journal is read only for the first message the pass follows;
         // one that cannot be read counts as earlier turns, so nothing is
@@ -238,6 +265,43 @@ impl AgentSession {
                 "warn",
                 "owner_asks_unanswered",
                 &serde_json::json!({ "command_id": command_id, "error": error }),
+            );
+        }
+    }
+
+    /// Records a budgeted `next_session` nudge once its command is admitted.
+    /// Idempotent per `command_id`; a failure only warns so the turn proceeds.
+    pub(super) async fn record_surfaced_nudge(
+        &self,
+        command_id: CommandId,
+        nudge: crate::plugins::host::message_context::SurfacedNudge,
+    ) {
+        if !self
+            .kernel
+            .command_standing(command_id)
+            .is_ok_and(|standing| standing.admitted)
+        {
+            return;
+        }
+        let database = self.host.database.clone();
+        let recorded = tokio::task::spawn_blocking(move || -> Result<(), PluginError> {
+            let db = crate::host::catalog::open_verified(&database)?;
+            crate::plugins::host::memory::nudge_budget::record_surfaced(
+                &db,
+                nudge.principal,
+                &nudge.nudge_id,
+                &nudge.local_day,
+                command_id,
+                nudge.observed_at_ms,
+            )
+        })
+        .await;
+        if let Err(error) = recorded.map_err(PluginError::from).flatten() {
+            renoa_telemetry::event(
+                "renoa.host",
+                "warn",
+                "nudge_surface_unrecorded",
+                &serde_json::json!({ "command_id": command_id, "error": error.to_string() }),
             );
         }
     }

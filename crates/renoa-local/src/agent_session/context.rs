@@ -25,6 +25,7 @@ pub(super) struct ConversationTurn {
     pub(super) command_id: CommandId,
     pub(super) peer_command_id: Option<CommandId>,
     pub(super) principal: Option<Uuid>,
+    pub(super) direct_principal: Option<Uuid>,
     pub(super) tools: ToolAccess,
 }
 
@@ -85,6 +86,7 @@ impl AgentSession {
                 session_id: renoa_kernel::SessionId::from_uuid(self.id),
                 command_id: Some(turn.command_id),
                 peer_command_id: turn.peer_command_id,
+                direct_principal: turn.direct_principal,
                 model,
                 reasoning,
                 workspace: &workspace,

@@ -581,6 +581,134 @@ fn schema_49_gives_a_schema_48_catalog_its_wake_record_and_owes_its_waking_items
     catalog::initialize(&database).expect("upgrade schema 48");
     catalog::initialize(&database).expect("reopen the upgraded catalog");
     let connection = catalog::open_read_only(&database).expect("open catalog");
-    let owed = super::wakes::owed_on(&connection).expect("owed");
+    let owed = super::wakes::owed_on(&connection, 10_000).expect("owed");
     assert_eq!(owed, [FeedWake { id, rings: false }]);
+}
+
+#[tokio::test]
+async fn quiet_hours_hold_soon_wakes_pass_now_through_and_flush_on_wake_skipping_seen() {
+    let store = Store::new();
+    let db = store.db();
+    let agent_uuid = Uuid::parse_str(&store.agent).expect("agent uuid");
+    db.execute(
+        "INSERT INTO host_main_agent(singleton, agent_id, revision) VALUES (1, ?1, 1)",
+        [&store.agent],
+    )
+    .expect("main agent");
+    crate::plugins::host::settings::configure(
+        &store.database(),
+        renoa_kernel::AgentId::from_uuid(agent_uuid),
+        HostPluginId::Time,
+        serde_json::json!({"timezone": "Asia/Kolkata"}),
+        "tz",
+    )
+    .expect("tz");
+    crate::plugins::host::settings::configure(
+        &store.database(),
+        renoa_kernel::AgentId::from_uuid(agent_uuid),
+        HostPluginId::Owner,
+        serde_json::json!({"quiet_hours": {"start_hour": 11, "end_hour": 19}}),
+        "quiet",
+    )
+    .expect("quiet");
+
+    let item = |urgency: &str| {
+        let (seq, id) = store.item(FeedKind::Update, 1);
+        db.execute(
+            "UPDATE host_feed_items SET urgency = ?1 WHERE sequence = ?2",
+            params![urgency, seq],
+        )
+        .expect("urgency");
+        (seq, id)
+    };
+    let (seen_soon_seq, _seen_soon) = item("soon");
+    let (_held_soon_seq, held_soon) = item("soon");
+    let (_now_seq, now_id) = item("now");
+
+    let quiet_ms = jiff::civil::date(2026, 12, 23)
+        .at(14, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::get("Asia/Kolkata").expect("ist"))
+        .expect("zoned")
+        .timestamp()
+        .as_millisecond();
+    let awake_ms = jiff::civil::date(2026, 12, 23)
+        .at(20, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::get("Asia/Kolkata").expect("ist"))
+        .expect("zoned")
+        .timestamp()
+        .as_millisecond();
+
+    let feed = store.feed();
+    // 1. During quiet hours, only `now` is owed; `soon` stays held.
+    assert_eq!(
+        feed.owed_wakes_at(quiet_ms).await.expect("quiet wakes"),
+        [FeedWake {
+            id: now_id,
+            rings: true
+        }]
+    );
+
+    // 2. Owner sees the first `soon` item while quiet; once awake, only the
+    //    unseen held `soon` item flushes (plus `now`).
+    db.execute(
+        "INSERT INTO host_feed_state(singleton, seen_through) VALUES (1, ?1)",
+        [seen_soon_seq],
+    )
+    .expect("mark seen");
+    assert_eq!(
+        feed.owed_wakes_at(awake_ms).await.expect("awake wakes"),
+        [
+            FeedWake {
+                id: held_soon,
+                rings: false
+            },
+            FeedWake {
+                id: now_id,
+                rings: true
+            }
+        ]
+    );
+    // 3. Even if `seen_through` advances past `now`, `now` still wakes.
+    db.execute(
+        "UPDATE host_feed_state SET seen_through = ?1 WHERE singleton = 1",
+        [seen_soon_seq + 2],
+    )
+    .expect("mark all seen");
+    assert_eq!(
+        feed.owed_wakes_at(awake_ms)
+            .await
+            .expect("now survives seen"),
+        [FeedWake {
+            id: now_id,
+            rings: true
+        }]
+    );
+}
+
+#[tokio::test]
+async fn repeated_see_and_dismiss_do_not_record_owner_activity() {
+    let store = Store::new();
+    let (_, id) = store.item(FeedKind::Update, 1);
+    let feed = store.feed();
+    let count = || -> i64 {
+        store
+            .db()
+            .query_row("SELECT count(*) FROM host_owner_activity", [], |r| r.get(0))
+            .expect("count")
+    };
+
+    feed.see(1).await.expect("first see");
+    assert_eq!(count(), 1, "advancing seen_through records activity");
+    feed.see(1).await.expect("repeated see");
+    feed.see(0).await.expect("older see");
+    assert_eq!(count(), 1, "no-op see must not record owner activity");
+
+    feed.dismiss(id, 1_798_000_000_000)
+        .await
+        .expect("first dismiss");
+    assert_eq!(count(), 2, "marking done records activity");
+    feed.dismiss(id, 1_798_000_120_000)
+        .await
+        .expect("repeated dismiss");
+    assert_eq!(count(), 2, "no-op dismiss must not record owner activity");
 }

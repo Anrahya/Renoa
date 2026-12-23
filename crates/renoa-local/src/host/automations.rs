@@ -7,6 +7,7 @@ use super::{LocalHost, LocalHostError};
 mod check;
 mod control;
 mod cron;
+pub(crate) mod digest;
 pub(crate) mod follow_up;
 mod owned;
 mod receipts;
@@ -26,6 +27,18 @@ pub(super) mod store;
 #[cfg(test)]
 mod tests;
 mod tool;
+
+/// Whether `command` identifies a recorded automation run (including plugin triggers).
+pub(crate) fn is_run(
+    db: &rusqlite::Connection,
+    command: renoa_kernel::CommandId,
+) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_automation_runs WHERE id = ?1)",
+        [command.to_string()],
+        |row| row.get(0),
+    )
+}
 
 /// Host-owned timing: one absolute time, a cron expression read in a named
 /// timezone, or a sub-minute checked interval.

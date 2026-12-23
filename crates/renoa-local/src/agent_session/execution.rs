@@ -371,6 +371,13 @@ impl AgentSession {
                     peer_command_id: matches!(command, SessionCommand::Prompt(_))
                         .then_some(command_id),
                     principal,
+                    direct_principal: match &command {
+                        SessionCommand::Prompt(prompt) => prompt.speaker.direct_principal(),
+                        SessionCommand::Compact
+                        | SessionCommand::MemoryJob(_)
+                        | SessionCommand::NotePass(_)
+                        | SessionCommand::Heartbeat(_) => None,
+                    },
                     tools,
                 };
                 self.conversation_runtime(turn, &model, reasoning, events)
@@ -428,49 +435,56 @@ impl AgentSession {
         // before it once its turn settles. A guest, another agent or an
         // unidentified sender answers nothing.
         let mut answers = None;
-        let (prompt, skipped) = match self.kernel.prompt_admission(command_id, &content)? {
-            PromptAdmission::Admitted(command) => (command, Vec::new()),
-            PromptAdmission::New {
-                previous_observed_at,
-            } => {
-                let database = self.host.database.clone();
-                let data_directory = self.host.home.path().to_path_buf();
-                let kernel = Arc::clone(&self.kernel);
-                let agent = self.agent;
-                let observed_at = observation.unix_milliseconds();
-                if speaker.direct_principal().is_some() {
-                    answers = Some(observed_at);
+        let (prompt, skipped, surfaced_nudge) =
+            match self.kernel.prompt_admission(command_id, &content)? {
+                PromptAdmission::Admitted(command) => (command, Vec::new(), None),
+                PromptAdmission::New {
+                    previous_observed_at,
+                } => {
+                    let database = self.host.database.clone();
+                    let data_directory = self.host.home.path().to_path_buf();
+                    let kernel = Arc::clone(&self.kernel);
+                    let agent = self.agent;
+                    let observed_at = observation.unix_milliseconds();
+                    if speaker.direct_principal().is_some() {
+                        answers = Some(observed_at);
+                    }
+                    // Reading plugin state is blocking catalog I/O.
+                    let admitted = tokio::task::spawn_blocking(move || {
+                        message_context::admit(
+                            &database,
+                            Some(message_context::TurnNudgeScope {
+                                data_directory: &data_directory,
+                                kernel: &kernel,
+                                command: command_id,
+                            }),
+                            agent,
+                            speaker,
+                            observation.surface_context(),
+                            observed_at,
+                            previous_observed_at,
+                        )
+                    })
+                    .await?;
+                    let command = if speaker.direct_principal().is_some() {
+                        AgentCommand::observed(content, observed_at, admitted.context)
+                    } else {
+                        AgentCommand::observed_indirect(content, observed_at, admitted.context)
+                    }
+                    .map_err(crate::LocalSessionError::from)?;
+                    (command, admitted.skipped, admitted.surfaced_nudge)
                 }
-                // Reading plugin state is blocking catalog I/O.
-                let (entries, skipped) = tokio::task::spawn_blocking(move || {
-                    message_context::admit(
-                        &database,
-                        Some(message_context::TurnNudgeScope {
-                            data_directory: &data_directory,
-                            kernel: &kernel,
-                            command: command_id,
-                        }),
-                        agent,
-                        speaker,
-                        observation.surface_context(),
-                        observed_at,
-                        previous_observed_at,
-                    )
-                })
-                .await?;
-                let command = if speaker.direct_principal().is_some() {
-                    AgentCommand::observed(content, observed_at, entries)
-                } else {
-                    AgentCommand::observed_indirect(content, observed_at, entries)
-                }
-                .map_err(crate::LocalSessionError::from)?;
-                (command, skipped)
-            }
-        };
+            };
         let outcome = self
             .kernel
             .execute_prompt(command_id, prompt, runtime, cancellation)
-            .await?;
+            .await;
+        // Record surfacing whenever the prompt was durably admitted, even if
+        // driving the turn failed afterward, so retries never double-surface.
+        if let Some(nudge) = surfaced_nudge {
+            self.record_surfaced_nudge(command_id, nudge).await;
+        }
+        let outcome = outcome?;
         // Recorded once the message is admitted.
         record_skipped(trace, MESSAGE_CONTEXT_TRACE, command_id, &skipped).await;
         if let Some(said_at) = answers {
