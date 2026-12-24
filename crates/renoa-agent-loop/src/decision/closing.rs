@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use super::unavailable_result;
 use crate::{
-    code_mode::{CodeRun, model_result, stopped_payload},
+    code_mode::{CodeCallOutcome, CodeRun, model_result, stopped_payload},
     format::{LoopPhase, MESSAGE_EVENT_KIND, checkpoint, message_events},
     pending_tools::{ActiveToolBatch, PendingToolCalls},
 };
@@ -105,19 +105,31 @@ fn close_with_results<'a>(
 pub(super) fn stop_code_run(
     pending: &PendingToolCalls,
     run: &CodeRun,
-    wave: &BTreeMap<String, (Vec<ContentBlock>, bool)>,
+    wave: BTreeMap<String, CodeCallOutcome>,
     closings: Vec<Closing>,
     events: &[SemanticEvent],
 ) -> Result<LoopDecision, LoopError> {
-    let results: BTreeMap<_, _> = wave
-        .iter()
-        .map(|(id, (content, is_error))| {
-            (
-                id,
-                serde_json::json!({"content": content, "is_error": is_error}),
-            )
-        })
-        .collect();
+    let mut results = BTreeMap::new();
+    for (id, outcome) in wave {
+        let entry = match outcome {
+            CodeCallOutcome::Value {
+                value: serde_json::Value::Object(mut map),
+            } => {
+                map.remove("details");
+                serde_json::Value::Object(map)
+            }
+            CodeCallOutcome::Value { value } => {
+                return Err(LoopError::new(format!(
+                    "Code Mode settled outcome must be an object, got {value}"
+                )));
+            }
+            CodeCallOutcome::Error { message } => serde_json::json!({
+                "content": [ContentBlock::text(message)],
+                "is_error": true,
+            }),
+        };
+        results.insert(id, entry);
+    }
     let stopped = stopped_payload(&serde_json::json!(results), &run.calls_log)?;
     let result = model_result(pending.current(), &stopped, false)?;
     let not_run = closings

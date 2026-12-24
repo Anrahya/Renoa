@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use renoa_agent::{ContentBlock, ToolCall, ToolResult};
+use renoa_agent::{ToolCall, ToolResult};
 use renoa_kernel::{
     CancellationInput, CancellationTransition, EffectBatchFacts, EffectFact, EffectOutcome,
     EffectRecovery, LoopDecision, LoopError, LoopInput, SemanticEvent, SettledEffect,
@@ -112,7 +112,7 @@ impl AgentLoop {
         let mut result_bytes = 0_usize;
         let mut exceeded_wave_bytes = false;
         let mut first_adapter_failure = None;
-        let (mut closings, mut seen) = (Vec::new(), BTreeMap::new());
+        let mut closings = Vec::new();
         for &(call, ref wave_effect) in entries {
             let outcome = match settle_one_wave_entry(
                 &mut run,
@@ -121,7 +121,6 @@ impl AgentLoop {
                 &code.nested_name,
                 may_have_changed_state,
                 &mut closings,
-                &mut seen,
             )? {
                 SettledWaveEntry::Outcome(outcome) => outcome,
                 SettledWaveEntry::AdapterFailure(message) => {
@@ -157,7 +156,7 @@ impl AgentLoop {
             return Self::append_tool_result(model_turns, pending, error);
         }
         if !closings.is_empty() {
-            return super::super::closing::stop_code_run(&pending, &run, &seen, closings, events);
+            return super::super::closing::stop_code_run(&pending, &run, results, closings, events);
         }
         let request = CodeStepRequest {
             run_id: run.run_id.clone(),
@@ -389,7 +388,6 @@ fn settle_one_wave_entry(
     nested_name: &str,
     may_have_changed_state: bool,
     closings: &mut Vec<renoa_agent::Closing>,
-    seen: &mut BTreeMap<String, (Vec<ContentBlock>, bool)>,
 ) -> Result<SettledWaveEntry, LoopError> {
     match wave_effect {
         WaveEffect::Settled(effect) => {
@@ -432,14 +430,11 @@ fn settle_one_wave_entry(
                 summary: summarize_tool_result(&result),
                 may_have_changed_state,
             });
-            closings.extend(result.closing.clone());
-            seen.insert(
-                call.call_id.to_string(),
-                (result.content.clone(), result.is_error),
-            );
-            Ok(SettledWaveEntry::Outcome(CodeCallOutcome::Value {
-                value: python_result(&result),
-            }))
+            let value = python_result(&result);
+            if let Some(closing) = result.closing {
+                closings.push(closing);
+            }
+            Ok(SettledWaveEntry::Outcome(CodeCallOutcome::Value { value }))
         }
         WaveEffect::Unknown => {
             let message = unknown_call_error(&call.reference);
@@ -451,10 +446,6 @@ fn settle_one_wave_entry(
                 summary: unknown_call_summary(),
                 may_have_changed_state,
             });
-            seen.insert(
-                call.call_id.to_string(),
-                (vec![ContentBlock::text(message.clone())], true),
-            );
             Ok(SettledWaveEntry::Outcome(CodeCallOutcome::Error {
                 message,
             }))

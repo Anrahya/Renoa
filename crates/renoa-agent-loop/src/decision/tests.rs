@@ -1223,6 +1223,29 @@ fn settle_code_calls_partial_adapter_failure_reports_every_child_in_wave() {
 }
 
 #[test]
+fn awaiting_code_calls_rejects_missing_calls_log() {
+    let op_id = OperationId::new();
+    let (cp, _) = code_wave_fixture(
+        op_id,
+        vec![named_call("outer", "code_mode")],
+        vec![(1, "mcp:first")],
+    );
+    let mut bad_state = cp.state().clone();
+    assert!(
+        bad_state["run"]
+            .as_object_mut()
+            .expect("run object")
+            .remove("calls_log")
+            .is_some()
+    );
+    let tampered_cp = renoa_kernel::Checkpoint::new(7, bad_state);
+    assert!(
+        crate::format::decode_checkpoint(&tampered_cp).is_err(),
+        "schema-7 CodeRun checkpoint missing calls_log must fail closed"
+    );
+}
+
+#[test]
 fn awaiting_code_calls_rejects_in_flight_calls_log_entries() {
     let op_id = OperationId::new();
     let (cp, _) = code_wave_fixture(

@@ -578,13 +578,18 @@ async fn run_interrupted_wave_before_restart(
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
     .expect("first sibling must settle durably before simulated crash");
     drive_task.abort();
-    let _ = drive_task.await;
+    assert!(
+        drive_task
+            .await
+            .expect_err("aborted drive task must report cancellation")
+            .is_cancelled()
+    );
     tokio::time::timeout(HANG_GUARD, second_exited.notified())
         .await
         .expect("interrupted child must observe cancellation");
@@ -604,7 +609,7 @@ async fn unknown_mcp_child_survives_crash_restart_and_resumes_python_without_rep
         loop {
             match Kernel::open(&database) {
                 Ok(kernel) => break kernel,
-                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(_) => tokio::task::yield_now().await,
             }
         }
     })
