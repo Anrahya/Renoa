@@ -18,6 +18,7 @@ pub(crate) struct ActiveOperation {
     pub(crate) checkpoint: Option<Checkpoint>,
     pub(crate) transition_version: i64,
     pub(crate) phase: OperationPhase,
+    pub(crate) current_effect_batch_id: Option<EffectBatchId>,
     pub(crate) input_effect_batch_id: Option<EffectBatchId>,
     pub(crate) newly_activated: bool,
 }
@@ -255,6 +256,11 @@ fn load_active_query(
 ) -> Result<ActiveOperation, KernelError> {
     let stored = load_operation(connection, session_id, operation_id)?
         .ok_or_else(|| KernelError::Corrupt("active operation is missing".to_owned()))?;
+    if stored.outcome.is_some() {
+        return Err(KernelError::Corrupt(
+            "active operation carries a terminal outcome".to_owned(),
+        ));
+    }
     let manifest = stored.manifest.ok_or_else(|| {
         KernelError::Corrupt("active operation has no runtime manifest".to_owned())
     })?;
@@ -266,6 +272,7 @@ fn load_active_query(
         checkpoint: stored.checkpoint,
         transition_version: stored.transition_version,
         phase: stored.phase,
+        current_effect_batch_id: stored.current_effect_batch_id,
         input_effect_batch_id: stored.input_effect_batch_id,
         newly_activated: false,
     })

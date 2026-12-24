@@ -1,6 +1,14 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
+mod report;
+
+pub(crate) use self::report::{
+    MAX_RECORDED_SUMMARY_CHARS, RecordedCallStatus, RecordedCodeCall, failure_model_result,
+    failure_text, stopped_payload, summarize_tool_result, truncate_summary, unknown_call_error,
+    unknown_call_summary,
+};
+
 use renoa_agent::{ContentBlock, ToolCall, ToolResult, ToolSpec};
 use renoa_kernel::LoopError;
 use serde::{Deserialize, Serialize};
@@ -17,7 +25,7 @@ pub(crate) const MAX_CODE_CALLS_PER_RUN: u32 = 128;
 pub(crate) const MAX_CODE_WAVES: u32 = 32;
 pub const MAX_CODE_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CODE_RESULT_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_CODE_WAVE_RESULTS_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CODE_WAVE_RESULTS_BYTES: usize = 2 * 1024 * 1024;
 
 /// The only model-supplied part of a Code Mode run.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -49,6 +57,16 @@ pub struct CodeStepRequest {
     pub step: CodeStep,
 }
 
+/// Per-future outcome returned to Python when resuming a suspended Code Mode
+/// snapshot. Settled calls carry a JSON value; unknown nested outcomes carry an
+/// error message raised on that future without replaying the call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CodeCallOutcome {
+    Value { value: Value },
+    Error { message: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CodeStep {
@@ -57,7 +75,7 @@ pub enum CodeStep {
     },
     Resume {
         snapshot: String,
-        results: BTreeMap<String, Value>,
+        results: BTreeMap<String, CodeCallOutcome>,
     },
 }
 
@@ -88,6 +106,8 @@ pub(crate) struct CodeRun {
     pub(crate) run_id: String,
     pub(crate) wave: u32,
     pub(crate) total_calls: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) calls_log: Vec<RecordedCodeCall>,
 }
 
 impl CodeRun {
@@ -111,6 +131,7 @@ impl CodeRun {
             run_id,
             wave: 0,
             total_calls: 0,
+            calls_log: Vec::new(),
         }
     }
 
@@ -144,10 +165,29 @@ impl CodeRun {
     }
 
     pub(crate) fn validate_budget(&self) -> Result<(), LoopError> {
-        if self.wave > MAX_CODE_WAVES || self.total_calls > MAX_CODE_CALLS_PER_RUN {
+        let max_logged = usize::try_from(self.total_calls).unwrap_or(usize::MAX);
+        if self.wave > MAX_CODE_WAVES
+            || self.total_calls > MAX_CODE_CALLS_PER_RUN
+            || self.calls_log.len() > max_logged
+        {
             return Err(LoopError::new(
                 "Code Mode step identity or budget is invalid",
             ));
+        }
+        let mut seen = HashSet::with_capacity(self.calls_log.len());
+        for entry in &self.calls_log {
+            if entry.wave == 0
+                || entry.wave > self.wave
+                || !seen.insert((entry.wave, entry.call_id))
+                || entry.reference.is_empty()
+                || entry.reference.len() > MAX_CODE_PLUGIN_REFERENCE_BYTES
+                || entry.summary.trim().is_empty()
+                || entry.summary.chars().count() > MAX_RECORDED_SUMMARY_CHARS
+            {
+                return Err(LoopError::new(
+                    "Code Mode step identity or budget is invalid",
+                ));
+            }
         }
         Ok(())
     }
@@ -159,23 +199,33 @@ impl CodeRun {
                 "Code Mode step identity or budget is invalid",
             ));
         }
+        let expected_logged = usize::try_from(self.total_calls).unwrap_or(usize::MAX);
         let valid = match &request.step {
             CodeStep::Start { source } => {
                 self.wave == 0
                     && self.total_calls == 0
+                    && self.calls_log.is_empty()
                     && !source.trim().is_empty()
                     && source.len() <= MAX_CODE_BYTES
             }
             CodeStep::Resume { snapshot, results } => {
                 self.wave > 0
                     && self.total_calls > 0
+                    && self.calls_log.len() == expected_logged
                     && !snapshot.is_empty()
                     && snapshot.len() <= MAX_CODE_SNAPSHOT_BYTES
                     && !results.is_empty()
                     && results.len() <= MAX_CODE_CALLS_PER_WAVE
-                    && results.keys().all(|key| {
+                    && results.iter().all(|(key, outcome)| {
                         key.parse::<u32>()
                             .is_ok_and(|call_id| call_id.to_string() == *key)
+                            && match outcome {
+                                CodeCallOutcome::Value { .. } => true,
+                                CodeCallOutcome::Error { message } => {
+                                    !message.trim().is_empty()
+                                        && message.len() <= MAX_CODE_WAVE_RESULTS_BYTES
+                                }
+                            }
                     })
             }
         };
@@ -190,12 +240,18 @@ impl CodeRun {
         snapshot: &str,
         calls: &CodeCallBatch,
     ) -> Result<(), LoopError> {
+        self.validate_budget()?;
         calls.validate()?;
         let call_count = u32::try_from(calls.len())
             .map_err(|_| LoopError::new("Code Mode call count overflowed"))?;
+        let prior_calls = self
+            .total_calls
+            .checked_sub(call_count)
+            .and_then(|count| usize::try_from(count).ok());
         if self.wave == 0
             || self.wave > MAX_CODE_WAVES
-            || self.total_calls < call_count
+            || prior_calls != Some(self.calls_log.len())
+            || self.calls_log.iter().any(|entry| entry.wave >= self.wave)
             || self.total_calls > MAX_CODE_CALLS_PER_RUN
             || snapshot.is_empty()
             || snapshot.len() > MAX_CODE_SNAPSHOT_BYTES

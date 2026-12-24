@@ -1,8 +1,15 @@
+mod batch_state;
+
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
+use self::batch_state::validate_unknown_batch_facts;
+pub(crate) use self::batch_state::{
+    RESOLVED_UNKNOWN_BATCHES, record_resolved_unknown_batch, require_resolved_table_installed,
+    require_unknown_batch_unchanged,
+};
 use crate::{
-    AgentId, EffectFact, EventCursor, Kernel, KernelError, OperationId, OperationOutcome, Runtime,
-    RuntimeManifest, SessionId, UnknownEffectAbandonment, UnknownEffectInput,
+    AgentId, EventCursor, Kernel, KernelError, OperationId, OperationOutcome, Runtime,
+    RuntimeManifest, SemanticEvent, SessionId, UnknownEffectAbandonment, UnknownEffectInput,
     admission::{from_sql_integer, parse_agent_id, parse_operation_id},
     cancellation::cancellation_requested,
     decision_store::append_events,
@@ -10,7 +17,7 @@ use crate::{
     effect_supervision::SessionDriveLease,
     events::{load_event_page, validate_new_events},
     operation_phase::OperationPhase,
-    operation_store::{StoredOperation, load_operation},
+    operation_store::{ActiveOperation, StoredOperation, load_operation},
     runtime::require_compatible_checkpoint,
     schema::{json_error, sqlite_error},
 };
@@ -88,6 +95,57 @@ impl Kernel {
                 Ok(outcome)
             }
         }
+    }
+
+    pub(crate) fn load_unknown_effect_input_for_drive(
+        &self,
+        session_id: SessionId,
+        active: &ActiveOperation,
+        events: Vec<SemanticEvent>,
+    ) -> Result<UnknownEffectInput, KernelError> {
+        if active.input_effect_batch_id.is_some() {
+            return Err(KernelError::Corrupt(
+                "unknown-effect operation contains settled input".to_owned(),
+            ));
+        }
+        let checkpoint = active.checkpoint.clone().ok_or_else(|| {
+            KernelError::Corrupt("unknown-effect operation has no checkpoint".to_owned())
+        })?;
+        let batch_id = active.current_effect_batch_id.ok_or_else(|| {
+            KernelError::Corrupt("unknown-effect operation has no current effect batch".to_owned())
+        })?;
+        let effect_batch = self.database.with_connection(|connection| {
+            let validated_batch = require_unknown_batch_unchanged(
+                connection,
+                session_id,
+                active.operation_id,
+                active.transition_version,
+            )?;
+            if validated_batch != batch_id {
+                return Err(KernelError::Corrupt(
+                    "unknown-effect operation batch pointer disagreed".to_owned(),
+                ));
+            }
+            load_effect_batch_facts(
+                connection,
+                active.operation_id,
+                batch_id,
+                Some(&active.manifest),
+            )
+        })?;
+        validate_unknown_batch_facts(
+            &effect_batch,
+            "unknown operation and effect batch states disagree",
+        )?;
+        Ok(UnknownEffectInput {
+            agent_id: active.agent_id,
+            session_id,
+            operation_id: active.operation_id,
+            command: active.command.clone(),
+            events,
+            checkpoint,
+            effect_batch,
+        })
     }
 
     fn load_unknown_effect_state(
@@ -226,52 +284,6 @@ impl Kernel {
     }
 }
 
-fn require_unknown_batch_unchanged(
-    transaction: &rusqlite::Transaction<'_>,
-    session_id: SessionId,
-    operation_id: OperationId,
-    expected_transition: i64,
-) -> Result<(), KernelError> {
-    let batch_is_unknown = transaction
-        .query_row(
-            "SELECT 1
-             FROM operations AS o
-             JOIN effect_batches AS b
-               ON b.operation_id = o.operation_id
-              AND b.batch_id = o.current_effect_batch_id
-             WHERE o.session_id = ?1 AND o.operation_id = ?2
-               AND o.phase = 'outcome_unknown' AND o.transition_version = ?3
-               AND o.input_effect_batch_id IS NULL AND o.outcome_json IS NULL
-               AND EXISTS (
-                   SELECT 1 FROM effects AS unknown_effect
-                   WHERE unknown_effect.batch_id = b.batch_id
-                     AND unknown_effect.status = 'outcome_unknown'
-                     AND unknown_effect.outcome_json IS NULL
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM effects AS unfinished_effect
-                   WHERE unfinished_effect.batch_id = b.batch_id
-                     AND unfinished_effect.status NOT IN ('settled', 'outcome_unknown')
-               )",
-            params![
-                session_id.to_string(),
-                operation_id.to_string(),
-                expected_transition,
-            ],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(sqlite_error)?
-        .is_some();
-    if batch_is_unknown {
-        Ok(())
-    } else {
-        Err(KernelError::Corrupt(
-            "unknown effect batch changed before abandonment".to_owned(),
-        ))
-    }
-}
-
 fn load_pending_abandonment(
     transaction: &rusqlite::Transaction<'_>,
     agent_id: AgentId,
@@ -301,21 +313,10 @@ fn load_pending_abandonment(
     })?;
     let effect_batch =
         load_effect_batch_facts(transaction, operation_id, batch_id, Some(&manifest))?;
-    if !effect_batch
-        .effects
-        .iter()
-        .any(|effect| matches!(effect, EffectFact::OutcomeUnknown(_)))
-        || !effect_batch.effects.iter().all(|effect| {
-            matches!(
-                effect,
-                EffectFact::Settled(_) | EffectFact::OutcomeUnknown(_)
-            )
-        })
-    {
-        return Err(KernelError::Corrupt(
-            "unknown operation and effect batch states disagree".to_owned(),
-        ));
-    }
+    validate_unknown_batch_facts(
+        &effect_batch,
+        "unknown operation and effect batch states disagree",
+    )?;
     let page = load_event_page(transaction, session_id, EventCursor::START)?;
     Ok(UnknownEffectState::Pending(Box::new(PendingAbandonment {
         input: UnknownEffectInput {
@@ -342,27 +343,35 @@ fn load_prior_abandonment(
 ) -> Result<UnknownEffectState, KernelError> {
     let mut statement = transaction
         .prepare(
-            "SELECT DISTINCT b.batch_id
+            "SELECT b.batch_id
              FROM effect_batches AS b
-             JOIN effects AS e ON e.batch_id = b.batch_id
-             WHERE b.operation_id = ?1 AND e.status = 'outcome_unknown'
+             WHERE b.operation_id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM effects AS e
+                   WHERE e.batch_id = b.batch_id
+                     AND e.status = 'outcome_unknown'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM resolved_unknown_batches AS r
+                   WHERE r.batch_id = b.batch_id
+               )
              ORDER BY b.position",
         )
         .map_err(sqlite_error)?;
-    let mut rows = statement
-        .query([operation_id.to_string()])
+    let unknown_batches = statement
+        .query_map([operation_id.to_string()], |row| row.get::<_, String>(0))
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite_error)?;
-    let Some(batch) = rows.next().map_err(sqlite_error)? else {
-        return Err(KernelError::NoUnknownEffect(operation_id));
+    let batch_id = match unknown_batches.as_slice() {
+        [] => return Err(KernelError::NoUnknownEffect(operation_id)),
+        [batch_id] => parse_effect_batch_id(batch_id)?,
+        _ => {
+            return Err(KernelError::Corrupt(
+                "abandoned operation has more than one unknown effect batch".to_owned(),
+            ));
+        }
     };
-    let batch_id = batch.get::<_, String>(0).map_err(sqlite_error)?;
-    if rows.next().map_err(sqlite_error)?.is_some() {
-        return Err(KernelError::Corrupt(
-            "abandoned operation has more than one unknown effect batch".to_owned(),
-        ));
-    }
-    drop(rows);
-    drop(statement);
     if active_operation_id.map(parse_operation_id).transpose()? == Some(operation_id)
         || stored.current_effect_batch_id.is_some()
         || stored.input_effect_batch_id.is_some()
@@ -374,23 +383,11 @@ fn load_prior_abandonment(
     let manifest = stored.manifest.ok_or_else(|| {
         KernelError::Corrupt("unknown-effect operation has no manifest".to_owned())
     })?;
-    let batch_id = parse_effect_batch_id(&batch_id)?;
     let facts = load_effect_batch_facts(transaction, operation_id, batch_id, Some(&manifest))?;
-    if !facts
-        .effects
-        .iter()
-        .any(|effect| matches!(effect, EffectFact::OutcomeUnknown(_)))
-        || !facts.effects.iter().all(|effect| {
-            matches!(
-                effect,
-                EffectFact::Settled(_) | EffectFact::OutcomeUnknown(_)
-            )
-        })
-    {
-        return Err(KernelError::Corrupt(
-            "abandoned unknown effect batch has invalid child state".to_owned(),
-        ));
-    }
+    validate_unknown_batch_facts(
+        &facts,
+        "abandoned unknown effect batch has invalid child state",
+    )?;
     stored.checkpoint.ok_or_else(|| {
         KernelError::Corrupt("unknown-effect operation has no checkpoint".to_owned())
     })?;

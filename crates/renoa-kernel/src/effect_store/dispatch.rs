@@ -20,9 +20,19 @@ impl Kernel {
         &self,
         session_id: SessionId,
         operation_id: OperationId,
+        expected_phase: OperationPhase,
         expected_transition: i64,
         intent: &NewEffectBatchIntent,
     ) -> Result<EffectIntentCommit, KernelError> {
+        if !matches!(
+            expected_phase,
+            OperationPhase::NeedDecision | OperationPhase::OutcomeUnknown
+        ) {
+            return Err(KernelError::Corrupt(format!(
+                "cannot commit effect batch intent from phase `{}`",
+                expected_phase.as_str()
+            )));
+        }
         if intent.effects.is_empty() {
             return Err(KernelError::InvalidDecision(
                 "an effect batch must contain at least one effect".to_owned(),
@@ -42,12 +52,25 @@ impl Kernel {
                 transaction.commit().map_err(sqlite_error)?;
                 return Ok(EffectIntentCommit::CancellationPending);
             }
+            if expected_phase == OperationPhase::OutcomeUnknown {
+                let unknown_batch = crate::unknown_effect::require_unknown_batch_unchanged(
+                    &transaction,
+                    session_id,
+                    operation_id,
+                    expected_transition,
+                )?;
+                crate::unknown_effect::record_resolved_unknown_batch(&transaction, unknown_batch)?;
+            }
             let position = transaction
                 .query_row(
                     "SELECT next_effect_batch_position FROM operations
-                     WHERE operation_id = ?1 AND phase = 'need_decision'
+                     WHERE operation_id = ?1 AND phase = ?3
                          AND transition_version = ?2",
-                    params![operation_id.to_string(), expected_transition],
+                    params![
+                        operation_id.to_string(),
+                        expected_transition,
+                        expected_phase.as_str(),
+                    ],
                     |row| row.get::<_, i64>(0),
                 )
                 .optional()
@@ -55,41 +78,13 @@ impl Kernel {
                 .ok_or_else(|| {
                     KernelError::Corrupt("effect batch intent compare-and-set failed".to_owned())
                 })?;
-            let batch_id = EffectBatchId::new();
-            transaction
-                .execute(
-                    "INSERT INTO effect_batches (batch_id, operation_id, position)
-                     VALUES (?1, ?2, ?3)",
-                    params![batch_id.to_string(), operation_id.to_string(), position],
-                )
-                .map_err(sqlite_error)?;
-            for (position, (effect, request_json)) in
-                intent.effects.iter().zip(requests).enumerate()
-            {
-                let position = i64::try_from(position).map_err(|error| {
-                    KernelError::Corrupt(format!("effect position exceeds i64: {error}"))
-                })?;
-                transaction
-                    .execute(
-                        "INSERT INTO effects (
-                            effect_id, batch_id, position, binding, binding_revision,
-                            recovery, request_json, status, dispatch_count, outcome_json
-                         ) VALUES (
-                            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                            'intent_committed', 0, NULL
-                         )",
-                        params![
-                            EffectId::new().to_string(),
-                            batch_id.to_string(),
-                            position,
-                            &effect.binding,
-                            &effect.binding_revision,
-                            effect.recovery.as_str(),
-                            request_json,
-                        ],
-                    )
-                    .map_err(sqlite_error)?;
-            }
+            let batch_id = insert_effect_batch(
+                &transaction,
+                operation_id,
+                position,
+                &intent.effects,
+                requests,
+            )?;
             let changed = transaction
                 .execute(
                     "UPDATE operations
@@ -97,13 +92,14 @@ impl Kernel {
                          current_effect_batch_id = ?4, input_effect_batch_id = NULL,
                          next_effect_batch_position = next_effect_batch_position + 1,
                          transition_version = transition_version + 1
-                     WHERE operation_id = ?1 AND phase = 'need_decision'
+                     WHERE operation_id = ?1 AND phase = ?5
                          AND transition_version = ?2",
                     params![
                         operation_id.to_string(),
                         expected_transition,
                         checkpoint_json,
                         batch_id.to_string(),
+                        expected_phase.as_str(),
                     ],
                 )
                 .map_err(sqlite_error)?;
@@ -195,6 +191,53 @@ impl Kernel {
             }))
         })
     }
+}
+
+fn insert_effect_batch(
+    transaction: &rusqlite::Transaction<'_>,
+    operation_id: OperationId,
+    batch_position: i64,
+    effects: &[super::NewEffectIntent],
+    requests: Vec<String>,
+) -> Result<EffectBatchId, KernelError> {
+    let batch_id = EffectBatchId::new();
+    transaction
+        .execute(
+            "INSERT INTO effect_batches (batch_id, operation_id, position)
+             VALUES (?1, ?2, ?3)",
+            params![
+                batch_id.to_string(),
+                operation_id.to_string(),
+                batch_position
+            ],
+        )
+        .map_err(sqlite_error)?;
+    for (position, (effect, request_json)) in effects.iter().zip(requests).enumerate() {
+        let position = i64::try_from(position).map_err(|error| {
+            KernelError::Corrupt(format!("effect position exceeds i64: {error}"))
+        })?;
+        transaction
+            .execute(
+                "INSERT INTO effects (
+                    effect_id, batch_id, position, binding, binding_revision,
+                    recovery, request_json, status, dispatch_count, outcome_json
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    'intent_committed', 0, NULL
+                 )",
+                params![
+                    EffectId::new().to_string(),
+                    batch_id.to_string(),
+                    position,
+                    &effect.binding,
+                    &effect.binding_revision,
+                    effect.recovery.as_str(),
+                    request_json,
+                ],
+            )
+            .map_err(sqlite_error)?;
+    }
+    Ok(batch_id)
 }
 
 fn prepare_child(

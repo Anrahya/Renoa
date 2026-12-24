@@ -841,7 +841,7 @@ fn checkpoint_rejects_malformed_request_digest() {
         );
     }
     let missing_prior_usage = Checkpoint::new(
-        6,
+        7,
         json!({
             "phase": "awaiting_compaction",
             "model_turns": 0,
@@ -853,7 +853,7 @@ fn checkpoint_rejects_malformed_request_digest() {
     );
     assert!(
         decode_checkpoint(&missing_prior_usage).is_err(),
-        "schema 6 compaction checkpoint missing prior_usage must fail closed"
+        "schema 7 compaction checkpoint missing prior_usage must fail closed"
     );
 }
 
@@ -885,10 +885,10 @@ fn checkpoint_rejects_invalid_awaiting_model_and_active_tool_batch() {
             },
         }),
     ] {
-        let saved = Checkpoint::new(6, invalid.clone());
+        let saved = Checkpoint::new(7, invalid.clone());
         assert!(
             decode_checkpoint(&saved).is_err(),
-            "invalid schema 6 checkpoint must fail closed: {invalid}"
+            "invalid schema 7 checkpoint must fail closed: {invalid}"
         );
     }
 }

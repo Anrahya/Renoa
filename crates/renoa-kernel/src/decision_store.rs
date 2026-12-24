@@ -20,9 +20,26 @@ impl Kernel {
         &self,
         session_id: SessionId,
         operation_id: OperationId,
+        expected_phase: OperationPhase,
         expected_transition: i64,
         decision: LoopDecision,
     ) -> Result<CommittedDecision, KernelError> {
+        if !matches!(
+            expected_phase,
+            OperationPhase::NeedDecision | OperationPhase::OutcomeUnknown
+        ) {
+            return Err(KernelError::Corrupt(format!(
+                "cannot commit loop decision from phase `{}`",
+                expected_phase.as_str()
+            )));
+        }
+        if expected_phase == OperationPhase::OutcomeUnknown
+            && matches!(decision, LoopDecision::AcceptSteers { .. })
+        {
+            return Err(KernelError::InvalidDecision(
+                "cannot accept steers while resolving an unknown effect".to_owned(),
+            ));
+        }
         let DecisionParts {
             checkpoint,
             events,
@@ -39,6 +56,15 @@ impl Kernel {
                 transaction.commit().map_err(sqlite_error)?;
                 return Ok(CommittedDecision::CancellationPending);
             }
+            if expected_phase == OperationPhase::OutcomeUnknown {
+                let unknown_batch = crate::unknown_effect::require_unknown_batch_unchanged(
+                    &transaction,
+                    session_id,
+                    operation_id,
+                    expected_transition,
+                )?;
+                crate::unknown_effect::record_resolved_unknown_batch(&transaction, unknown_batch)?;
+            }
             if !steers.is_empty() {
                 accept_steers(&transaction, session_id, operation_id, &steers)?;
             }
@@ -53,9 +79,9 @@ impl Kernel {
                 .execute(
                     "UPDATE operations
                      SET phase = ?3, checkpoint_json = ?4, outcome_json = ?5,
-                         input_effect_batch_id = NULL,
+                         current_effect_batch_id = NULL, input_effect_batch_id = NULL,
                          transition_version = transition_version + 1
-                     WHERE operation_id = ?1 AND phase = 'need_decision'
+                     WHERE operation_id = ?1 AND phase = ?6
                          AND transition_version = ?2",
                     params![
                         operation_id.to_string(),
@@ -63,6 +89,7 @@ impl Kernel {
                         phase.as_str(),
                         checkpoint_json,
                         outcome_json,
+                        expected_phase.as_str(),
                     ],
                 )
                 .map_err(sqlite_error)?;

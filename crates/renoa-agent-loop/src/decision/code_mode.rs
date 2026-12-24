@@ -1,18 +1,16 @@
-use std::collections::BTreeMap;
+mod wave;
 
-use renoa_agent::{Message, ToolCall, ToolResult};
+use renoa_agent::Message;
 use renoa_kernel::{
-    CancellationInput, CancellationTransition, EffectBatchFacts, EffectFact, EffectOutcome,
-    EffectRecovery, EffectRequest, LoopDecision, LoopError, LoopInput, OperationId, SettledEffect,
-    SettledEffectBatch, UnknownEffectAbandonment, UnknownEffectInput,
+    CancellationInput, CancellationTransition, EffectOutcome, EffectRecovery, EffectRequest,
+    LoopDecision, LoopError, OperationId, SettledEffectBatch, UnknownEffectAbandonment,
+    UnknownEffectInput,
 };
+use serde_json::json;
 
 use super::{
     AgentLoop, LoopPhase, checkpoint, decode,
-    effect_input::{
-        require_effect, require_effect_digest_identity, require_effect_identity,
-        require_effect_request_identity,
-    },
+    effect_input::{require_effect, require_effect_digest_identity},
     encode,
     interruption::{
         cancelled, require_cancellation_effect_digest_identity,
@@ -24,7 +22,7 @@ use crate::{
     code_mode::{
         CODE_STEP_EFFECT_BINDING, CodeCallBatch, CodeModeInput, CodeRun, CodeStep, CodeStepOutput,
         CodeStepRequest, MAX_CODE_BYTES, MAX_CODE_RESULT_BYTES, MAX_CODE_SNAPSHOT_BYTES,
-        MAX_CODE_WAVE_RESULTS_BYTES, model_result, nested_tool_call, python_result,
+        failure_model_result, failure_text, model_result, nested_tool_call,
     },
     format::digest_json_value,
     pending_tools::PendingToolCalls,
@@ -133,7 +131,9 @@ impl AgentLoop {
             EffectOutcome::Success(value) => {
                 decode::<CodeStepOutput>("Code Mode step output", &value)?
             }
-            EffectOutcome::Failure { message } => return Self::fail_tool(&pending, message),
+            EffectOutcome::Failure { message } => {
+                return Self::fail_code_run(&pending, &run, message);
+            }
             _ => {
                 return Err(LoopError::new(
                     "Code Mode step outcome version is unsupported",
@@ -142,34 +142,42 @@ impl AgentLoop {
         };
         match output {
             CodeStepOutput::Completed { result, is_error } => {
+                if is_error {
+                    let error = failure_model_result(pending.current(), result, &run)?;
+                    return Self::append_tool_result(model_turns, pending, error);
+                }
                 let encoded_bytes = serde_json::to_vec(&result)
                     .map_err(|error| {
                         LoopError::new(format!("Code Mode final result encoding failed: {error}"))
                     })?
                     .len();
                 if encoded_bytes > MAX_CODE_RESULT_BYTES {
-                    let error = unavailable_result(
+                    let error = failure_model_result(
                         pending.current(),
-                        "Code Mode final result exceeds 1 MiB; return a smaller value.",
-                    );
+                        json!("Code Mode final result exceeds 1 MiB; return a smaller value."),
+                        &run,
+                    )?;
                     return Self::append_tool_result(model_turns, pending, error);
                 }
-                let result = model_result(pending.current(), &result, is_error)?;
+                let result = model_result(pending.current(), &result, false)?;
                 Self::append_tool_result(model_turns, pending, result)
             }
             CodeStepOutput::Suspended { snapshot, calls } => {
                 if snapshot.is_empty() || snapshot.len() > MAX_CODE_SNAPSHOT_BYTES {
-                    return Self::fail_tool(
+                    return Self::fail_code_run(
                         &pending,
+                        &run,
                         "Code Mode snapshot is empty or exceeds 2 MiB".to_owned(),
                     );
                 }
                 let calls = match CodeCallBatch::new(calls) {
                     Ok(calls) => calls,
-                    Err(error) => return Self::fail_tool(&pending, error.to_string()),
+                    Err(error) => {
+                        return Self::fail_code_run(&pending, &run, error.to_string());
+                    }
                 };
                 if let Err(error) = run.add_wave(calls.len()) {
-                    return Self::fail_tool(&pending, error.to_string());
+                    return Self::fail_code_run(&pending, &run, error.to_string());
                 }
                 let code = self
                     .code_mode
@@ -202,109 +210,20 @@ impl AgentLoop {
         }
     }
 
-    pub(super) fn settle_code_calls(
-        &self,
-        model_turns: u32,
-        pending: PendingToolCalls,
-        run: CodeRun,
-        snapshot: String,
-        calls: &CodeCallBatch,
-        input: LoopInput,
-    ) -> Result<LoopDecision, LoopError> {
-        let batch = input
-            .effect_batch
-            .ok_or_else(|| LoopError::new("Code Mode MCP checkpoint has no settled batch"))?;
-        let effects = self.validate_settled_code_batch(&run, calls, &batch)?;
-        let mut results = BTreeMap::new();
-        let mut result_bytes = 0_usize;
-        let (mut closings, mut seen) = (Vec::new(), BTreeMap::new());
-        for call in calls.ordered() {
-            let identity = run.call_id(call.call_id);
-            let effect = effects
-                .get(&identity)
-                .ok_or_else(|| LoopError::new("Code Mode MCP result is missing"))?;
-            let result = match &effect.outcome {
-                EffectOutcome::Success(value) => {
-                    decode::<ToolResult>("Code Mode MCP tool result", value)?
-                }
-                EffectOutcome::Failure { message } => {
-                    return Self::fail_tool(&pending, message.clone());
-                }
-                _ => {
-                    return Err(LoopError::new(
-                        "Code Mode MCP outcome version is unsupported",
-                    ));
-                }
-            };
-            if result.call_id != identity || result.name != self.code_executor()?.nested_name {
-                return Err(LoopError::new(
-                    "Code Mode MCP result identity differs from its request",
-                ));
-            }
-            closings.extend(result.closing.clone());
-            seen.insert(
-                call.call_id.to_string(),
-                (result.content.clone(), result.is_error),
-            );
-            let python_value = python_result(&result);
-            let encoded_bytes = serde_json::to_vec(&python_value)
-                .map_err(|error| {
-                    LoopError::new(format!("Code Mode MCP result encoding failed: {error}"))
-                })?
-                .len();
-            result_bytes = result_bytes.saturating_add(encoded_bytes);
-            if result_bytes > MAX_CODE_WAVE_RESULTS_BYTES {
-                let result = unavailable_result(
-                    pending.current(),
-                    "MCP results exceed Code Mode's 2 MiB per-wave limit; request less data.",
-                );
-                return Self::append_tool_result(model_turns, pending, result);
-            }
-            results.insert(call.call_id.to_string(), python_value);
-        }
-        if !closings.is_empty() {
-            return super::closing::stop_code_run(&pending, &seen, closings, &input.events);
-        }
-        let request = CodeStepRequest {
-            run_id: run.run_id.clone(),
-            step: CodeStep::Resume { snapshot, results },
-        };
-        Self::invoke_code_step(model_turns, pending, run, &request)
-    }
-
-    fn validate_settled_code_batch<'a>(
-        &self,
+    fn fail_code_run(
+        pending: &PendingToolCalls,
         run: &CodeRun,
-        calls: &CodeCallBatch,
-        batch: &'a SettledEffectBatch,
-    ) -> Result<BTreeMap<String, &'a SettledEffect>, LoopError> {
-        let code = self.code_executor()?;
-        if batch.effects.len() != calls.len() {
-            return Err(LoopError::new(
-                "Code Mode MCP result count differs from its call wave",
-            ));
+        reason: String,
+    ) -> Result<LoopDecision, LoopError> {
+        if run.calls_log.is_empty() {
+            return Self::fail_tool(pending, reason);
         }
-        let mut by_id = BTreeMap::new();
-        for effect in &batch.effects {
-            let request = decode::<ToolCall>("Code Mode MCP request", &effect.request)?;
-            if by_id.insert(request.id.clone(), effect).is_some() {
-                return Err(LoopError::new(
-                    "Code Mode MCP result repeats a call identity",
-                ));
-            }
-        }
-        for call in calls.ordered() {
-            let expected = nested_tool_call(run, call, &code.nested_name);
-            let effect = by_id
-                .get(&expected.id)
-                .ok_or_else(|| LoopError::new("Code Mode MCP result is missing a call identity"))?;
-            require_effect_identity(
-                effect,
-                &code.nested_binding,
-                &encode("Code Mode MCP request", expected)?,
-            )?;
-        }
-        Ok(by_id)
+        let message = failure_text(&reason, run)?;
+        Ok(LoopDecision::Fail {
+            checkpoint: checkpoint(LoopPhase::Terminal)?,
+            events: code_unavailable_events(pending, &message)?,
+            reason,
+        })
     }
 
     fn code_executor(&self) -> Result<&super::LoopCodeMode, LoopError> {
@@ -328,29 +247,13 @@ impl AgentLoop {
         )?;
         let request: CodeStepRequest = decode("Code Mode step request", actual_request)?;
         run.validate_step(&request)?;
+        let message = failure_text(
+            "Code Mode evaluation ended without a recoverable result.",
+            run,
+        )?;
         Ok(UnknownEffectAbandonment {
             checkpoint: checkpoint(LoopPhase::Terminal)?,
-            events: code_unavailable_events(
-                pending,
-                "Code Mode evaluation ended without a recoverable result.",
-            )?,
-        })
-    }
-
-    pub(super) fn abandon_unknown_code_calls(
-        &self,
-        pending: &PendingToolCalls,
-        run: &CodeRun,
-        calls: &CodeCallBatch,
-        input: &UnknownEffectInput,
-    ) -> Result<UnknownEffectAbandonment, LoopError> {
-        self.validate_code_facts(run, calls, &input.effect_batch, true)?;
-        Ok(UnknownEffectAbandonment {
-            checkpoint: checkpoint(LoopPhase::Terminal)?,
-            events: code_unavailable_events(
-                pending,
-                "An MCP call may have finished, but Code Mode could not recover its result.",
-            )?,
+            events: code_unavailable_events(pending, &message)?,
         })
     }
 
@@ -373,90 +276,11 @@ impl AgentLoop {
         )?;
         let request: CodeStepRequest = decode("Code Mode step request", actual_request)?;
         run.validate_step(&request)?;
-        cancelled(code_unavailable_events(
-            pending,
+        let message = failure_text(
             "Code Mode was cancelled before its result entered conversation history.",
-        )?)
-    }
-
-    pub(super) fn cancel_code_calls(
-        &self,
-        pending: &PendingToolCalls,
-        run: &CodeRun,
-        calls: &CodeCallBatch,
-        input: &CancellationInput,
-    ) -> Result<CancellationTransition, LoopError> {
-        let batch = input
-            .effect_batch
-            .as_ref()
-            .ok_or_else(|| LoopError::new("Code Mode MCP cancellation has no effect batch"))?;
-        self.validate_code_facts(run, calls, batch, false)?;
-        cancelled(code_unavailable_events(
-            pending,
-            "Code Mode was cancelled before its MCP results were resumed in Python.",
-        )?)
-    }
-
-    fn validate_code_facts(
-        &self,
-        run: &CodeRun,
-        calls: &CodeCallBatch,
-        batch: &EffectBatchFacts,
-        require_unknown: bool,
-    ) -> Result<(), LoopError> {
-        let code = self.code_executor()?;
-        if batch.effects.len() != calls.len() {
-            return Err(LoopError::new(
-                "Code Mode MCP effect facts differ from its call wave",
-            ));
-        }
-        let mut by_id = BTreeMap::new();
-        let mut has_unknown = false;
-        for fact in &batch.effects {
-            let (kind, binding, request) = match fact {
-                EffectFact::NotDispatched(effect) => {
-                    ("not-dispatched", &effect.binding, &effect.request)
-                }
-                EffectFact::Settled(effect) => ("settled", &effect.binding, &effect.request),
-                EffectFact::OutcomeUnknown(effect) => {
-                    has_unknown = true;
-                    ("unknown", &effect.binding, &effect.request)
-                }
-                _ => {
-                    return Err(LoopError::new(
-                        "Code Mode MCP effect fact version is unsupported",
-                    ));
-                }
-            };
-            let call = decode::<ToolCall>("Code Mode MCP fact request", request)?;
-            if by_id
-                .insert(call.id.clone(), (kind, binding, request))
-                .is_some()
-            {
-                return Err(LoopError::new(
-                    "Code Mode MCP effect facts repeat a call identity",
-                ));
-            }
-        }
-        for call in calls.ordered() {
-            let expected = nested_tool_call(run, call, &code.nested_name);
-            let (kind, binding, request) = by_id
-                .get(&expected.id)
-                .ok_or_else(|| LoopError::new("Code Mode MCP effect fact is missing"))?;
-            require_effect_request_identity(
-                kind,
-                binding,
-                request,
-                &code.nested_binding,
-                &encode("Code Mode MCP request", expected)?,
-            )?;
-        }
-        if require_unknown && !has_unknown {
-            return Err(LoopError::new(
-                "Code Mode abandonment has no unknown MCP call",
-            ));
-        }
-        Ok(())
+            run,
+        )?;
+        cancelled(code_unavailable_events(pending, &message)?)
     }
 }
 

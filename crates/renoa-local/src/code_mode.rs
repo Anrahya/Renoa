@@ -19,8 +19,9 @@ use monty_types::{
     RandomSeed, RandomStart, ResourceLimits, SleepMode,
 };
 use renoa_agent_loop::{
-    CodePluginCall, CodeStep, CodeStepOutput, CodeStepRequest, MAX_CODE_CALLS_PER_WAVE,
-    MAX_CODE_RESULT_BYTES, MAX_CODE_SNAPSHOT_BYTES,
+    CodeCallOutcome, CodePluginCall, CodeStep, CodeStepOutput, CodeStepRequest,
+    MAX_CODE_CALLS_PER_WAVE, MAX_CODE_RESULT_BYTES, MAX_CODE_SNAPSHOT_BYTES,
+    MAX_CODE_WAVE_RESULTS_BYTES,
 };
 use renoa_kernel::{
     EffectAdapter, EffectCompletion, EffectFuture, EffectInvocation, EffectOutcome,
@@ -103,7 +104,7 @@ impl MontyEvaluator {
     }
 
     pub(crate) fn revision() -> String {
-        format!("monty-pool/{MONTY_VERSION}/binary-{MONTY_BINARY_SHA256}/limits-v2")
+        format!("monty-pool/{MONTY_VERSION}/binary-{MONTY_BINARY_SHA256}/limits-v2/resume-v2")
     }
 
     async fn pool(&self) -> Result<&Arc<Pool>, String> {
@@ -207,32 +208,7 @@ impl MontyEvaluator {
                         "persisted Monty snapshot is not awaiting plugin futures".to_owned(),
                     ));
                 };
-                let pending: HashSet<u32> = pending_call_ids.into_iter().collect();
-                let resolved = results
-                    .into_iter()
-                    .map(|(key, value)| {
-                        let id = key.parse::<u32>().map_err(|_| {
-                            EvaluationError::Infrastructure(
-                                "persisted Monty call ID is invalid".to_owned(),
-                            )
-                        })?;
-                        if id.to_string() != key {
-                            return Err(EvaluationError::Infrastructure(
-                                "persisted Monty call ID is not canonical".to_owned(),
-                            ));
-                        }
-                        let object = from_json(&value, 0).map_err(EvaluationError::User)?;
-                        Ok((id, ResumeValue::Return(object)))
-                    })
-                    .collect::<Result<Vec<_>, EvaluationError>>()?;
-                if pending.len() != resolved.len()
-                    || !resolved.iter().all(|(id, _)| pending.contains(id))
-                {
-                    return Err(EvaluationError::Infrastructure(
-                        "Monty snapshot pending calls differ from durable plugin results"
-                            .to_owned(),
-                    ));
-                }
+                let resolved = decode_resume_futures(pending_call_ids, results)?;
                 checkout.resume_futures(resolved, &mut on_print).await?
             }
         };
@@ -240,6 +216,46 @@ impl MontyEvaluator {
         checkout.finish().await?;
         Ok(output)
     }
+}
+
+fn decode_resume_futures(
+    pending_call_ids: Vec<u32>,
+    results: std::collections::BTreeMap<String, CodeCallOutcome>,
+) -> Result<Vec<(u32, ResumeValue)>, EvaluationError> {
+    let pending: HashSet<u32> = pending_call_ids.into_iter().collect();
+    let resolved = results
+        .into_iter()
+        .map(|(key, outcome)| {
+            let id = key.parse::<u32>().map_err(|_| {
+                EvaluationError::Infrastructure("persisted Monty call ID is invalid".to_owned())
+            })?;
+            if id.to_string() != key {
+                return Err(EvaluationError::Infrastructure(
+                    "persisted Monty call ID is not canonical".to_owned(),
+                ));
+            }
+            let resume = match outcome {
+                CodeCallOutcome::Value { value } => {
+                    ResumeValue::Return(from_json(&value, 0).map_err(EvaluationError::User)?)
+                }
+                CodeCallOutcome::Error { message } => {
+                    if message.trim().is_empty() || message.len() > MAX_CODE_WAVE_RESULTS_BYTES {
+                        return Err(EvaluationError::Infrastructure(
+                            "persisted Monty call error message is invalid".to_owned(),
+                        ));
+                    }
+                    ResumeValue::Error(MontyException::new(ExcType::RuntimeError, Some(message)))
+                }
+            };
+            Ok((id, resume))
+        })
+        .collect::<Result<Vec<_>, EvaluationError>>()?;
+    if pending.len() != resolved.len() || !resolved.iter().all(|(id, _)| pending.contains(id)) {
+        return Err(EvaluationError::Infrastructure(
+            "Monty snapshot pending calls differ from durable plugin results".to_owned(),
+        ));
+    }
+    Ok(resolved)
 }
 
 impl EffectAdapter for MontyEvaluator {

@@ -335,6 +335,7 @@ fn downgrade_to_schema_five(database: &std::path::Path) -> i64 {
     let conn = open_connection(database).expect("open raw db");
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF;
+         DROP TABLE resolved_unknown_batches;
          DROP TRIGGER release_finished_effect_payloads;
          DROP VIEW finished_effect_payloads;
          DROP INDEX operations_unfinished;
@@ -435,7 +436,7 @@ async fn schema_five_migrates_to_six_releasing_outcomes_and_enforcing_indexes() 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .expect("read pragmas");
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(free, 0, "released outcome space must be vacuumed");
     assert!(
         pages < pages_before,

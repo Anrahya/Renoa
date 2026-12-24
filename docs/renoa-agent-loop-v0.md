@@ -231,8 +231,9 @@ Its payload contains the deterministic estimated input tokens for the exact
 idle request after checkpoint activation. It is durable surface telemetry, not
 conversation content. Unknown versions under this namespace fail closed.
 
-Checkpoint schema 6 contains the loop program counter, in-flight model /
-compaction / Code Mode request digests, and active top-level tool batches:
+Checkpoint schema 7 contains the loop program counter, in-flight model /
+compaction / Code Mode request digests, active top-level tool batches, and
+Code Mode's bounded log of prior nested plugin calls:
 
 ```text
 NeedModel(model_turns)
@@ -258,19 +259,27 @@ call order. While waiting on a normal model turn, the checkpoint stores the
 SHA-256 digest of the persisted model request instead of recomputing and
 comparing the full request on settlement, cancellation, or unknown-effect
 abandonment. A Code Mode run keeps its stable operation/call identity, wave and
-total-call budgets, and an opaque Monty snapshot while waiting on nested calls;
-while waiting on a Python step evaluation, it stores the SHA-256 digest of the
-persisted step request instead of duplicating it in the checkpoint. A call wave
-retains exact call identities and declaration order; settled children are
-matched by identity, not completion order. While compacting, the checkpoint
+total-call budgets, a compact `calls_log` of prior nested plugin calls
+(wave, call identity, tool reference, status, bounded summary, and
+`may_have_changed_state`), and an opaque Monty snapshot while waiting on nested
+calls; while waiting on a Python step evaluation, it stores the SHA-256 digest
+of the persisted step request instead of duplicating it in the checkpoint. A
+call wave retains exact call identities and declaration order; settled children
+are matched by identity, not completion order. While compacting, the checkpoint
 keeps the durable cut, the SHA-256 digest of the persisted summary request,
 bounded attempt counters, and accumulated retry token usage so restart cannot
 silently re-plan work already in flight without duplicating the summary
 request.
 
-Loop binding revision 19 adds opt-in `ToolConcurrency::ParallelSafe` top-level
-tool batching and SHA-256 request digests for `AwaitingModel` (checkpoint
-schema 6). Loop binding revision 18 moves in-flight compaction and Code Mode step
+Loop binding revision 20 (checkpoint schema 7) tracks a compact log of prior
+nested plugin calls on `CodeRun`, includes those `completed_calls` alongside
+Code Mode failures, cancellations, and abandonments so the model sees what
+already ran, and implements `LoopPlugin::resolve_unknown_effect` for
+`AwaitingCodeCalls` so an unknown nested plugin outcome resumes Python with a
+`RuntimeError` on that future while keeping settled sibling results and never
+replaying `NeverReplay` calls. Loop binding revision 19 adds opt-in
+`ToolConcurrency::ParallelSafe` top-level tool batching and SHA-256 request
+digests for `AwaitingModel` (checkpoint schema 6). Loop binding revision 18 moves in-flight compaction and Code Mode step
 checkpoints to SHA-256 request digests (checkpoint schema 5) and persists
 compaction token usage on activated context checkpoints. Revision 17 tells the
 compactor its exact checkpoint token budget in the summary prompt. Revision 16 ends a turn on a tool result that carries a closing
@@ -358,10 +367,22 @@ call, persists a pure Python evaluator step, and either records one final
 effects. Child requests use a stable run/wave/call identity, the unchanged MCP
 reference and exact arguments. Each child uses the existing `tool_execute`
 adapter and `NeverReplay` recovery. After every child settles, the loop
-validates the whole batch before resuming the saved Monty snapshot with results
-keyed by Monty call identity. A later wave is another persisted batch. Nested
+validates the whole batch, appends each call's compact audit entry to
+`CodeRun::calls_log`, and resumes the saved Monty snapshot with keyed
+`CodeCallOutcome` entries (`Value` for settled results, `Error` for unknown
+outcomes). When one or more nested `NeverReplay` children end in
+`OutcomeUnknown` (live or after process loss), `resolve_unknown_effect`
+preserves every settled sibling result, leaves every unknown child permanently
+at `OutcomeUnknown` without replay, and resumes Python with a `RuntimeError` on
+each unknown future explaining that the call may or may not have run and should
+be checked before repeating. A later wave is another persisted batch. Nested
 requests, outputs and snapshots stay in the kernel effect journal; only the
 final outer result enters semantic conversation history and model context.
+When a script fails (Python error, final result over 1 MiB, wave results over
+2 MiB, budget limit, evaluator or nested-adapter failure, cancellation, or
+explicit abandonment) after one or more nested calls ran, the outer `code_mode`
+error includes `completed_calls` (`wave`, `call_id`, `tool`, `status`, short
+`summary`, `may_have_changed_state`) bounded to the 1 MiB result limit.
 Definite evaluator or nested-adapter failure, unknown abandonment, and
 cancellation close the outer call and any later top-level calls with error
 results. An unknown MCP child is never replayed by the loop.
