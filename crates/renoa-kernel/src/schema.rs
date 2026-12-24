@@ -2,9 +2,13 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-use crate::{KernelError, StoreError, request_release, steering::STEER_REQUESTS};
+use crate::{
+    KernelError, StoreError, request_release,
+    steering::STEER_REQUESTS,
+    unknown_effect::{RESOLVED_UNKNOWN_BATCHES, require_resolved_table_installed},
+};
 
-pub(crate) const SCHEMA_VERSION: u32 = 6;
+pub(crate) const SCHEMA_VERSION: u32 = 7;
 pub(crate) const OPERATION_STATE_VERSION: u32 = 1;
 
 const SCHEMA: &str = "CREATE TABLE agents (
@@ -282,7 +286,10 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), KernelError>
         if version <= 4 {
             migrate_v4_to_v5(connection)?;
         }
-        request_release::migrate_v5_to_v6(connection)?;
+        if version <= 5 {
+            request_release::migrate_v5_to_v6(connection)?;
+        }
+        migrate_v6_to_v7(connection)?;
         validate_current(connection)?;
         enable_wal(connection)?;
         return Ok(());
@@ -293,6 +300,9 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), KernelError>
     transaction.execute_batch(SCHEMA).map_err(sqlite_error)?;
     transaction
         .execute_batch(STEER_REQUESTS)
+        .map_err(sqlite_error)?;
+    transaction
+        .execute_batch(RESOLVED_UNKNOWN_BATCHES)
         .map_err(sqlite_error)?;
     request_release::install(&transaction)?;
     transaction
@@ -326,7 +336,23 @@ fn enable_wal(connection: &Connection) -> Result<(), KernelError> {
 /// requests, which a later rebuild of `effects` or `operations` would drop.
 fn validate_current(connection: &Connection) -> Result<(), KernelError> {
     validate_database(connection)?;
-    request_release::require_installed(connection)
+    request_release::require_installed(connection)?;
+    require_resolved_table_installed(connection)
+}
+
+/// Schema 7 adds the table tracking unknown-effect batches resolved by the loop;
+/// no existing row changes.
+fn migrate_v6_to_v7(connection: &mut Connection) -> Result<(), KernelError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sqlite_error)?;
+    transaction
+        .execute_batch(RESOLVED_UNKNOWN_BATCHES)
+        .map_err(sqlite_error)?;
+    transaction
+        .pragma_update(None, "user_version", 7_u32)
+        .map_err(sqlite_error)?;
+    transaction.commit().map_err(sqlite_error)
 }
 
 /// Schema 5 adds the table of steers; no existing row changes.
@@ -496,7 +522,7 @@ mod tests {
         assert_eq!(pragma_text(&connection, "journal_mode"), "wal");
         assert_eq!(pragma_integer(&connection, "synchronous"), 2);
         assert_eq!(pragma_integer(&connection, "busy_timeout"), 5_000);
-        assert_eq!(pragma_integer(&connection, "user_version"), 6);
+        assert_eq!(pragma_integer(&connection, "user_version"), 7);
     }
 
     #[test]
@@ -573,6 +599,7 @@ mod tests {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = OFF;
+                 DROP TABLE resolved_unknown_batches;
                  DROP TABLE steer_requests;
                  DROP TRIGGER release_finished_effect_payloads;
                  DROP VIEW finished_effect_payloads;
@@ -651,7 +678,7 @@ mod tests {
         drop(migrated);
 
         let connection = open_connection(&database).expect("inspect migration");
-        assert_eq!(pragma_integer(&connection, "user_version"), 6);
+        assert_eq!(pragma_integer(&connection, "user_version"), 7);
         let cancellation_table: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_schema
@@ -731,6 +758,7 @@ mod tests {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys = OFF;
+                 DROP TABLE resolved_unknown_batches;
                  DROP TABLE steer_requests;
                  DROP TRIGGER release_finished_effect_payloads;
                  DROP VIEW finished_effect_payloads;
@@ -826,6 +854,37 @@ mod tests {
         assert_eq!(batch.effects[0].status, EffectStatus::Settled);
         assert_eq!(batch.effects[0].dispatch_count, 1);
         assert_eq!(batch.effects[0].outcome, Some(outcome));
+    }
+
+    #[test]
+    fn schema_six_migrates_to_seven_installing_resolved_unknown_batches() {
+        let directory = tempdir().expect("temporary directory");
+        let database = directory.path().join("kernel.sqlite3");
+        let kernel = Kernel::open(&database).expect("create current database");
+        drop(kernel);
+
+        let connection = open_connection(&database).expect("open raw db");
+        connection
+            .execute_batch(
+                "DROP TABLE resolved_unknown_batches;
+                 PRAGMA user_version = 6;",
+            )
+            .expect("represent schema 6");
+        drop(connection);
+
+        let migrated = Kernel::open(&database).expect("upgrade schema 6 to 7");
+        drop(migrated);
+        let connection = open_connection(&database).expect("reopen migrated db");
+        assert_eq!(pragma_integer(&connection, "user_version"), 7);
+        let table_exists: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'resolved_unknown_batches'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check table");
+        assert_eq!(table_exists, 1);
     }
 
     fn pragma_integer(connection: &rusqlite::Connection, name: &str) -> i64 {

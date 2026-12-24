@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use super::unavailable_result;
 use crate::{
-    code_mode::{MAX_CODE_RESULT_BYTES, model_result},
+    code_mode::{CodeRun, model_result, stopped_payload},
     format::{LoopPhase, MESSAGE_EVENT_KIND, checkpoint, message_events},
     pending_tools::{ActiveToolBatch, PendingToolCalls},
 };
@@ -99,11 +99,12 @@ fn close_with_results<'a>(
 
 /// Stops a Code Mode run whose call wave ended the turn: Python never
 /// resumes. The outer `code_mode` result holds what each call of the wave
-/// returned, keyed by its call id, without details, or only that the run
-/// stopped when that passes the final-result limit. Every closing message of
-/// the wave is the reply, in call order.
+/// returned, keyed by its call id, without details, or bounded
+/// `completed_calls` when that passes the final-result limit. Every closing
+/// message of the wave is the reply, in call order.
 pub(super) fn stop_code_run(
     pending: &PendingToolCalls,
+    run: &CodeRun,
     wave: &BTreeMap<String, (Vec<ContentBlock>, bool)>,
     closings: Vec<Closing>,
     events: &[SemanticEvent],
@@ -117,13 +118,7 @@ pub(super) fn stop_code_run(
             )
         })
         .collect();
-    let mut stopped = serde_json::json!({"stopped": "a call ended the turn", "results": results});
-    let bytes = serde_json::to_vec(&stopped)
-        .map_err(|error| LoopError::new(format!("Code Mode stop encoding failed: {error}")))?
-        .len();
-    if bytes > MAX_CODE_RESULT_BYTES {
-        stopped = serde_json::json!({"stopped": "a call ended the turn"});
-    }
+    let stopped = stopped_payload(&serde_json::json!(results), &run.calls_log)?;
     let result = model_result(pending.current(), &stopped, false)?;
     let not_run = closings
         .first()

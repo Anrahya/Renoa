@@ -6,7 +6,9 @@ use std::{
 use renoa_agent::{
     BoxFuture, ContentBlock, Tool, ToolCall, ToolError, ToolOutput, ToolSpec, ToolUpdates,
 };
-use renoa_agent_loop::{CodePluginCall, CodeStep, CodeStepOutput, CodeStepRequest};
+use renoa_agent_loop::{
+    CodeCallOutcome, CodePluginCall, CodeStep, CodeStepOutput, CodeStepRequest,
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -675,7 +677,10 @@ async fn evaluator_drives_multi_wave_calls_and_injects_globals() {
             if matches!(req.step, CodeStep::Start { .. }) {
                 *globals_c.lock().expect("lock") = globals;
             } else if let CodeStep::Resume { results, .. } = req.step {
-                *resume_c.lock().expect("lock") = results.get("1").cloned();
+                let Some(CodeCallOutcome::Value { value }) = results.get("1") else {
+                    panic!("expected value outcome for call 1");
+                };
+                *resume_c.lock().expect("lock") = Some(value.clone());
             }
             let next = steps_c.lock().expect("lock").pop_front().expect("step");
             async move { next }
@@ -1591,7 +1596,9 @@ async fn run_single_host_call_check(
                     }),
                     CodeStep::Resume { results, .. } => {
                         assert!(expect_resume, "fatal Host error must fail before resume");
-                        let call = results.get("1").expect("call 1 result");
+                        let Some(CodeCallOutcome::Value { value: call }) = results.get("1") else {
+                            panic!("expected value outcome for call 1");
+                        };
                         assert_eq!(call.get("is_error"), Some(&json!(false)));
                         Ok(CodeStepOutput::Completed {
                             result: json!({"wake": false, "state": {"ok": true}}),

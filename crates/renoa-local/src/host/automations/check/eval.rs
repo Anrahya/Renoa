@@ -12,7 +12,9 @@ use std::{
 
 use futures_util::future::join_all;
 use renoa_agent::{ContentBlock, Tool, ToolCall, invoke_tool};
-use renoa_agent_loop::{CodePluginCall, CodeStep, CodeStepOutput, CodeStepRequest};
+use renoa_agent_loop::{
+    CodeCallOutcome, CodePluginCall, CodeStep, CodeStepOutput, CodeStepRequest,
+};
 use renoa_kernel::{CommandId, SessionId};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -271,7 +273,7 @@ async fn execute_wave(
     calls: &[CodePluginCall],
     executor: &Arc<dyn Tool>,
     cancellation: &CancellationToken,
-) -> Result<BTreeMap<String, Value>, String> {
+) -> Result<BTreeMap<String, CodeCallOutcome>, String> {
     let tool_name = executor.spec().name.clone();
     let futures = calls.iter().map(|call| {
         let executor = Arc::clone(executor);
@@ -331,7 +333,7 @@ async fn execute_wave(
         if total_bytes > MAX_WAVE_RESULTS_BYTES {
             return Err("plugin results exceeded 2 MiB per-wave limit".to_owned());
         }
-        results.insert(key, value);
+        results.insert(key, CodeCallOutcome::Value { value });
     }
     Ok(results)
 }

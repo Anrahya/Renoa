@@ -1,7 +1,10 @@
 use std::{
     collections::VecDeque,
     num::NonZeroU32,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -12,9 +15,9 @@ use renoa_agent::{
     ToolCall, ToolError, ToolOutput, ToolSpec, ToolUpdates,
 };
 use renoa_agent_loop::{
-    AgentCommand, AgentLoopBuildError, AgentLoopConfig, AgentToolBinding, CodeModeBinding,
-    CodePluginCall, CodeStep, CodeStepOutput, CodeStepRequest, ContextBinding, ModelBinding,
-    build_runtime_with_code_mode,
+    AgentCommand, AgentLoopBuildError, AgentLoopConfig, AgentToolBinding, CodeCallOutcome,
+    CodeModeBinding, CodePluginCall, CodeStep, CodeStepOutput, CodeStepRequest, ContextBinding,
+    ModelBinding, build_runtime_with_code_mode,
 };
 use renoa_kernel::{
     AgentId, CancellationId, Command, CommandId, DriveResult, EffectAdapter, EffectCompletion,
@@ -141,11 +144,82 @@ async fn parallel_mcp_calls_are_durable_and_only_one_code_result_enters_model_co
     );
 }
 
+struct FailingAfterWaveEvaluator;
+
+impl EffectAdapter for FailingAfterWaveEvaluator {
+    fn invoke(&self, invocation: EffectInvocation) -> EffectFuture<'_> {
+        Box::pin(async move {
+            let request: CodeStepRequest =
+                serde_json::from_value(invocation.request).expect("step request");
+            let output = match request.step {
+                CodeStep::Start { .. } => CodeStepOutput::Suspended {
+                    snapshot: "snap-fail".to_owned(),
+                    calls: vec![
+                        CodePluginCall {
+                            call_id: 9,
+                            reference: "mcp:create_draft".to_owned(),
+                            arguments: json!({"subject": "Hello"}),
+                        },
+                        CodePluginCall {
+                            call_id: 3,
+                            reference: "mcp:tag_item".to_owned(),
+                            arguments: json!({"tag": "urgent"}),
+                        },
+                    ],
+                },
+                CodeStep::Resume { snapshot, results } => {
+                    assert_eq!(snapshot, "snap-fail");
+                    assert_eq!(results.len(), 2);
+                    CodeStepOutput::Completed {
+                        result: json!({"error": "KeyError: 'id'"}),
+                        is_error: true,
+                    }
+                }
+            };
+            EffectOutcome::Success(serde_json::to_value(output).expect("output")).into()
+        })
+    }
+}
+
+struct LongSummaryMcpTool;
+
+impl Tool for LongSummaryMcpTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| ToolSpec {
+            name: "tool_execute".to_owned(),
+            description: "Long output fixture".to_owned(),
+            input_schema: json!({"type": "object"}),
+        })
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _cancellation: CancellationToken,
+        _updates: ToolUpdates,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        Box::pin(async move {
+            let reference = call.arguments["reference"].as_str().expect("reference");
+            let text = if reference == "mcp:create_draft" {
+                format!("created draft {}", "x".repeat(220))
+            } else {
+                "tagged urgent".to_owned()
+            };
+            Ok(ToolOutput {
+                content: vec![ContentBlock::text(text)],
+                details: None,
+                is_error: false,
+                closing: None,
+            })
+        })
+    }
+}
+
 #[tokio::test]
-async fn one_unknown_mcp_child_survives_restart_and_abandonment_balances_outer_calls() {
+async fn script_failure_after_two_nested_calls_reports_both_to_the_model() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let database = directory.path().join("kernel.sqlite3");
-    let kernel = Kernel::open(&database).expect("open kernel");
+    let kernel = Kernel::open(directory.path().join("kernel.sqlite3")).expect("open kernel");
     let agent = AgentId::new();
     let session = SessionId::new();
     kernel.create_agent(agent).expect("create agent");
@@ -154,18 +228,165 @@ async fn one_unknown_mcp_child_survives_restart_and_abandonment_balances_outer_c
         .expect("create session");
     let requests = Arc::new(Mutex::new(Vec::new()));
     let model = Arc::new(ScriptedModel {
-        responses: Mutex::new(VecDeque::from([ModelResponse {
-            content: vec![
-                AssistantContent::tool_call(code_call("outer")),
-                AssistantContent::tool_call(code_call("later")),
-            ],
-            stop_reason: StopReason::ToolUse,
-            usage: None,
-            metadata: AssistantMetadata::default(),
-        }])),
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                content: vec![AssistantContent::tool_call(code_call("outer"))],
+                stop_reason: StopReason::ToolUse,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+            ModelResponse {
+                content: vec![AssistantContent::text("Handled failure")],
+                stop_reason: StopReason::Stop,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+        ])),
         requests: Arc::clone(&requests),
     });
-    let runtime = runtime(model, Arc::new(UnknownMcpTool), Arc::new(FakeEvaluator));
+    let runtime = runtime(
+        model,
+        Arc::new(LongSummaryMcpTool),
+        Arc::new(FailingAfterWaveEvaluator),
+    );
+    let operation = kernel
+        .submit(
+            session,
+            Command::new(
+                CommandId::new(),
+                serde_json::to_value(AgentCommand::text("Run failing script.")).expect("command"),
+            ),
+        )
+        .expect("submit")
+        .operation_id;
+    assert_eq!(
+        kernel.drive(session, &runtime).await.expect("drive"),
+        DriveResult::Finished {
+            operation_id: operation,
+            outcome: OperationOutcome::Completed,
+        }
+    );
+
+    let requests = requests.lock().expect("requests");
+    assert_eq!(requests.len(), 2);
+    let Message::Tool { result } = &requests[1].messages[2] else {
+        panic!("expected outer code_mode tool result");
+    };
+    assert_eq!(result.call_id, "outer");
+    assert!(result.is_error);
+    let [ContentBlock::Text { text }] = result.content.as_slice() else {
+        panic!("expected single text block: {:?}", result.content);
+    };
+    let payload: Value = serde_json::from_str(text).expect("structured failure payload");
+    assert_eq!(payload["error"], json!("KeyError: 'id'"));
+    let completed = payload["completed_calls"]
+        .as_array()
+        .expect("completed_calls array");
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0]["wave"], json!(1));
+    assert_eq!(completed[0]["call_id"], json!(9));
+    assert_eq!(completed[0]["tool"], json!("mcp:create_draft"));
+    assert_eq!(completed[0]["status"], json!("ok"));
+    assert_eq!(completed[0]["may_have_changed_state"], json!(true));
+    let long_summary = completed[0]["summary"].as_str().expect("summary string");
+    assert!(
+        long_summary.chars().count() <= 160 && long_summary.ends_with('…'),
+        "long summary must truncate within 160 chars: {long_summary}"
+    );
+    assert_eq!(completed[1]["wave"], json!(1));
+    assert_eq!(completed[1]["call_id"], json!(3));
+    assert_eq!(completed[1]["tool"], json!("mcp:tag_item"));
+    assert_eq!(completed[1]["status"], json!("ok"));
+    assert_eq!(completed[1]["summary"], json!("tagged urgent"));
+    assert_eq!(completed[1]["may_have_changed_state"], json!(true));
+}
+
+struct RecoveringEvaluator;
+
+impl EffectAdapter for RecoveringEvaluator {
+    fn invoke(&self, invocation: EffectInvocation) -> EffectFuture<'_> {
+        Box::pin(async move {
+            let request: CodeStepRequest =
+                serde_json::from_value(invocation.request).expect("step request");
+            let output = match request.step {
+                CodeStep::Start { .. } => CodeStepOutput::Suspended {
+                    snapshot: "snap-unknown".to_owned(),
+                    calls: vec![
+                        CodePluginCall {
+                            call_id: 9,
+                            reference: "mcp:first".to_owned(),
+                            arguments: json!({"n": 1}),
+                        },
+                        CodePluginCall {
+                            call_id: 3,
+                            reference: "mcp:second".to_owned(),
+                            arguments: json!({"n": 2}),
+                        },
+                    ],
+                },
+                CodeStep::Resume { snapshot, results } => {
+                    assert_eq!(snapshot, "snap-unknown");
+                    assert_eq!(results.len(), 2);
+                    assert_eq!(
+                        result_text(results.get("9").expect("first sibling")),
+                        "mcp:first"
+                    );
+                    let Some(CodeCallOutcome::Error { message }) = results.get("3") else {
+                        panic!("expected Error outcome for unknown child");
+                    };
+                    assert!(
+                        message.contains("mcp:second")
+                            && message.contains("unknown outcome")
+                            && message.contains("Check"),
+                        "unexpected unknown error text: {message}"
+                    );
+                    CodeStepOutput::Completed {
+                        result: json!({"first": "mcp:first", "second_error": message}),
+                        is_error: false,
+                    }
+                }
+            };
+            EffectOutcome::Success(serde_json::to_value(output).expect("output")).into()
+        })
+    }
+}
+
+#[tokio::test]
+async fn one_unknown_mcp_child_resumes_python_preserving_sibling_and_never_replaying() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let kernel = Kernel::open(directory.path().join("kernel.sqlite3")).expect("open kernel");
+    let agent = AgentId::new();
+    let session = SessionId::new();
+    kernel.create_agent(agent).expect("create agent");
+    kernel
+        .create_session(session, agent)
+        .expect("create session");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(VecDeque::from([
+            ModelResponse {
+                content: vec![AssistantContent::tool_call(code_call("outer"))],
+                stop_reason: StopReason::ToolUse,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+            ModelResponse {
+                content: vec![AssistantContent::text("Recovered")],
+                stop_reason: StopReason::Stop,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+        ])),
+        requests: Arc::clone(&requests),
+    });
+    let second_dispatches = Arc::new(AtomicUsize::new(0));
+    let runtime = runtime(
+        model,
+        Arc::new(CountingUnknownMcpTool {
+            second_dispatches: Arc::clone(&second_dispatches),
+        }),
+        Arc::new(RecoveringEvaluator),
+    );
     let command = serde_json::to_value(AgentCommand::text("Call both.")).expect("command");
     let operation = kernel
         .submit(session, Command::new(CommandId::new(), command))
@@ -173,38 +394,265 @@ async fn one_unknown_mcp_child_survives_restart_and_abandonment_balances_outer_c
         .operation_id;
     assert_eq!(
         kernel.drive(session, &runtime).await.expect("drive"),
-        DriveResult::Blocked {
-            operation_id: operation
+        DriveResult::Finished {
+            operation_id: operation,
+            outcome: OperationOutcome::Completed,
         }
     );
-    let before = kernel.inspect(session).expect("inspect");
-    let children = &before.operations[0].effect_batches[2].effects;
+    assert_eq!(second_dispatches.load(Ordering::SeqCst), 1);
+
+    let snapshot = kernel.inspect(session).expect("inspect");
+    let children = &snapshot.operations[0].effect_batches[2].effects;
     assert_eq!(children.len(), 2);
     assert_eq!(children[0].status, EffectStatus::Settled);
+    assert_eq!(children[0].dispatch_count, 1);
     assert_eq!(children[1].status, EffectStatus::OutcomeUnknown);
-    drop(kernel);
-    let kernel = Kernel::open(&database).expect("reopen kernel after unknown plugin call");
-    assert!(matches!(
-        kernel
-            .abandon_unknown_effect(session, operation, &runtime)
-            .expect("abandon"),
-        OperationOutcome::Failed { .. }
+    assert_eq!(children[1].dispatch_count, 1);
+
+    let requests = requests.lock().expect("requests");
+    assert_eq!(requests.len(), 2);
+    let Message::Tool { result } = &requests[1].messages[2] else {
+        panic!("expected outer code_mode result");
+    };
+    assert_eq!(result.call_id, "outer");
+    assert!(!result.is_error);
+    let [ContentBlock::Text { text }] = result.content.as_slice() else {
+        panic!("expected single text block");
+    };
+    let parsed: Value = serde_json::from_str(text).expect("json result");
+    assert_eq!(parsed["first"], json!("mcp:first"));
+    assert!(
+        parsed["second_error"]
+            .as_str()
+            .expect("second_error")
+            .contains("unknown outcome")
+    );
+}
+
+struct InterruptedSecondMcpTool {
+    dispatches: Arc<AtomicUsize>,
+    entered: Arc<Notify>,
+    exited: Arc<Notify>,
+}
+
+impl Tool for InterruptedSecondMcpTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| ToolSpec {
+            name: "tool_execute".to_owned(),
+            description: "Counting mock plugin executor".to_owned(),
+            input_schema: json!({"type": "object"}),
+        })
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        cancellation: CancellationToken,
+        _updates: ToolUpdates,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        let dispatches = Arc::clone(&self.dispatches);
+        let entered = Arc::clone(&self.entered);
+        let exited = Arc::clone(&self.exited);
+        Box::pin(async move {
+            let reference = call.arguments["reference"].as_str().expect("reference");
+            if reference == "mcp:second" {
+                dispatches.fetch_add(1, Ordering::SeqCst);
+                entered.notify_one();
+                cancellation.cancelled().await;
+                exited.notify_one();
+                Err(ToolError::outcome_unknown("interrupted mid-wave"))
+            } else {
+                Ok(ToolOutput {
+                    content: vec![ContentBlock::text(reference)],
+                    details: None,
+                    is_error: false,
+                    closing: None,
+                })
+            }
+        })
+    }
+}
+
+struct RestartRecoveringEvaluator;
+
+impl EffectAdapter for RestartRecoveringEvaluator {
+    fn invoke(&self, invocation: EffectInvocation) -> EffectFuture<'_> {
+        Box::pin(async move {
+            let request: CodeStepRequest =
+                serde_json::from_value(invocation.request).expect("step request");
+            let output = match request.step {
+                CodeStep::Start { .. } => CodeStepOutput::Suspended {
+                    snapshot: "snap-restart".to_owned(),
+                    calls: vec![
+                        CodePluginCall {
+                            call_id: 9,
+                            reference: "mcp:first".to_owned(),
+                            arguments: json!({"n": 1}),
+                        },
+                        CodePluginCall {
+                            call_id: 3,
+                            reference: "mcp:second".to_owned(),
+                            arguments: json!({"n": 2}),
+                        },
+                    ],
+                },
+                CodeStep::Resume { snapshot, results } => {
+                    assert_eq!(snapshot, "snap-restart");
+                    assert_eq!(
+                        result_text(results.get("9").expect("first settled sibling")),
+                        "mcp:first"
+                    );
+                    assert!(matches!(
+                        results.get("3"),
+                        Some(CodeCallOutcome::Error { message }) if message.contains("mcp:second")
+                    ));
+                    CodeStepOutput::Completed {
+                        result: json!({"recovered_after_restart": true}),
+                        is_error: false,
+                    }
+                }
+            };
+            EffectOutcome::Success(serde_json::to_value(output).expect("output")).into()
+        })
+    }
+}
+
+async fn run_interrupted_wave_before_restart(
+    database: &std::path::Path,
+    session: SessionId,
+    second_dispatches: &Arc<AtomicUsize>,
+) -> renoa_kernel::OperationId {
+    let second_entered = Arc::new(Notify::new());
+    let second_exited = Arc::new(Notify::new());
+    let kernel = Arc::new(Kernel::open(database).expect("open kernel"));
+    let agent = AgentId::new();
+    kernel.create_agent(agent).expect("create agent");
+    kernel
+        .create_session(session, agent)
+        .expect("create session");
+    let model = Arc::new(ScriptedModel {
+        responses: Mutex::new(VecDeque::from([ModelResponse {
+            content: vec![AssistantContent::tool_call(code_call("outer"))],
+            stop_reason: StopReason::ToolUse,
+            usage: None,
+            metadata: AssistantMetadata::default(),
+        }])),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    });
+    let rt = Arc::new(runtime(
+        model,
+        Arc::new(InterruptedSecondMcpTool {
+            dispatches: Arc::clone(second_dispatches),
+            entered: Arc::clone(&second_entered),
+            exited: Arc::clone(&second_exited),
+        }),
+        Arc::new(RestartRecoveringEvaluator),
     ));
-    let messages = kernel
-        .events_after(session, EventCursor::START)
-        .expect("events")
-        .events
-        .into_iter()
-        .map(|event| serde_json::from_value::<Message>(event.payload).expect("message"))
-        .collect::<Vec<_>>();
-    assert_eq!(messages.len(), 4);
-    assert!(
-        matches!(&messages[2], Message::Tool { result } if result.call_id == "outer" && result.is_error)
+    let operation = kernel
+        .submit(
+            session,
+            Command::new(
+                CommandId::new(),
+                serde_json::to_value(AgentCommand::text("Call both across restart."))
+                    .expect("command"),
+            ),
+        )
+        .expect("submit")
+        .operation_id;
+
+    let drive_kernel = Arc::clone(&kernel);
+    let drive_rt = Arc::clone(&rt);
+    let drive_task = tokio::spawn(async move { drive_kernel.drive(session, &drive_rt).await });
+    tokio::time::timeout(HANG_GUARD, second_entered.notified())
+        .await
+        .expect("second child must enter adapter");
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let snap = kernel.inspect(session).expect("inspect in-flight wave");
+            if snap.operations[0]
+                .effect_batches
+                .get(2)
+                .and_then(|batch| batch.effects.first())
+                .is_some_and(|effect| effect.status == EffectStatus::Settled)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first sibling must settle durably before simulated crash");
+    drive_task.abort();
+    let _ = drive_task.await;
+    tokio::time::timeout(HANG_GUARD, second_exited.notified())
+        .await
+        .expect("interrupted child must observe cancellation");
+    operation
+}
+
+#[tokio::test]
+async fn unknown_mcp_child_survives_crash_restart_and_resumes_python_without_replaying() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("kernel.sqlite3");
+    let second_dispatches = Arc::new(AtomicUsize::new(0));
+    let session = SessionId::new();
+    let operation =
+        run_interrupted_wave_before_restart(&database, session, &second_dispatches).await;
+
+    let kernel = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            match Kernel::open(&database) {
+                Ok(kernel) => break kernel,
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .expect("reopen kernel after simulated crash");
+    let before = kernel.inspect(session).expect("inspect before recovery");
+    let wave = &before.operations[0].effect_batches[2].effects;
+    assert_eq!(wave[0].status, EffectStatus::Settled);
+    assert_eq!(wave[1].status, EffectStatus::DispatchStarted);
+    assert_eq!(wave[1].dispatch_count, 1);
+
+    let recovered_model = Arc::new(ScriptedModel {
+        responses: Mutex::new(VecDeque::from([ModelResponse {
+            content: vec![AssistantContent::text("Recovered after restart")],
+            stop_reason: StopReason::Stop,
+            usage: None,
+            metadata: AssistantMetadata::default(),
+        }])),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    });
+    let recovered_rt = runtime(
+        recovered_model,
+        Arc::new(CountingUnknownMcpTool {
+            second_dispatches: Arc::clone(&second_dispatches),
+        }),
+        Arc::new(RestartRecoveringEvaluator),
     );
-    assert!(
-        matches!(&messages[3], Message::Tool { result } if result.call_id == "later" && result.is_error)
+    assert_eq!(
+        kernel
+            .drive(session, &recovered_rt)
+            .await
+            .expect("recover and complete"),
+        DriveResult::Finished {
+            operation_id: operation,
+            outcome: OperationOutcome::Completed,
+        }
     );
-    assert_eq!(requests.lock().expect("requests").len(), 1);
+    assert_eq!(
+        second_dispatches.load(Ordering::SeqCst),
+        1,
+        "NeverReplay child must never replay after restart"
+    );
+    let after = kernel.inspect(session).expect("inspect after recovery");
+    let wave = &after.operations[0].effect_batches[2].effects;
+    assert_eq!(wave[0].status, EffectStatus::Settled);
+    assert_eq!(wave[0].dispatch_count, 1);
+    assert_eq!(wave[1].status, EffectStatus::OutcomeUnknown);
+    assert_eq!(wave[1].dispatch_count, 1);
 }
 
 #[tokio::test]
@@ -863,8 +1311,11 @@ impl EffectAdapter for FakeEvaluator {
     }
 }
 
-fn result_text(result: &Value) -> &str {
-    result["content"][0]["text"]
+fn result_text(result: &CodeCallOutcome) -> &str {
+    let CodeCallOutcome::Value { value } = result else {
+        panic!("expected plugin value outcome, got {result:?}")
+    };
+    value["content"][0]["text"]
         .as_str()
         .expect("plugin result text")
 }
@@ -899,6 +1350,44 @@ impl Tool for ConcurrentMcpTool {
                 is_error: false,
                 closing: None,
             })
+        })
+    }
+}
+
+struct CountingUnknownMcpTool {
+    second_dispatches: Arc<AtomicUsize>,
+}
+
+impl Tool for CountingUnknownMcpTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| ToolSpec {
+            name: "tool_execute".to_owned(),
+            description: "Counting mock plugin executor".to_owned(),
+            input_schema: json!({"type": "object"}),
+        })
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _cancellation: CancellationToken,
+        _updates: ToolUpdates,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        let second_dispatches = Arc::clone(&self.second_dispatches);
+        Box::pin(async move {
+            let reference = call.arguments["reference"].as_str().expect("reference");
+            if reference == "mcp:second" {
+                second_dispatches.fetch_add(1, Ordering::SeqCst);
+                Err(ToolError::outcome_unknown("plugin response was lost"))
+            } else {
+                Ok(ToolOutput {
+                    content: vec![ContentBlock::text(reference)],
+                    details: None,
+                    is_error: false,
+                    closing: None,
+                })
+            }
         })
     }
 }

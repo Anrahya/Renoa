@@ -26,10 +26,11 @@ local workspace edit without moving those concerns into the kernel.
 
 `observe_session(path, session_id)` is a non-owning, read-only projection for Host
 inventory. It opens only existing compatible storage, takes no writer lease and
-performs no migration; schemas 3 through 6 are compatible because schema 4 changed
+performs no migration; schemas 3 through 7 are compatible because schema 4 changed
 only effects and added a view and trigger over them, schema 5 added only the
-table of steers, and schema 6 added partial indexes on operations and released
-finished effect outcomes, none of which change the session/operation columns it reads. A single read transaction reports the session's agent,
+table of steers, schema 6 added partial indexes on operations and released
+finished effect outcomes, and schema 7 added only the `resolved_unknown_batches`
+table, none of which change the session/operation columns it reads. A single read transaction reports the session's agent,
 event count, queued count, active operation and latest operation, without reading
 command, checkpoint or effect payloads. The projection describes committed state,
 not worker liveness: a running operation can remain after its owner disappears.
@@ -130,6 +131,15 @@ children, plus the same durable command, history, and checkpoint facts. It may
 return only a checkpoint and semantic events. Its output type cannot request
 another effect. The host decides whether to invoke this action; the kernel
 never abandons uncertainty automatically.
+
+`LoopPlugin::resolve_unknown_effect` is an optional decision-only boundary
+invoked by `Kernel::drive` when an operation is in `OutcomeUnknown`. It receives
+the same ordered batch facts as abandonment. Its default implementation returns
+`Ok(None)`, leaving the operation blocked for explicit host abandonment. When a
+loop returns `Ok(Some(decision))` (any `LoopDecision` other than
+`AcceptSteers`), the kernel validates the checkpoint and commits the transition
+out of `OutcomeUnknown` while keeping every historical `OutcomeUnknown` child
+row permanently unchanged and never replayed.
 
 `LoopPlugin::cancel_operation` is the corresponding decision-only boundary for
 a durable user cancellation. It receives the exact command, gapless history,
@@ -360,6 +370,8 @@ NeedDecision -> NeedDecision  (append and continue)
              -> Waiting | Completed | Failed
 NeedDecision | EffectIntent | EffectDispatched | OutcomeUnknown
              -> Cancelled  (durable cancellation)
+OutcomeUnknown -> NeedDecision | EffectIntent | Waiting | Completed | Failed
+                  (loop-owned unknown-effect resolution)
 OutcomeUnknown -> Failed  (explicit abandonment)
 ```
 
@@ -369,14 +381,18 @@ frozen manifest and a checkpoint after the first committed loop decision.
 declaration order regardless of completion order. The next committed decision
 consumes that input exactly once.
 
-An `OutcomeUnknown` operation remains active and blocks later commands. A host
-may explicitly call `Kernel::abandon_unknown_effect` with the exact operation
-and frozen runtime. The kernel asks the loop to close its own checkpoint and
-semantic history, then atomically fails the operation and releases the session.
-Unknown children remain `OutcomeUnknown`, settled siblings retain their exact
-outcomes, and no outcome is fabricated. The same request is idempotent after a
-lost reply. Supplying a confirmed external result is still outside v0 because
-no adapter can yet produce that evidence.
+When an operation enters `OutcomeUnknown`, `Kernel::drive` first consults
+`LoopPlugin::resolve_unknown_effect`. If the loop returns `Some(decision)`, the
+kernel commits that transition from `OutcomeUnknown` and leaves every historical
+`OutcomeUnknown` child untouched so it is never replayed. If the loop returns
+`None` (the default), the `OutcomeUnknown` operation remains active and blocks
+later commands until a host explicitly calls `Kernel::abandon_unknown_effect`
+with the exact operation and frozen runtime. The kernel asks the loop to close
+its own checkpoint and semantic history, then atomically fails the operation and
+releases the session. Unknown children remain `OutcomeUnknown`, settled siblings
+retain their exact outcomes, and no outcome is fabricated. The same request is
+idempotent after a lost reply. Supplying a confirmed external result is still
+outside v0 because no adapter can yet produce that evidence.
 
 ## SQLite and ownership
 
@@ -412,7 +428,8 @@ No loop plugin or effect adapter runs inside a SQLite transaction.
 | Mark batch dispatch | each ready child's dispatch count, operation `EffectDispatched` | every marked child may have started | invoke ready children concurrently, or recover each by class |
 | Replay live uncertainty | nothing; that child stays `DispatchStarted` and the operation stays `EffectDispatched` | a live unknown report from a safe-to-replay child's first durable dispatch, with no recorded cancellation | invoke only that persisted child once more |
 | Settle non-final child | exact outcome and child `Settled` | sibling work remains authoritative and in progress | persist later completions; never repeat the settled child |
-| Finish effect batch | final child fact plus operation `NeedDecision` or `OutcomeUnknown` | every child is terminal and its ordered facts are durable | call the loop with the settled batch or block without dispatch |
+| Finish effect batch | final child fact plus operation `NeedDecision` or `OutcomeUnknown` | every child is terminal and its ordered facts are durable | call the loop with the settled batch, ask `resolve_unknown_effect`, or block without dispatch |
+| Resolve uncertainty | loop checkpoint plus events or next effect batch, leaving `OutcomeUnknown` | unknown batch facts remain intact while the operation advances | continue driving without replaying unknown children |
 | Abandon uncertainty | loop checkpoint and events, operation `Failed`, clear active pointer, release the requests and outcomes of its fully settled batches | the operation is closed while unknown and settled child facts, and every request and settled sibling outcome of the unknown batch, remain unchanged | return the same outcome on retry or activate queued work |
 | Request cancellation | stable cancellation identity and exact queued or active target | cancellation is authoritative even if the signal reply is lost | signal the exact live operation or close it on the next drive |
 | Close cancellation | loop checkpoint and events, operation `Cancelled`, clear active pointer, release the requests and outcomes of its fully settled batches | effect facts remain definite, not dispatched, or unknown as recorded | exact request retry is a no-op or activate queued work |

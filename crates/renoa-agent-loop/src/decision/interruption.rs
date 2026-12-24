@@ -93,6 +93,34 @@ impl LoopPlugin for AgentLoop {
         }
     }
 
+    fn resolve_unknown_effect(
+        &self,
+        input: UnknownEffectInput,
+    ) -> Result<Option<LoopDecision>, LoopError> {
+        let phase = decode_checkpoint(&input.checkpoint)?;
+        self.validate_tool_phase(&phase)?;
+        self.validate_code_phase(&phase, input.operation_id)?;
+        match phase {
+            LoopPhase::AwaitingCodeCalls {
+                model_turns,
+                pending,
+                run,
+                snapshot,
+                calls,
+            } => self
+                .resolve_unknown_code_calls(model_turns, pending, run, snapshot, &calls, &input)
+                .map(Some),
+            LoopPhase::AwaitingModel { .. }
+            | LoopPhase::AwaitingCompaction { .. }
+            | LoopPhase::AwaitingExplicitCompaction { .. }
+            | LoopPhase::AwaitingTool { .. }
+            | LoopPhase::AwaitingCodeStep { .. } => Ok(None),
+            LoopPhase::NeedModel { .. } | LoopPhase::NeedTool { .. } | LoopPhase::Terminal => Err(
+                LoopError::new("checkpoint is not awaiting the unknown effect"),
+            ),
+        }
+    }
+
     fn abandon_unknown_effect(
         &self,
         input: UnknownEffectInput,
@@ -130,7 +158,7 @@ impl LoopPlugin for AgentLoop {
                 run,
                 calls,
                 ..
-            } => self.abandon_unknown_code_calls(&pending, &run, &calls, &input),
+            } => self.abandon_unknown_code_calls(&pending, run, &calls, &input),
             LoopPhase::NeedModel { .. } | LoopPhase::NeedTool { .. } | LoopPhase::Terminal => Err(
                 LoopError::new("checkpoint is not awaiting the unknown effect"),
             ),
@@ -179,7 +207,7 @@ impl LoopPlugin for AgentLoop {
                 run,
                 calls,
                 ..
-            } => self.cancel_code_calls(&pending, &run, &calls, &input),
+            } => self.cancel_code_calls(&pending, run, &calls, &input),
             LoopPhase::Terminal => Err(LoopError::new(
                 "a terminal agent checkpoint cannot be cancelled",
             )),

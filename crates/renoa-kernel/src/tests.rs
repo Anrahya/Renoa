@@ -766,3 +766,106 @@ impl LoopPlugin for CompletingLoop {
         })
     }
 }
+
+#[tokio::test]
+async fn crash_after_dispatch_marker_resolves_unknown_effect_without_replay() {
+    struct CrashResolvingLoop;
+
+    impl LoopPlugin for CrashResolvingLoop {
+        fn decide(&self, input: LoopInput) -> Result<LoopDecision, LoopError> {
+            if input.checkpoint.is_none() {
+                return Ok(LoopDecision::InvokeEffects {
+                    checkpoint: Checkpoint::new(1, serde_json::json!({"stage": "effect"})),
+                    effects: vec![EffectRequest {
+                        binding: "effect".to_owned(),
+                        request: serde_json::json!({"step": 1}),
+                        recovery: EffectRecovery::NeverReplay,
+                    }],
+                });
+            }
+            Ok(LoopDecision::Complete {
+                checkpoint: Checkpoint::new(1, serde_json::json!({"stage": "done"})),
+                events: vec![NewEvent::new("completed", serde_json::json!(true))],
+            })
+        }
+
+        fn resolve_unknown_effect(
+            &self,
+            input: UnknownEffectInput,
+        ) -> Result<Option<LoopDecision>, LoopError> {
+            let [EffectFact::OutcomeUnknown(effect)] = input.effect_batch.effects.as_slice() else {
+                return Err(LoopError::new("expected single unknown effect"));
+            };
+            if effect.binding != "effect" {
+                return Err(LoopError::new("unexpected unknown binding"));
+            }
+            Ok(Some(LoopDecision::InvokeEffects {
+                checkpoint: Checkpoint::new(1, serde_json::json!({"stage": "followup"})),
+                effects: vec![EffectRequest {
+                    binding: "followup".to_owned(),
+                    request: serde_json::json!({"recovered": true}),
+                    recovery: EffectRecovery::SafeToReplay,
+                }],
+            }))
+        }
+    }
+
+    let directory = tempdir().expect("temporary directory");
+    let database = directory.path().join("kernel.sqlite3");
+    let (mut kernel, session_id) = kernel_with_command(&database);
+    kernel.crash_at(CrashPoint::EffectDispatchCommitted);
+    let first_runtime = Runtime::new(
+        LoopBinding::new("crash-resolve-loop", "1", Arc::new(CrashResolvingLoop)),
+        1,
+        "crash-resolve-config",
+        vec![
+            EffectBinding::new("effect", "1", Arc::new(NeverCalledAdapter)),
+            EffectBinding::new("followup", "1", Arc::new(NeverCalledAdapter)),
+        ],
+    )
+    .expect("valid runtime");
+    let task = tokio::spawn(async move { kernel.drive(session_id, &first_runtime).await });
+    assert!(task.await.expect_err("injected crash").is_panic());
+
+    let kernel = Kernel::open(&database).expect("reopen kernel");
+    let followup_calls = Arc::new(Mutex::new(Vec::new()));
+    let recovered_runtime = Runtime::new(
+        LoopBinding::new("crash-resolve-loop", "1", Arc::new(CrashResolvingLoop)),
+        1,
+        "crash-resolve-config",
+        vec![
+            EffectBinding::new("effect", "1", Arc::new(NeverCalledAdapter)),
+            EffectBinding::new(
+                "followup",
+                "1",
+                Arc::new(RecordingAdapter(Arc::clone(&followup_calls))),
+            ),
+        ],
+    )
+    .expect("valid recovered runtime");
+    assert!(matches!(
+        kernel
+            .drive(session_id, &recovered_runtime)
+            .await
+            .expect("recover and resolve unknown effect"),
+        DriveResult::Finished {
+            outcome: OperationOutcome::Completed,
+            ..
+        }
+    ));
+    assert_eq!(followup_calls.lock().expect("followup calls").len(), 1);
+    let snapshot = kernel.inspect(session_id).expect("inspect session");
+    assert_eq!(snapshot.operations[0].effect_batches.len(), 2);
+    assert_eq!(
+        snapshot.operations[0].effect_batches[0].effects[0].status,
+        EffectStatus::OutcomeUnknown
+    );
+    assert_eq!(
+        snapshot.operations[0].effect_batches[0].effects[0].dispatch_count,
+        1
+    );
+    assert_eq!(
+        snapshot.operations[0].effect_batches[1].effects[0].status,
+        EffectStatus::Settled
+    );
+}

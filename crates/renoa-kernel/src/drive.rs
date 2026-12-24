@@ -148,9 +148,16 @@ impl Kernel {
                 continue;
             }
             if active.phase == OperationPhase::OutcomeUnknown {
-                return Ok(DriveResult::Blocked {
-                    operation_id: active.operation_id,
-                });
+                if let Some(result) = self
+                    .drive_unknown_effect_phase(session_id, active, runtime, events, &lease)
+                    .await?
+                {
+                    return Ok(result);
+                }
+                let kernel = self.clone_handle();
+                active =
+                    run_blocking(&lease, move || kernel.load_active(session_id, op_id)).await?;
+                continue;
             }
             if active.phase != OperationPhase::NeedDecision {
                 return Err(KernelError::Corrupt(format!(
@@ -183,6 +190,43 @@ impl Kernel {
         }
     }
 
+    async fn drive_unknown_effect_phase(
+        &self,
+        session_id: SessionId,
+        active: ActiveOperation,
+        runtime: &Runtime,
+        events: Vec<SemanticEvent>,
+        lease: &SessionDriveLease,
+    ) -> Result<Option<DriveResult>, KernelError> {
+        let kernel = self.clone_handle();
+        let plugin = Arc::clone(&runtime.plugin);
+        let (active, resolved) = run_blocking(lease, move || {
+            let input = kernel.load_unknown_effect_input_for_drive(session_id, &active, events)?;
+            let resolved = plugin
+                .resolve_unknown_effect(input)
+                .map_err(KernelError::Loop)?;
+            Ok((active, resolved))
+        })
+        .await?;
+        let Some(decision) = resolved else {
+            return Ok(Some(DriveResult::Blocked {
+                operation_id: active.operation_id,
+            }));
+        };
+        if let Some(outcome) = self
+            .apply_loop_decision(session_id, &active, runtime, decision, lease)
+            .await?
+        {
+            #[cfg(test)]
+            self.crash_if(crate::CrashPoint::TerminalCommitted);
+            return Ok(Some(DriveResult::Finished {
+                operation_id: active.operation_id,
+                outcome,
+            }));
+        }
+        Ok(None)
+    }
+
     async fn apply_loop_decision(
         &self,
         session_id: SessionId,
@@ -197,6 +241,7 @@ impl Kernel {
             return Err(KernelError::CheckpointSchemaMismatch { expected, found });
         }
         let op_id = active.operation_id;
+        let expected_phase = active.phase;
         let transition_version = active.transition_version;
         if let LoopDecision::InvokeEffects {
             checkpoint,
@@ -231,7 +276,13 @@ impl Kernel {
             };
             let kernel = self.clone_handle();
             let committed = run_blocking(lease, move || {
-                kernel.commit_effect_batch_intent(session_id, op_id, transition_version, &intent)
+                kernel.commit_effect_batch_intent(
+                    session_id,
+                    op_id,
+                    expected_phase,
+                    transition_version,
+                    &intent,
+                )
             })
             .await?;
             if committed == EffectIntentCommit::Committed {
@@ -242,7 +293,13 @@ impl Kernel {
         }
         let kernel = self.clone_handle();
         let committed = run_blocking(lease, move || {
-            kernel.commit_decision(session_id, op_id, transition_version, decision)
+            kernel.commit_decision(
+                session_id,
+                op_id,
+                expected_phase,
+                transition_version,
+                decision,
+            )
         })
         .await?;
         match committed {

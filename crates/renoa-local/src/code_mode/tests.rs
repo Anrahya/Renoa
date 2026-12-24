@@ -2,7 +2,10 @@ use std::{
     collections::{BTreeMap, VecDeque},
     num::NonZeroU32,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use futures_util::{StreamExt as _, stream};
@@ -12,11 +15,11 @@ use renoa_agent::{
     ToolError, ToolOutput, ToolSpec, ToolUpdates,
 };
 use renoa_agent_loop::{
-    AgentCommand, AgentLoopConfig, AgentToolBinding, CodeModeBinding, CodeStep, CodeStepOutput,
-    CodeStepRequest, ContextBinding, ModelBinding, build_runtime_with_code_mode,
+    AgentCommand, AgentLoopConfig, AgentToolBinding, CodeCallOutcome, CodeModeBinding, CodeStep,
+    CodeStepOutput, CodeStepRequest, ContextBinding, ModelBinding, build_runtime_with_code_mode,
 };
 use renoa_kernel::{
-    AgentId, Command, CommandId, DriveResult, EffectRecovery, EventCursor, Kernel,
+    AgentId, Command, CommandId, DriveResult, EffectRecovery, EffectStatus, EventCursor, Kernel,
     OperationOutcome, SessionId,
 };
 use serde_json::json;
@@ -52,8 +55,18 @@ async fn exact_worker_suspends_parallel_calls_and_restores_into_a_fresh_pool() {
     assert_eq!(calls[1].reference, "mcp:second");
     assert_ne!(calls[0].call_id, calls[1].call_id);
     let mut results = BTreeMap::new();
-    results.insert(calls[1].call_id.to_string(), json!({"value": "second"}));
-    results.insert(calls[0].call_id.to_string(), json!({"value": "first"}));
+    results.insert(
+        calls[1].call_id.to_string(),
+        CodeCallOutcome::Value {
+            value: json!({"value": "second"}),
+        },
+    );
+    results.insert(
+        calls[0].call_id.to_string(),
+        CodeCallOutcome::Value {
+            value: json!({"value": "first"}),
+        },
+    );
     let second = MontyEvaluator::new(&worker).expect("fresh worker pool");
     let completed = second
         .evaluate(CodeStepRequest {
@@ -98,7 +111,9 @@ async fn exact_worker_resumes_dependent_mcp_waves_across_fresh_pools() {
     assert_eq!(first_calls[0].reference, "mcp:first");
     let first_results = BTreeMap::from([(
         first_calls[0].call_id.to_string(),
-        json!({"value": "from-first"}),
+        CodeCallOutcome::Value {
+            value: json!({"value": "from-first"}),
+        },
     )]);
     let second = MontyEvaluator::new(&worker).expect("fresh second pool");
     let next = second
@@ -123,7 +138,9 @@ async fn exact_worker_resumes_dependent_mcp_waves_across_fresh_pools() {
     assert_eq!(second_calls[0].arguments, json!({"from": "from-first"}));
     let second_results = BTreeMap::from([(
         second_calls[0].call_id.to_string(),
-        json!({"value": "done"}),
+        CodeCallOutcome::Value {
+            value: json!({"value": "done"}),
+        },
     )]);
     let third = MontyEvaluator::new(&worker).expect("fresh third pool");
     let completed = third
@@ -369,7 +386,7 @@ async fn exact_worker_injects_globals_for_automation_check_scripts() {
 fn revision_pins_monty_1_7_0_and_binary_hash() {
     assert_eq!(
         MontyEvaluator::revision(),
-        "monty-pool/1.7.0/binary-8b82cdca3d0caf1be04df071f4fa349e7d033cff83393cc7fc850ac2b59fd4ba/limits-v2"
+        "monty-pool/1.7.0/binary-8b82cdca3d0caf1be04df071f4fa349e7d033cff83393cc7fc850ac2b59fd4ba/limits-v2/resume-v2"
     );
 }
 
@@ -496,4 +513,261 @@ async fn exact_worker_rejects_dag_expansion_and_spoofed_dict_class() {
         ),
         "unexpected corrupt snapshot outcome: {corrupt_snapshot:?}"
     );
+}
+
+#[tokio::test]
+async fn exact_worker_resumes_mixed_value_and_error_futures() {
+    let Some(worker) = std::env::var_os("RENOA_TEST_MONTY_WORKER").map(PathBuf::from) else {
+        return;
+    };
+    let source = "\
+f1 = plugin('mcp:first', {'n': 1})
+f2 = plugin('mcp:second', {'n': 2})
+first = await f1
+try:
+    await f2
+    second_is_runtime_error = False
+    second_error = ''
+except RuntimeError as exc:
+    second_is_runtime_error = True
+    second_error = str(exc)
+{
+    'first': first,
+    'second_is_runtime_error': second_is_runtime_error,
+    'second_error': second_error,
+}";
+    let first_pool = MontyEvaluator::new(&worker).expect("verify exact worker");
+    let start = first_pool
+        .evaluate(CodeStepRequest {
+            run_id: "test-mixed-resume".to_owned(),
+            step: CodeStep::Start {
+                source: source.to_owned(),
+            },
+        })
+        .await
+        .expect("evaluate start");
+    let CodeStepOutput::Suspended { snapshot, calls } = start else {
+        panic!("mixed future calls did not suspend")
+    };
+    assert_eq!(calls.len(), 2);
+    let results = BTreeMap::from([
+        (
+            calls[0].call_id.to_string(),
+            CodeCallOutcome::Value {
+                value: json!({"ok": 1}),
+            },
+        ),
+        (
+            calls[1].call_id.to_string(),
+            CodeCallOutcome::Error {
+                message: "Plugin call `mcp:second` ended with an unknown outcome.".to_owned(),
+            },
+        ),
+    ]);
+    let second_pool = MontyEvaluator::new(&worker).expect("fresh pool");
+    let completed = second_pool
+        .evaluate(CodeStepRequest {
+            run_id: "test-mixed-resume".to_owned(),
+            step: CodeStep::Resume { snapshot, results },
+        })
+        .await
+        .expect("resume mixed futures");
+    assert_eq!(
+        completed,
+        CodeStepOutput::Completed {
+            result: json!({
+                "first": {"ok": 1},
+                "second_is_runtime_error": true,
+                "second_error": "Plugin call `mcp:second` ended with an unknown outcome.",
+            }),
+            is_error: false,
+        }
+    );
+}
+
+struct PartialUnknownMcpTool {
+    second_dispatches: Arc<AtomicUsize>,
+}
+
+impl Tool for PartialUnknownMcpTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| ToolSpec {
+            name: "tool_execute".to_owned(),
+            description: "partial unknown plugin fixture".to_owned(),
+            input_schema: json!({"type": "object"}),
+        })
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _cancellation: CancellationToken,
+        _updates: ToolUpdates,
+    ) -> BoxFuture<'_, Result<ToolOutput, ToolError>> {
+        let second_dispatches = Arc::clone(&self.second_dispatches);
+        Box::pin(async move {
+            let reference = call.arguments["reference"]
+                .as_str()
+                .expect("plugin reference");
+            if reference == "mcp:second" {
+                second_dispatches.fetch_add(1, Ordering::SeqCst);
+                Err(ToolError::outcome_unknown("response dropped"))
+            } else {
+                Ok(ToolOutput {
+                    content: vec![ContentBlock::text(reference)],
+                    details: None,
+                    is_error: false,
+                    closing: None,
+                })
+            }
+        })
+    }
+}
+
+fn tool_json_payload(message: &Message, expect_error: bool) -> serde_json::Value {
+    let Message::Tool { result } = message else {
+        panic!("expected tool message, got {message:?}");
+    };
+    assert_eq!(result.is_error, expect_error);
+    let [ContentBlock::Text { text }] = result.content.as_slice() else {
+        panic!("expected single text block");
+    };
+    serde_json::from_str(text).expect("json tool payload")
+}
+
+fn code_mode_call_response(id: &str, source: &str) -> ModelResponse {
+    ModelResponse {
+        content: vec![AssistantContent::tool_call(ToolCall {
+            id: id.to_owned(),
+            name: "code_mode".to_owned(),
+            arguments: json!({"source": source}),
+            thought_signature: None,
+            namespace: None,
+        })],
+        stop_reason: StopReason::ToolUse,
+        usage: None,
+        metadata: AssistantMetadata::default(),
+    }
+}
+
+const CAUGHT_UNKNOWN_SCRIPT: &str = "\
+f1 = plugin('mcp:first', {'n': 1})
+f2 = plugin('mcp:second', {'n': 2})
+first = await f1
+try:
+    await f2
+    second_is_error, second_text = False, ''
+except RuntimeError as exc:
+    second_is_error, second_text = True, str(exc)
+{'first': first['content'][0]['text'], 'second_is_error': second_is_error, 'second_text': second_text}";
+
+const UNCAUGHT_UNKNOWN_SCRIPT: &str = "import asyncio\nawait asyncio.gather(plugin('mcp:first', {'n': 1}), plugin('mcp:second', {'n': 2}))";
+
+fn assert_unknown_worker_messages(messages: &[Message]) {
+    let caught = tool_json_payload(&messages[2], false);
+    assert_eq!(caught["first"], json!("mcp:first"));
+    assert_eq!(caught["second_is_error"], json!(true));
+    assert!(
+        caught["second_text"]
+            .as_str()
+            .expect("second_text")
+            .contains("unknown outcome")
+    );
+    let uncaught = tool_json_payload(&messages[4], true);
+    assert!(
+        uncaught["error"]
+            .as_str()
+            .expect("error string")
+            .contains("unknown outcome")
+    );
+    let completed = uncaught["completed_calls"].as_array().expect("completed");
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0]["tool"], json!("mcp:first"));
+    assert_eq!(completed[0]["status"], json!("ok"));
+    assert_eq!(completed[1]["tool"], json!("mcp:second"));
+    assert_eq!(completed[1]["status"], json!("outcome_unknown"));
+}
+
+#[tokio::test]
+async fn exact_worker_survives_unknown_mcp_child_through_the_kernel() {
+    let Some(worker) = std::env::var_os("RENOA_TEST_MONTY_WORKER").map(PathBuf::from) else {
+        return;
+    };
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let kernel = Kernel::open(directory.path().join("kernel.sqlite3")).expect("open kernel");
+    let agent = AgentId::new();
+    let session = SessionId::new();
+    kernel.create_agent(agent).expect("create agent");
+    kernel
+        .create_session(session, agent)
+        .expect("create session");
+    let model = Arc::new(EndToEndModel {
+        responses: Mutex::new(VecDeque::from([
+            code_mode_call_response("outer-caught", CAUGHT_UNKNOWN_SCRIPT),
+            code_mode_call_response("outer-uncaught", UNCAUGHT_UNKNOWN_SCRIPT),
+            ModelResponse {
+                content: vec![AssistantContent::text("Recovered in Python")],
+                stop_reason: StopReason::Stop,
+                usage: None,
+                metadata: AssistantMetadata::default(),
+            },
+        ])),
+    });
+    let second_dispatches = Arc::new(AtomicUsize::new(0));
+    let runtime = build_runtime_with_code_mode(
+        AgentLoopConfig::new(
+            "Use Code Mode",
+            NonZeroU32::new(4).expect("nonzero"),
+            NonZeroU32::new(4).expect("nonzero"),
+        ),
+        ContextBinding::full_history(),
+        ModelBinding::new("scripted-v1", model, EffectRecovery::SafeToReplay),
+        Vec::new(),
+        CodeModeBinding::new(
+            MontyEvaluator::revision(),
+            Arc::new(MontyEvaluator::new(&worker).expect("pinned worker")),
+            AgentToolBinding::new(
+                "test-mcp-v1",
+                Arc::new(PartialUnknownMcpTool {
+                    second_dispatches: Arc::clone(&second_dispatches),
+                }),
+                EffectRecovery::NeverReplay,
+            ),
+        ),
+    )
+    .expect("build runtime");
+    let operation = kernel
+        .submit(
+            session,
+            Command::new(
+                CommandId::new(),
+                serde_json::to_value(AgentCommand::text("Survive unknown plugin."))
+                    .expect("command"),
+            ),
+        )
+        .expect("submit")
+        .operation_id;
+    assert_eq!(
+        kernel.drive(session, &runtime).await.expect("drive"),
+        DriveResult::Finished {
+            operation_id: operation,
+            outcome: OperationOutcome::Completed,
+        }
+    );
+    assert_eq!(second_dispatches.load(Ordering::SeqCst), 2);
+    let snapshot = kernel.inspect(session).expect("inspect");
+    let caught_wave = &snapshot.operations[0].effect_batches[2].effects;
+    assert_eq!(caught_wave[0].status, EffectStatus::Settled);
+    assert_eq!(caught_wave[1].status, EffectStatus::OutcomeUnknown);
+    assert_eq!(caught_wave[1].dispatch_count, 1);
+
+    let messages: Vec<Message> = kernel
+        .events_after(session, EventCursor::START)
+        .expect("events")
+        .events
+        .into_iter()
+        .map(|event| serde_json::from_value(event.payload).expect("message"))
+        .collect();
+    assert_unknown_worker_messages(&messages);
 }

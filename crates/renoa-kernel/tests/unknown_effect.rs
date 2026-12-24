@@ -5,10 +5,10 @@ use std::sync::{
 
 use renoa_kernel::{
     AgentId, Checkpoint, Command, CommandId, DriveResult, EffectAdapter, EffectBinding,
-    EffectCompletion, EffectFact, EffectFuture, EffectInvocation, EffectRecovery, EffectRequest,
-    EffectStatus, EventCursor, Kernel, KernelError, LoopBinding, LoopDecision, LoopError,
-    LoopInput, LoopPlugin, NewEvent, OperationOutcome, OperationStatus, Runtime, SessionId,
-    UnknownEffectAbandonment, UnknownEffectInput,
+    EffectCompletion, EffectFact, EffectFuture, EffectInvocation, EffectOutcome, EffectRecovery,
+    EffectRequest, EffectStatus, EventCursor, Kernel, KernelError, LoopBinding, LoopDecision,
+    LoopError, LoopInput, LoopPlugin, NewEvent, OperationOutcome, OperationStatus, Runtime,
+    SessionId, UnknownEffectAbandonment, UnknownEffectInput,
 };
 use tempfile::tempdir;
 
@@ -447,4 +447,485 @@ impl EffectAdapter for UnknownAdapter {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::ready(EffectCompletion::OutcomeUnknown))
     }
+}
+
+#[tokio::test]
+async fn resolve_unknown_effect_advances_operation_and_preserves_unknown_row() {
+    let directory = tempdir().expect("temporary directory");
+    let kernel = Kernel::open(directory.path().join("kernel.sqlite3")).expect("open kernel");
+    let session_id = create_session(&kernel);
+    let submitted = kernel
+        .submit(
+            session_id,
+            Command::new(CommandId::new(), serde_json::json!({"mode": "recover"})),
+        )
+        .expect("submit command");
+    let settled_calls = Arc::new(AtomicUsize::new(0));
+    let unknown_calls = Arc::new(AtomicUsize::new(0));
+    let followup_calls = Arc::new(AtomicUsize::new(0));
+    let resolve_calls = Arc::new(AtomicUsize::new(0));
+    let runtime = Runtime::new(
+        LoopBinding::new(
+            "resolve-unknown-loop",
+            "1",
+            Arc::new(ResolvingLoop {
+                resolve_calls: Arc::clone(&resolve_calls),
+                second_wave_unknown: false,
+                invalid_accept_steers: false,
+            }),
+        ),
+        1,
+        "resolve-config-1",
+        vec![
+            EffectBinding::new(
+                "settled",
+                "1",
+                Arc::new(CountingSuccessAdapter(Arc::clone(&settled_calls))),
+            ),
+            EffectBinding::new(
+                "unknown",
+                "1",
+                Arc::new(UnknownAdapter(Arc::clone(&unknown_calls))),
+            ),
+            EffectBinding::new(
+                "followup",
+                "1",
+                Arc::new(CountingSuccessAdapter(Arc::clone(&followup_calls))),
+            ),
+        ],
+    )
+    .expect("valid runtime");
+
+    assert_eq!(
+        kernel
+            .drive(session_id, &runtime)
+            .await
+            .expect("drive resolving unknown effect"),
+        DriveResult::Finished {
+            operation_id: submitted.operation_id,
+            outcome: OperationOutcome::Completed,
+        }
+    );
+    assert_eq!(settled_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(unknown_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(followup_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
+
+    let snapshot = kernel.inspect(session_id).expect("inspect resolved op");
+    assert_eq!(snapshot.operations[0].status, OperationStatus::Completed);
+    assert_eq!(snapshot.operations[0].effect_batches.len(), 2);
+    let wave_one = &snapshot.operations[0].effect_batches[0].effects;
+    assert_eq!(wave_one.len(), 2);
+    assert_eq!(wave_one[0].status, EffectStatus::Settled);
+    assert_eq!(wave_one[0].dispatch_count, 1);
+    assert_eq!(wave_one[1].status, EffectStatus::OutcomeUnknown);
+    assert_eq!(wave_one[1].dispatch_count, 1);
+    assert_eq!(wave_one[1].outcome, None);
+    let wave_two = &snapshot.operations[0].effect_batches[1].effects;
+    assert_eq!(wave_two.len(), 1);
+    assert_eq!(wave_two[0].status, EffectStatus::Settled);
+    assert_eq!(wave_two[0].dispatch_count, 1);
+}
+
+#[tokio::test]
+async fn resolve_unknown_effect_rejects_accept_steers() {
+    let directory = tempdir().expect("temporary directory");
+    let kernel = Kernel::open(directory.path().join("kernel.sqlite3")).expect("open kernel");
+    let steer_session = create_session(&kernel);
+    kernel
+        .submit(
+            steer_session,
+            Command::new(CommandId::new(), serde_json::json!({"mode": "bad_steers"})),
+        )
+        .expect("submit invalid steer resolution command");
+    let invalid_runtime = Runtime::new(
+        LoopBinding::new(
+            "resolve-unknown-loop",
+            "1",
+            Arc::new(ResolvingLoop {
+                resolve_calls: Arc::new(AtomicUsize::new(0)),
+                second_wave_unknown: false,
+                invalid_accept_steers: true,
+            }),
+        ),
+        1,
+        "resolve-config-invalid-steers",
+        vec![
+            EffectBinding::new(
+                "settled",
+                "1",
+                Arc::new(CountingSuccessAdapter(Arc::new(AtomicUsize::new(0)))),
+            ),
+            EffectBinding::new(
+                "unknown",
+                "1",
+                Arc::new(UnknownAdapter(Arc::new(AtomicUsize::new(0)))),
+            ),
+            EffectBinding::new(
+                "followup",
+                "1",
+                Arc::new(CountingSuccessAdapter(Arc::new(AtomicUsize::new(0)))),
+            ),
+        ],
+    )
+    .expect("valid invalid-steers runtime");
+    assert!(matches!(
+        kernel.drive(steer_session, &invalid_runtime).await,
+        Err(KernelError::InvalidDecision(_))
+    ));
+    let stuck = kernel.inspect(steer_session).expect("inspect stuck");
+    assert_eq!(stuck.operations[0].status, OperationStatus::OutcomeUnknown);
+}
+
+#[tokio::test]
+async fn wave_one_resolved_then_wave_two_abandoned_is_idempotent() {
+    let directory = tempdir().expect("temporary directory");
+    let kernel = Kernel::open(directory.path().join("kernel.sqlite3")).expect("open kernel");
+    let session_id = create_session(&kernel);
+    let submitted = kernel
+        .submit(
+            session_id,
+            Command::new(
+                CommandId::new(),
+                serde_json::json!({"mode": "recover_then_block"}),
+            ),
+        )
+        .expect("submit command");
+    let unknown_calls = Arc::new(AtomicUsize::new(0));
+    let resolve_calls = Arc::new(AtomicUsize::new(0));
+    let runtime = Runtime::new(
+        LoopBinding::new(
+            "resolve-unknown-loop",
+            "1",
+            Arc::new(ResolvingLoop {
+                resolve_calls: Arc::clone(&resolve_calls),
+                second_wave_unknown: true,
+                invalid_accept_steers: false,
+            }),
+        ),
+        1,
+        "resolve-then-block-config",
+        vec![
+            EffectBinding::new(
+                "settled",
+                "1",
+                Arc::new(CountingSuccessAdapter(Arc::new(AtomicUsize::new(0)))),
+            ),
+            EffectBinding::new(
+                "unknown",
+                "1",
+                Arc::new(UnknownAdapter(Arc::clone(&unknown_calls))),
+            ),
+            EffectBinding::new(
+                "followup",
+                "1",
+                Arc::new(UnknownAdapter(Arc::clone(&unknown_calls))),
+            ),
+        ],
+    )
+    .expect("valid runtime");
+
+    assert_eq!(
+        kernel
+            .drive(session_id, &runtime)
+            .await
+            .expect("drive until wave 2 blocks"),
+        DriveResult::Blocked {
+            operation_id: submitted.operation_id,
+        }
+    );
+    assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(unknown_calls.load(Ordering::SeqCst), 2);
+
+    let expected = OperationOutcome::Failed {
+        reason: ABANDONED_REASON.to_owned(),
+    };
+    assert_eq!(
+        kernel
+            .abandon_unknown_effect(session_id, submitted.operation_id, &runtime)
+            .expect("abandon wave 2"),
+        expected
+    );
+    assert_eq!(
+        kernel
+            .abandon_unknown_effect(session_id, submitted.operation_id, &runtime)
+            .expect("idempotent retry of wave 2 abandonment"),
+        expected
+    );
+    let snapshot = kernel.inspect(session_id).expect("inspect two-wave op");
+    assert_eq!(snapshot.operations[0].effect_batches.len(), 2);
+    assert_eq!(
+        snapshot.operations[0].effect_batches[0].effects[1].status,
+        EffectStatus::OutcomeUnknown
+    );
+    assert_eq!(
+        snapshot.operations[0].effect_batches[1].effects[0].status,
+        EffectStatus::OutcomeUnknown
+    );
+}
+
+struct CountingSuccessAdapter(Arc<AtomicUsize>);
+
+impl EffectAdapter for CountingSuccessAdapter {
+    fn invoke(&self, invocation: EffectInvocation) -> EffectFuture<'_> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(
+            EffectOutcome::Success(invocation.request).into(),
+        ))
+    }
+}
+
+struct ResolvingLoop {
+    resolve_calls: Arc<AtomicUsize>,
+    second_wave_unknown: bool,
+    invalid_accept_steers: bool,
+}
+
+impl LoopPlugin for ResolvingLoop {
+    fn decide(&self, input: LoopInput) -> Result<LoopDecision, LoopError> {
+        if input.checkpoint.is_none() {
+            return Ok(LoopDecision::InvokeEffects {
+                checkpoint: Checkpoint::new(1, serde_json::json!({"wave": 1})),
+                effects: vec![
+                    EffectRequest {
+                        binding: "settled".to_owned(),
+                        request: serde_json::json!({"child": "first"}),
+                        recovery: EffectRecovery::NeverReplay,
+                    },
+                    EffectRequest {
+                        binding: "unknown".to_owned(),
+                        request: serde_json::json!({"child": "second"}),
+                        recovery: EffectRecovery::NeverReplay,
+                    },
+                ],
+            });
+        }
+        Ok(LoopDecision::Complete {
+            checkpoint: Checkpoint::new(1, serde_json::json!({"done": true})),
+            events: vec![NewEvent::new("recovered", serde_json::json!(true))],
+        })
+    }
+
+    fn resolve_unknown_effect(
+        &self,
+        input: UnknownEffectInput,
+    ) -> Result<Option<LoopDecision>, LoopError> {
+        self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+        if input.checkpoint.state()["wave"] == serde_json::json!(2) {
+            return Ok(None);
+        }
+        if self.invalid_accept_steers {
+            return Ok(Some(LoopDecision::AcceptSteers {
+                checkpoint: Checkpoint::new(1, serde_json::json!({"wave": 2})),
+                events: vec![NewEvent::new("steer", serde_json::json!(true))],
+                steers: vec![CommandId::new()],
+            }));
+        }
+        let [
+            EffectFact::Settled(first),
+            EffectFact::OutcomeUnknown(second),
+        ] = input.effect_batch.effects.as_slice()
+        else {
+            return Err(LoopError::new("unexpected wave 1 unknown batch facts"));
+        };
+        if first.binding != "settled" || second.binding != "unknown" {
+            return Err(LoopError::new("unexpected wave 1 bindings"));
+        }
+        Ok(Some(LoopDecision::InvokeEffects {
+            checkpoint: Checkpoint::new(1, serde_json::json!({"wave": 2})),
+            effects: vec![EffectRequest {
+                binding: "followup".to_owned(),
+                request: serde_json::json!({
+                    "settled": first.request,
+                    "unknown": second.request,
+                }),
+                recovery: if self.second_wave_unknown {
+                    EffectRecovery::NeverReplay
+                } else {
+                    EffectRecovery::SafeToReplay
+                },
+            }],
+        }))
+    }
+
+    fn abandon_unknown_effect(
+        &self,
+        input: UnknownEffectInput,
+    ) -> Result<UnknownEffectAbandonment, LoopError> {
+        let [EffectFact::OutcomeUnknown(effect)] = input.effect_batch.effects.as_slice() else {
+            return Err(LoopError::new("expected wave 2 unknown child"));
+        };
+        if effect.binding != "followup" {
+            return Err(LoopError::new("expected followup binding"));
+        }
+        Ok(UnknownEffectAbandonment {
+            checkpoint: Checkpoint::new(1, serde_json::json!({"abandoned": true})),
+            events: vec![NewEvent::new("abandoned_wave_2", serde_json::json!(true))],
+        })
+    }
+}
+
+struct FailAfterEffectLoop;
+
+impl LoopPlugin for FailAfterEffectLoop {
+    fn decide(&self, input: LoopInput) -> Result<LoopDecision, LoopError> {
+        if input.checkpoint.is_none() {
+            return Ok(LoopDecision::InvokeEffects {
+                checkpoint: Checkpoint::new(1, serde_json::json!({"step": 1})),
+                effects: vec![EffectRequest {
+                    binding: "settled".to_owned(),
+                    request: serde_json::json!({"k": "v"}),
+                    recovery: EffectRecovery::NeverReplay,
+                }],
+            });
+        }
+        Ok(LoopDecision::Fail {
+            checkpoint: Checkpoint::new(1, serde_json::json!({"failed": true})),
+            events: Vec::new(),
+            reason: "ordinary loop failure".to_owned(),
+        })
+    }
+}
+
+struct DirectFailResolvingLoop;
+
+impl LoopPlugin for DirectFailResolvingLoop {
+    fn decide(&self, _input: LoopInput) -> Result<LoopDecision, LoopError> {
+        Ok(LoopDecision::InvokeEffects {
+            checkpoint: Checkpoint::new(1, serde_json::json!({"step": 1})),
+            effects: vec![EffectRequest {
+                binding: "unknown".to_owned(),
+                request: serde_json::json!({"k": "v"}),
+                recovery: EffectRecovery::NeverReplay,
+            }],
+        })
+    }
+
+    fn resolve_unknown_effect(
+        &self,
+        _input: UnknownEffectInput,
+    ) -> Result<Option<LoopDecision>, LoopError> {
+        Ok(Some(LoopDecision::Fail {
+            checkpoint: Checkpoint::new(1, serde_json::json!({"failed": true})),
+            events: Vec::new(),
+            reason: "resolved into ordinary failure".to_owned(),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn abandon_unknown_effect_returns_no_unknown_effect_for_ordinary_and_resolved_failures() {
+    let directory = tempdir().expect("temporary directory");
+    let kernel = Kernel::open(directory.path().join("kernel.sqlite3")).expect("open kernel");
+
+    let ordinary_session = create_session(&kernel);
+    let ordinary_op = kernel
+        .submit(
+            ordinary_session,
+            Command::new(CommandId::new(), serde_json::json!({"case": "c1"})),
+        )
+        .expect("submit ordinary")
+        .operation_id;
+    let ordinary_rt = Runtime::new(
+        LoopBinding::new("ordinary-fail-loop", "1", Arc::new(FailAfterEffectLoop)),
+        1,
+        "ordinary-fail-config",
+        vec![EffectBinding::new(
+            "settled",
+            "1",
+            Arc::new(CountingSuccessAdapter(Arc::new(AtomicUsize::new(0)))),
+        )],
+    )
+    .expect("valid ordinary runtime");
+    assert!(matches!(
+        kernel.drive(ordinary_session, &ordinary_rt).await,
+        Ok(DriveResult::Finished {
+            outcome: OperationOutcome::Failed { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        kernel.abandon_unknown_effect(ordinary_session, ordinary_op, &ordinary_rt),
+        Err(KernelError::NoUnknownEffect(found)) if found == ordinary_op
+    ));
+
+    let resolved_session = create_session(&kernel);
+    let resolved_op = kernel
+        .submit(
+            resolved_session,
+            Command::new(CommandId::new(), serde_json::json!({"case": "h1"})),
+        )
+        .expect("submit resolved")
+        .operation_id;
+    let resolved_rt = Runtime::new(
+        LoopBinding::new(
+            "direct-fail-resolve",
+            "1",
+            Arc::new(DirectFailResolvingLoop),
+        ),
+        1,
+        "direct-fail-resolve-config",
+        vec![EffectBinding::new(
+            "unknown",
+            "1",
+            Arc::new(UnknownAdapter(Arc::new(AtomicUsize::new(0)))),
+        )],
+    )
+    .expect("valid resolved runtime");
+    assert!(matches!(
+        kernel.drive(resolved_session, &resolved_rt).await,
+        Ok(DriveResult::Finished {
+            outcome: OperationOutcome::Failed { ref reason },
+            ..
+        }) if reason == "resolved into ordinary failure"
+    ));
+    assert!(matches!(
+        kernel.abandon_unknown_effect(resolved_session, resolved_op, &resolved_rt),
+        Err(KernelError::NoUnknownEffect(found)) if found == resolved_op
+    ));
+}
+
+#[tokio::test]
+async fn drive_fails_closed_when_active_unknown_operation_has_terminal_outcome() {
+    let directory = tempdir().expect("temporary directory");
+    let database = directory.path().join("kernel.sqlite3");
+    let kernel = Kernel::open(&database).expect("open kernel");
+    let corrupt_session = create_session(&kernel);
+    let corrupt_op = kernel
+        .submit(
+            corrupt_session,
+            Command::new(CommandId::new(), serde_json::json!({"effect": true})),
+        )
+        .expect("submit corrupt")
+        .operation_id;
+    let blocking_rt = runtime(
+        "config-v1",
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    assert_eq!(
+        kernel
+            .drive(corrupt_session, &blocking_rt)
+            .await
+            .expect("block on unknown"),
+        DriveResult::Blocked {
+            operation_id: corrupt_op,
+        }
+    );
+    drop(kernel);
+    let raw = rusqlite::Connection::open(&database).expect("open raw db");
+    raw.execute(
+        "UPDATE operations SET outcome_json = ?2 WHERE operation_id = ?1",
+        rusqlite::params![
+            corrupt_op.to_string(),
+            serde_json::to_string(&OperationOutcome::Completed).expect("encode outcome"),
+        ],
+    )
+    .expect("corrupt active outcome_json");
+    drop(raw);
+    let kernel = Kernel::open(&database).expect("reopen kernel");
+    assert!(matches!(
+        kernel.drive(corrupt_session, &blocking_rt).await,
+        Err(KernelError::Corrupt(_))
+    ));
 }
