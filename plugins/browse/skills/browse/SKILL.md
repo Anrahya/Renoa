@@ -6,7 +6,7 @@ license: MIT OR Apache-2.0
 
 # Using `renoa.browse`
 
-This plugin runs `anomalyco/browse` through Renoa's stdio MCP transport with `npx -y @opencode/browse@0.1.5 mcp`, pinned to that version with its self-update off. browse keeps its relay, settings and pairings in the plugin's data directory, under `browse/`. The relay runs on the Host; the owner's Chrome connects to it over the tailnet.
+This plugin runs `anomalyco/browse` through Renoa's stdio MCP transport via `${PLUGIN_ROOT}/browse.sh mcp`, which executes the native binary at `${PLUGIN_DATA}/browse/bin/browse` (bootstrapping it from Anomaly's release service on first use) with `OPENCODE_BROWSER_AUTO_UPDATE=on`. browse keeps its binary, relay, settings, and pairings inside the plugin's data directory under `browse/`. When new stable releases publish, the relay checks Anomaly's release service, verifies size and SHA-256, replaces `browse/bin/browse` atomically, and switches to the new binary once idle; subsequent Renoa calls launch the updated binary directly. The relay runs on the Host; the owner's Chrome connects to it over the tailnet.
 
 ## Operating rules
 
@@ -34,25 +34,25 @@ This plugin runs `anomalyco/browse` through Renoa's stdio MCP transport with `np
 Connecting this plugin needs bash, and so does this setup. Do it once, after adding the plugin; it pairs the owner's
 Chrome, on a computer that stays on, with the relay on this Host.
 
-1. Point your shell at the plugin's browse state:
+1. Point your shell at the plugin's browse home and self-updating binary:
 
    ```sh
-   BROWSE_HOME=~/.renoa/plugin-data/renoa.browse/browse
-   export OPENCODE_BROWSER_HOME="$BROWSE_HOME" npm_config_cache="$(dirname "$BROWSE_HOME")/npm" \
-     npm_config_update_notifier=false OPENCODE_BROWSER_AUTO_UPDATE=off
+   export OPENCODE_BROWSER_HOME=~/.renoa/plugin-data/renoa.browse/browse
+   export OPENCODE_BROWSER_AUTO_UPDATE=on
+   BROWSE="$OPENCODE_BROWSER_HOME/bin/browse"
+   [ -x "$BROWSE" ] || curl -fsSL https://opencode.ai/browse/install | sh -s -- --no-setup
    ```
 
-2. Let browsers on other computers reach the relay: `npx -y @opencode/browse@0.1.5 set hostname 0.0.0.0`. It
-   restarts the relay listening on every network and prints this Host's address, port and a pairing code. The Host's
-   firewall admits only the tailnet, which matters because browse does not encrypt this link. `tailscale ip -4` gives
-   the tailnet address.
+2. Let browsers on other computers reach the relay: `"$BROWSE" set hostname 0.0.0.0`. It restarts the relay listening on
+   every network and prints this Host's address, port and a pairing code. The Host's firewall admits only the tailnet,
+   which matters because browse does not encrypt this link. `tailscale ip -4` gives the tailnet address.
 3. Tell the owner, with `notify_owner`, to install the browse extension in Chrome on the computer that stays on
    (https://chromewebstore.google.com/detail/mfnicocicmmlkpjnaffgihfjhdgjkdjg), then open its Options, expand
    **advanced**, enter `<tailnet address>:<port>` as **Relay address** and the code as **Pairing code**, and click
-   **Connect**. A code works once, within 10 minutes; `npx -y @opencode/browse@0.1.5 pair` prints a new one and
-   waits for the browser, so run it in the background.
+   **Connect**. A code works once, within 10 minutes; `"$BROWSE" pair` prints a new one and waits for the browser, so
+   run it in the background.
 4. Call `status` until it reports a connected browser, then tell the owner it is ready and that the computer must
-   stay awake with Chrome open for agents to browse.
+   stay awake with Chrome open for agents to browse. To check or apply an update immediately outside the automatic
+   schedule, run `"$BROWSE" update`.
 
-Every revision of this plugin shares one data directory, named after the plugin, so the pairing survives an update.
-
+Every revision of this plugin shares one data directory, named after the plugin, so the binary and pairing survive an update.

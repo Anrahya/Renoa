@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, process::Command};
 
 use serde_json::json;
 use tempfile::tempdir;
@@ -58,7 +58,7 @@ fn the_first_party_browse_package_is_a_supported_stdio_agent_plugin() {
         .inspection;
 
     assert_eq!(inspection.metadata().name(), "renoa.browse");
-    assert_eq!(inspection.metadata().version(), Some("0.1.0"));
+    assert_eq!(inspection.metadata().version(), Some("0.2.0"));
     assert!(
         inspection.notices().is_empty(),
         "unexpected notices: {:?}",
@@ -71,35 +71,108 @@ fn the_first_party_browse_package_is_a_supported_stdio_agent_plugin() {
     assert!(crate::mcp::is_stdio_endpoint(server.endpoint()));
     assert!(server.request_headers().is_empty());
     let stdio = server.stdio().expect("browse server uses stdio transport");
-    assert_eq!(stdio.command, "npx");
-    let [yes, package, mcp] = stdio.args.as_slice() else {
-        panic!("browse runs as `npx -y <package> mcp`: {:?}", stdio.args);
-    };
-    assert_eq!((yes.as_str(), mcp.as_str()), ("-y", "mcp"));
-    let version = package
-        .strip_prefix("@opencode/browse@")
-        .expect("the browse npm package");
-    assert!(
-        !version.is_empty() && version.split('.').all(|part| part.parse::<u32>().is_ok()),
-        "browse is pinned to an exact version, not `{version}`"
+    assert_eq!(stdio.command, "sh");
+    assert_eq!(
+        stdio.args,
+        vec!["${PLUGIN_ROOT}/browse.sh".to_owned(), "mcp".to_owned()]
     );
     let env = |name: &str| stdio.env.get(name).map(String::as_str);
-    assert_eq!(env("OPENCODE_BROWSER_AUTO_UPDATE"), Some("off"));
+    assert_eq!(env("OPENCODE_BROWSER_AUTO_UPDATE"), Some("on"));
     assert_eq!(env("OPENCODE_BROWSER_HOME"), Some("${PLUGIN_DATA}/browse"));
-    assert_eq!(env("npm_config_cache"), Some("${PLUGIN_DATA}/npm"));
-
-    // The setup guide runs the same browse the server does.
-    let skill = std::fs::read_to_string(root.join("skills/browse/SKILL.md")).expect("read skill");
-    assert!(skill.contains(package.as_str()));
-    assert_eq!(
-        skill.matches("@opencode/browse@").count(),
-        skill.matches(package.as_str()).count(),
-        "every browse version in the skill is {package}"
-    );
     assert_eq!(stdio.cwd, None);
+
+    let launcher = root.join("browse.sh");
+    assert!(launcher.is_file(), "browse launcher script must exist");
+    let syntax = Command::new("sh")
+        .arg("-n")
+        .arg(&launcher)
+        .output()
+        .expect("check browse.sh POSIX shell syntax");
+    assert!(
+        syntax.status.success(),
+        "browse.sh syntax error: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    // The setup guide points at the same self-updating binary and home dir.
+    let skill = std::fs::read_to_string(root.join("skills/browse/SKILL.md")).expect("read skill");
+    assert!(skill.contains("OPENCODE_BROWSER_AUTO_UPDATE=on"));
+    assert!(skill.contains("$OPENCODE_BROWSER_HOME/bin/browse"));
+    assert!(
+        !skill.contains("@opencode/browse@"),
+        "browse skill must not pin an npx package version"
+    );
 
     let captured_skill =
         crate::skills::package::capture(&root.join("skills/browse"), Some("browse"))
             .expect("capture browse plugin skill");
     assert_eq!(captured_skill.metadata.name, "browse");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_browse_launcher_execs_installed_binary_with_clean_stdio_and_rejects_invalid_home() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/browse/browse.sh");
+    let dir = tempdir().expect("temporary browse home");
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let stub = bin_dir.join("browse");
+    fs::write(
+        &stub,
+        "#!/bin/sh\nprintf 'ARGS=%s STDIN=%s\\n' \"$*\" \"$(cat)\"\n",
+    )
+    .expect("write browse stub");
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+
+    let mut child = Command::new("sh")
+        .arg(&launcher)
+        .args(["mcp", "--probe"])
+        .env("OPENCODE_BROWSER_HOME", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn browse launcher");
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(b"json-rpc-frame")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for browse launcher");
+    assert!(
+        output.status.success(),
+        "launcher failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "ARGS=mcp --probe STDIN=json-rpc-frame\n"
+    );
+    assert!(output.stderr.is_empty(), "unexpected stderr output");
+
+    let missing_home = Command::new("sh")
+        .arg(&launcher)
+        .arg("mcp")
+        .env_remove("OPENCODE_BROWSER_HOME")
+        .output()
+        .expect("run launcher without OPENCODE_BROWSER_HOME");
+    assert!(!missing_home.status.success());
+
+    let relative_home = Command::new("sh")
+        .arg(&launcher)
+        .arg("mcp")
+        .env("OPENCODE_BROWSER_HOME", "relative/browse")
+        .output()
+        .expect("run launcher with relative OPENCODE_BROWSER_HOME");
+    assert!(!relative_home.status.success());
+    assert!(
+        String::from_utf8_lossy(&relative_home.stderr).contains("must be an absolute path"),
+        "expected absolute-path error, got: {}",
+        String::from_utf8_lossy(&relative_home.stderr)
+    );
 }
