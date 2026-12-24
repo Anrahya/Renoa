@@ -106,7 +106,6 @@ pub(crate) struct CodeRun {
     pub(crate) run_id: String,
     pub(crate) wave: u32,
     pub(crate) total_calls: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) calls_log: Vec<RecordedCodeCall>,
 }
 

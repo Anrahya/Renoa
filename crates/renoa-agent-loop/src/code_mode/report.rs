@@ -56,7 +56,9 @@ pub(crate) fn summarize_tool_result(result: &ToolResult) -> String {
 pub(crate) fn truncate_summary(text: &str) -> String {
     let mut out = String::new();
     let mut char_count = 0_usize;
-    let _ = fold_summary_words(text, &mut out, &mut char_count);
+    if fold_summary_words(text, &mut out, &mut char_count) {
+        return out;
+    }
     if out.is_empty() {
         "(empty)".to_owned()
     } else {
@@ -136,14 +138,14 @@ pub(crate) fn stopped_payload(
     }
     let with_summaries = json!({
         "stopped": stopped_reason,
-        "completed_calls": completed_calls_json(calls_log, true),
+        "completed_calls": completed_calls_views(calls_log, SummaryDetail::WithSummaries),
     });
     if encoded_len(&with_summaries)? <= MAX_CODE_RESULT_BYTES {
         return Ok(with_summaries);
     }
     let compact = json!({
         "stopped": stopped_reason,
-        "completed_calls": completed_calls_json(calls_log, false),
+        "completed_calls": completed_calls_views(calls_log, SummaryDetail::Compact),
     });
     if encoded_len(&compact)? <= MAX_CODE_RESULT_BYTES {
         return Ok(compact);
@@ -166,16 +168,17 @@ fn failure_payload(error: Value, calls_log: &[RecordedCodeCall]) -> Result<Value
         return Ok(json!({"error": truncate_chars(&error_text, 1024)}));
     }
     let error_value = match error {
-        Value::Object(mut map) if map.len() == 1 && map.contains_key("error") => {
-            map.remove("error").unwrap_or(Value::Null)
-        }
+        Value::Object(mut map) if map.len() == 1 => match map.remove("error") {
+            Some(inner) => inner,
+            None => Value::Object(map),
+        },
         other => other,
     };
-    let full = build_failure_object(&error_value, calls_log, true);
+    let full = build_failure_object(&error_value, calls_log, SummaryDetail::WithSummaries);
     if encoded_len(&full)? <= MAX_CODE_RESULT_BYTES {
         return Ok(full);
     }
-    let compact = build_failure_object(&error_value, calls_log, false);
+    let compact = build_failure_object(&error_value, calls_log, SummaryDetail::Compact);
     if encoded_len(&compact)? <= MAX_CODE_RESULT_BYTES {
         return Ok(compact);
     }
@@ -183,7 +186,7 @@ fn failure_payload(error: Value, calls_log: &[RecordedCodeCall]) -> Result<Value
         .as_str()
         .map_or_else(|| error_value.to_string(), str::to_owned);
     let short_error = Value::String(truncate_chars(&error_text, 1024));
-    let minimal = build_failure_object(&short_error, calls_log, false);
+    let minimal = build_failure_object(&short_error, calls_log, SummaryDetail::Compact);
     if encoded_len(&minimal)? <= MAX_CODE_RESULT_BYTES {
         return Ok(minimal);
     }
@@ -194,39 +197,50 @@ fn failure_payload(error: Value, calls_log: &[RecordedCodeCall]) -> Result<Value
     }))
 }
 
+#[derive(Clone, Copy)]
+enum SummaryDetail {
+    WithSummaries,
+    Compact,
+}
+
+#[derive(Serialize)]
+struct RecordedCallView<'a> {
+    wave: u32,
+    call_id: u32,
+    tool: &'a str,
+    status: RecordedCallStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'a str>,
+    may_have_changed_state: bool,
+}
+
 fn build_failure_object(
     error_value: &Value,
     calls_log: &[RecordedCodeCall],
-    include_summaries: bool,
+    detail: SummaryDetail,
 ) -> Value {
     json!({
         "error": error_value,
-        "completed_calls": completed_calls_json(calls_log, include_summaries),
+        "completed_calls": completed_calls_views(calls_log, detail),
     })
 }
 
-fn completed_calls_json(calls_log: &[RecordedCodeCall], include_summaries: bool) -> Vec<Value> {
+fn completed_calls_views(
+    calls_log: &[RecordedCodeCall],
+    detail: SummaryDetail,
+) -> Vec<RecordedCallView<'_>> {
     calls_log
         .iter()
-        .map(|entry| {
-            if include_summaries {
-                json!({
-                    "wave": entry.wave,
-                    "call_id": entry.call_id,
-                    "tool": entry.reference,
-                    "status": entry.status,
-                    "summary": entry.summary,
-                    "may_have_changed_state": entry.may_have_changed_state,
-                })
-            } else {
-                json!({
-                    "wave": entry.wave,
-                    "call_id": entry.call_id,
-                    "tool": entry.reference,
-                    "status": entry.status,
-                    "may_have_changed_state": entry.may_have_changed_state,
-                })
-            }
+        .map(|entry| RecordedCallView {
+            wave: entry.wave,
+            call_id: entry.call_id,
+            tool: &entry.reference,
+            status: entry.status,
+            summary: match detail {
+                SummaryDetail::WithSummaries => Some(entry.summary.as_str()),
+                SummaryDetail::Compact => None,
+            },
+            may_have_changed_state: entry.may_have_changed_state,
         })
         .collect()
 }
