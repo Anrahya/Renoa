@@ -215,6 +215,45 @@ class RenoaOpsTest(unittest.TestCase):
         self.assertEqual(body["exit_code"], 0)
         self.assertIn("up to date", body["stdout"])
 
+    def test_service_unit_grants_wal_read_write_paths_for_deploy_and_inspect(self) -> None:
+        """SQLite WAL readers (renoa-deploy snapshot & renoa-host inspect) must
+        open -shm read-write even with ?mode=ro, so ProtectHome=read-only needs
+        ReadWritePaths covering every renoa-deploy database and sessions."""
+        deploy_loader = importlib.machinery.SourceFileLoader(
+            "renoa_deploy", str(SCRIPT.parent / "renoa-deploy")
+        )
+        deploy_spec = importlib.util.spec_from_loader("renoa_deploy", deploy_loader)
+        assert deploy_spec is not None
+        deploy = importlib.util.module_from_spec(deploy_spec)
+        deploy_loader.exec_module(deploy)
+
+        unit_text = (SCRIPT.parent / "renoa-ops.service").read_text(encoding="utf-8")
+        rw_paths: list[Path] = []
+        for line in unit_text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("ReadWritePaths="):
+                rw_paths.extend(Path(p.lstrip("-")) for p in stripped.split("=", 1)[1].split())
+
+        def covered(target: Path) -> bool:
+            return any(target == rw or rw in target.parents for rw in rw_paths)
+
+        home = Path(deploy.HOME)
+        for relative in deploy.DATABASES:
+            db_dir = (home / relative).parent
+            self.assertTrue(
+                covered(db_dir),
+                f"ReadWritePaths in renoa-ops.service does not cover WAL database dir {db_dir}",
+            )
+        self.assertTrue(covered(home / "sessions"), "ReadWritePaths must cover sessions dir")
+        self.assertTrue(
+            covered(home / "plugin-data" / "renoa.browse"),
+            "ReadWritePaths must cover renoa.browse plugin data",
+        )
+        self.assertFalse(
+            covered(home / "credentials"),
+            "ReadWritePaths must not expose credentials dir writable",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
