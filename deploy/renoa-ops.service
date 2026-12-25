@@ -1,0 +1,31 @@
+[Unit]
+Description=Renoa loopback ops bridge for authenticated cloud deploys and inspection
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+LoadCredential=ops-token:/etc/renoa/ops-token
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/sbin/renoa-ops --host 127.0.0.1 --port 7845
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=30s
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/renoa /usr/local/bin /usr/local/sbin /etc/systemd/system /home/renoa/.renoa/plugin-data/renoa.browse
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
