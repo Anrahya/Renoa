@@ -6,8 +6,8 @@ The provider protocols (Anthropic Messages, OpenAI Chat Completions, OpenAI
 Responses), the bundled model catalogs, and the xAI OAuth flow come from Pi's
 published model package, imported as a dependency rather than copied.
 
-- Package: [`@earendil-works/pi-ai`](https://github.com/earendil-works/pi) `1.8.0`
-  (commit `867444aa64f64a5dd69efe74a620530fa5fd37ea`), pinned exactly in `package.json`
+- Package: [`@earendil-works/pi-ai`](https://github.com/earendil-works/pi) `1.11.0`
+  (commit `968e93846beaa5c881d32ed95dd8b7be072e323f`), pinned exactly in `package.json`
 - License: MIT, Copyright (c) 2025 Mario Zechner; the license ships inside the
   installed package
 - A new model or provider arrives by bumping the version. `test/pi-protocol.test.ts`
@@ -21,9 +21,9 @@ What Renoa sets on every request (`src/stream.ts`):
   identity is sent.
 - `timeoutMs`: 30 minutes, because the Host owns the invocation deadline.
 - For a model whose effort Pi sets with mid-conversation markers (Claude Haiku
-  and Sonnet 5.5), each replayed reply carries the session's reasoning level
-  (`withReplayedEffort`), so Pi puts back the marker it was sent with and the
-  reply's thinking stays valid. Pi then also sends
+  5.5, Sonnet 5.5/5.6, and Opus 5.5/5.6), each replayed reply carries the
+  session's reasoning level (`withReplayedEffort`), so Pi puts back the marker
+  it was sent with and the reply's thinking stays valid. Pi then also sends
   `block_binding.prefix_mismatch_behavior: drop_block`, so a block from before
   a compaction, a changed system prompt, or a changed level is dropped instead
   of refusing the turn.
@@ -99,7 +99,6 @@ published.
 
 ## Meta
 
-Pi's `meta` catalog and `openai-responses` transport (at
-`https://api.meta.ai/v1`) are used as published, with `muse-ember-1.1` pinned in
-`src/providers/meta.ts` until Pi lists it in `meta.json`. Renoa uses Meta Model
-API keys only (not Meta's Muse subscription OAuth).
+Pi's `meta` catalog (including `muse-ember-1.1`) and `openai-responses`
+transport (at `https://api.meta.ai/v1`) are used as published. Renoa uses Meta
+Model API keys only (not Meta's Muse subscription OAuth).
