@@ -5,13 +5,25 @@ import android.net.wifi.WifiManager
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.res.painterResource
+import com.kyant.shapes.RoundedRectangle
+import live.renoa.app.R
+import live.renoa.design.Palette
+import live.renoa.design.Symbol
+import live.renoa.design.allRenoaIconNames
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onRoot
 import org.robolectric.RuntimeEnvironment
@@ -23,6 +35,9 @@ import live.renoa.app.editor.EditorMode
 import live.renoa.app.home.HomeScreen
 import live.renoa.app.home.HomeViewModel
 import live.renoa.app.home.computerProblem
+import live.renoa.app.library.LibraryBoardScreen
+import live.renoa.app.library.LibraryBoardViewModel
+import live.renoa.app.library.LibraryToolEvent
 import live.renoa.app.signin.SignInScreen
 import live.renoa.app.signup.SignUpMemory
 import live.renoa.app.signup.SignUpScreen
@@ -114,15 +129,15 @@ import live.renoa.app.agents.RepositoryException
 import live.renoa.app.agents.Speaker
 import live.renoa.app.agents.StreamingReply
 import live.renoa.app.badge.Badge
-import live.renoa.app.badge.BadgeFrame.Companion.LIFT
-import live.renoa.app.badge.BadgeFrame.Companion.RADIUS
-import live.renoa.app.badge.FACE_INK
-import live.renoa.app.badge.HALF
-import live.renoa.app.badge.PAPER
-import live.renoa.app.badge.color
+import live.renoa.app.badge.companionPalette
 import live.renoa.app.chat.ArrivingReply
 import live.renoa.app.chat.ChatScreen
 import live.renoa.app.chat.Reply
+import live.renoa.app.dictation.DictationEvent
+import live.renoa.app.dictation.DictationHandle
+import live.renoa.app.dictation.DictationRunner
+import live.renoa.app.dictation.DictationToken
+import live.renoa.app.dictation.DictationTokenCache
 import live.renoa.app.chat.SEND_WHEN_DONE
 import live.renoa.app.chat.STEER_HINT
 import live.renoa.app.home.CHECKING_IN
@@ -173,8 +188,8 @@ class ScreensTest : ScreenTest() {
     fun theMainAgentWearsPaperAndTheOthersTheLookTheHostPickedInPaper() = facesIn(ThemeName.Paper)
 
     /**
-     * Each face's eye is ink. The main agent's tile is Paper; another's is its own tile colour, under
-     * its own skin and hair.
+     * Each liquid-glass companion wears its own atmospheric palette: Renoa wears obsidian-gold,
+     * while each teammate wears its tile's deep jewel-glass gradient and luminous backlit eyes.
      */
     private fun facesIn(theme: ThemeName) {
         val look = Look(HairFront.Short, HairBack.None, HairColour.Auburn, Skin.Medium, Eyes.Round, Cheeks.None, Wear.None, Tile.Clay, tuft = false)
@@ -186,22 +201,51 @@ class ScreensTest : ScreenTest() {
         }
         val picture = picture()
         val dp = picture.density / 160f
-        // How many pixels one unit of the drawing spans, and where each tile's centre is drawn.
-        val perUnit = 140 * dp / (HALF * 2)
-        // A point of the board's 100-unit face, taken to tile units round the tile's centre.
-        fun at(tile: Int, faceX: Float, faceY: Float): Int {
-            val x = (faceX - 50f) * RADIUS / 46f
-            val y = (faceY - 50f) * RADIUS / 46f
+        fun at(tile: Int, boardX: Float, boardY: Float): Int {
             val top = 20 * dp + tile * (140 + 40) * dp
-            return picture.getPixel((20 * dp + 70 * dp + x * perUnit).roundToInt(), (top + 70 * dp + LIFT * 0.3f * perUnit + y * perUnit).roundToInt())
+            val scale = 140 * dp / 100f
+            return picture.getPixel((20 * dp + boardX * scale).roundToInt(), (top + boardY * scale).roundToInt())
         }
-        assertEquals(FACE_INK.toArgb(), at(0, 42f, 56f), "Renoa's eye")
-        assertEquals(PAPER.toArgb(), at(0, 14f, 50f), "Renoa's tile")
-        assertEquals(FACE_INK.toArgb(), at(1, 42f, 56f), "Tifa's eye")
-        assertEquals(theme.colors.partModel.toArgb(), at(1, 14f, 50f), "Tifa's tile, in clay")
-        assertEquals(Skin.Medium.color().toArgb(), at(1, 50f, 70f), "Tifa's skin")
-        assertEquals(HairColour.Auburn.color().toArgb(), at(1, 50f, 35f), "Tifa's hair")
+        // Corner of each squircle backdrop reflects its distinct companion palette.
+        assertEquals(companionPalette(null, primary = true).bg.toArgb(), at(0, 14f, 93f), "Renoa's obsidian backdrop")
+        assertEquals(companionPalette(look, primary = false).bg.toArgb(), at(1, 14f, 93f), "Tifa's clay-obsidian backdrop")
+        // Center of each backlit eye iris/sclera contrasts clearly against the dark obsidian backdrop.
+        assertTrue(at(0, 40f, 48f) != at(0, 14f, 93f), "Renoa's backlit eye reads clearly")
+        assertTrue(at(1, 40f, 48f) != at(1, 14f, 93f), "Tifa's backlit eye reads clearly")
         snapshot("badge-faces-${theme.name.lowercase()}")
+    }
+
+    @Test
+    fun iconOverhaulShowcaseRendersLauncherIconsCompanionsAndAllVectorGlyphs() {
+        val names = allRenoaIconNames().sorted()
+        assertTrue(names.size >= 30, "expected full precision icon set, got ${names.size}")
+        show(ThemeName.Paper) {
+            Column(Modifier.background(Renoa.colors.background).padding(20.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    for (shape in listOf(RoundedRectangle(18.dp), CircleShape)) {
+                        Box(Modifier.size(72.dp).clip(shape)) {
+                            Image(painterResource(R.drawable.ic_launcher_background), null, Modifier.size(72.dp))
+                            Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.size(72.dp))
+                        }
+                    }
+                    Box(Modifier.size(72.dp).clip(CircleShape).background(Color(0xFF2B2724))) {
+                        Image(painterResource(R.drawable.ic_launcher_monochrome), null, Modifier.size(72.dp), colorFilter = ColorFilter.tint(Color(0xFFF3E5D0)))
+                    }
+                    Box(Modifier.size(44.dp).clip(CircleShape).background(Color(0xFF141312)), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                        Image(painterResource(R.drawable.ic_notification), null, Modifier.size(24.dp))
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    names.chunked(7).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            row.forEach { name -> Symbol(name, size = 24.dp, tint = Palette.text) }
+                        }
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        snapshot("icon-overhaul-showcase")
     }
 
     @Test
@@ -290,7 +334,7 @@ class ScreensTest : ScreenTest() {
     @Test
     fun homeShowsRenoaOnTopAndWhoeverHasSomethingToSay() {
         home(seconds = 3.97f)
-        compose.onNodeWithContentDescription("Account").assertIsDisplayed()
+        compose.onNode(hasText("Agents") and isHeading()).assertIsDisplayed()
         compose.onNodeWithContentDescription("Renoa, working, your main agent").assertIsDisplayed()
         compose.onNodeWithText("Tifa wants your dinner plan, and Optimus found three projects worth a look tonight.").assertIsDisplayed()
         compose.onNodeWithText("What's the plan for dinner? You were light on fibre at lunch.").assertIsDisplayed()
@@ -385,7 +429,7 @@ class ScreensTest : ScreenTest() {
 
         compose.onNode(hasText("Apps") and isSelectable()).performClick()
         compose.waitForIdle()
-        compose.onNode(isToggleable() and hasText("GitHub")).performClick()
+        compose.onNodeWithContentDescription("GitHub for Renoa").performClick()
         compose.waitForIdle()
         assertFalse(kotlinx.coroutines.runBlocking { repository.apps("renoa") }.first { it.connection == "github" }.on)
         snapshot("home-apps")
@@ -394,24 +438,20 @@ class ScreensTest : ScreenTest() {
     }
 
     @Test
-    fun theAccountButtonOpensTheAccountSheetAndSettingsPicksTheTheme() {
+    fun settingsShowsAccountAndPicksTheTheme() {
         val picked = mutableListOf<Appearance>()
         home(onAppearance = { picked += it })
-        compose.onNodeWithContentDescription("Account").performClick()
-        compose.waitForIdle()
-        compose.onNodeWithText("Connected to Renoa").assertIsDisplayed()
-        compose.onNodeWithText("Sign out").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Close").performClick()
-        compose.waitForIdle()
 
         compose.onNode(hasText("Settings") and isSelectable()).performClick()
         compose.waitForIdle()
+        compose.onNodeWithText("Connected to Renoa").assertIsDisplayed()
         snapshot("home-settings")
         compose.onNodeWithContentDescription("Theme: System").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Paper").performClick()
         compose.waitForIdle()
         assertEquals(listOf(Appearance.Paper), picked)
+        compose.onNodeWithText("Sign out").performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -525,6 +565,59 @@ class ScreensTest : ScreenTest() {
         compose.onNodeWithText("Picking three posts worth your reply…").assertIsDisplayed()
         compose.onNodeWithContentDescription("Stop").assertIsEnabled()
         snapshot("chat-working")
+        compose.onNodeWithText("Picking three posts worth your reply…").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Activity").assertIsDisplayed()
+        compose.onNodeWithText("Scanned recent discussions").assertIsDisplayed()
+        compose.onNodeWithText("Shortlisting replies in your voice").assertIsDisplayed()
+        snapshot("chat-activity-sheet")
+    }
+
+    @Test
+    fun settledReplyProvenanceOpensActivitySheetWithStepsAndFoldedNotesInPaper() {
+        val settled =
+            ChatMessage(
+                id = "a1",
+                speaker = Speaker.Agent,
+                text = "## Morning Brief\n\nEverything is green. Three PRs are ready for review and your portfolio is up **1.2%**.",
+                steps =
+                    listOf(
+                        live.renoa.app.agents.WorkStep("s1", "github", "GitHub", "Checked open pull requests", 1_000L, 1_900L),
+                        live.renoa.app.agents.WorkStep("s2", "exa", "Exa", "Scanned morning headlines", 1_900L, 2_700L),
+                    ),
+                notes = listOf("Pulled open PRs first, checking headlines next."),
+            )
+        val hiddenMidRun =
+            ChatMessage(
+                id = "a0",
+                speaker = Speaker.Agent,
+                text = "Pulled open PRs first, checking headlines next.",
+                intermediate = true,
+            )
+        val talk =
+            MutableStateFlow(
+                Conversation(
+                    listOf(
+                        ChatMessage("q1", Speaker.Owner, "Give me my morning brief."),
+                        hiddenMidRun,
+                        settled,
+                    ),
+                ),
+            )
+        val model = ChatViewModel(chatWith(talk), "optimus")
+        show(ThemeName.Paper) { ChatScreen(model, onBack = {}, onOpenProfile = {}) }
+        compose.waitForIdle()
+        compose.onNodeWithText("Morning Brief").assertIsDisplayed()
+        compose.onNodeWithText("Pulled open PRs first, checking headlines next.").assertDoesNotExist()
+        compose.onNodeWithText("GitHub, Exa · 1 update").assertIsDisplayed()
+        snapshot("chat-settled-paper")
+
+        compose.onNodeWithText("GitHub, Exa · 1 update").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Activity").assertIsDisplayed()
+        compose.onNodeWithText("Checked open pull requests").assertIsDisplayed()
+        compose.onNodeWithText("Pulled open PRs first, checking headlines next.").assertIsDisplayed()
+        snapshot("chat-settled-activity-paper")
     }
 
     @Test
@@ -595,8 +688,8 @@ class ScreensTest : ScreenTest() {
         assertTrue(intro.spanStyles.any { it.item.fontWeight == FontWeight.Bold && intro.text.substring(it.start, it.end) == "what I found" }, "bold")
         compose.onAllNodes(hasText("•", substring = true)).assertCountEquals(2)
         val dal = textOf(compose.onNode(hasText("brown rice", substring = true)))
-        val ground = ThemeName.Graphite.colors.background
-        assertTrue(dal.spanStyles.any { it.item.background == ground && it.item.fontFamily == RenoaType.Code.fontFamily && dal.text.substring(it.start, it.end).trim() == "brown rice" }, "inline code")
+        val codeGround = live.renoa.design.Tones.Dark.codeBackground
+        assertTrue(dal.spanStyles.any { it.item.background == codeGround && it.item.fontFamily == RenoaType.Code.fontFamily && dal.text.substring(it.start, it.end).trim() == "brown rice" }, "inline code")
 
         // A code block scrolls sideways rather than wrapping, and its language puts no bar over it.
         val code = "val cups = mapOf(\"rice\" to 1, \"dal\" to 2, \"salt\" to 0, \"water\" to 4, \"ghee\" to 1)"
@@ -1022,7 +1115,200 @@ class ScreensTest : ScreenTest() {
         compose.onNodeWithText("Get started").assertIsDisplayed()
         snapshot("sign-in-paper")
     }
+
+    @Test
+    fun homeLibraryTabListsBoardsAndBoardScreenRendersBlocks() {
+        val opened = mutableListOf<String>()
+        val homeVm = HomeViewModel(repository)
+        show(ThemeName.Paper) {
+            HomeScreen(homeVm, onOpenChat = {}, onNewAgent = {}, onOpenBoard = { opened += it })
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Library").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Portfolio Snapshot").assertIsDisplayed()
+        compose.onNodeWithText("Dinner Ideas").assertIsDisplayed()
+        snapshot("home-library")
+        compose.onNodeWithText("Portfolio Snapshot").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("portfolio-snapshot"), opened)
+    }
+
+    @Test
+    fun libraryBoardRendersMetricsChartChecklistAndTableInPaper() {
+        val boardVm = LibraryBoardViewModel(repository, "portfolio-snapshot")
+        show(ThemeName.Paper) {
+            LibraryBoardScreen(boardVm, onBack = {}, onOpenBoard = {}, onOpenChat = {})
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Portfolio Snapshot").assertIsDisplayed()
+        compose.onNodeWithText("₹8.42L").assertIsDisplayed()
+        compose.onNodeWithText("Equity Curve").assertIsDisplayed()
+        snapshot("library-board-paper")
+
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Check gold ETF allocation"))
+        compose.onNodeWithText("Check gold ETF allocation").performClick()
+        compose.waitForIdle()
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("2/2"))
+        compose.onNodeWithText("2/2").assertIsDisplayed()
+    }
+
+    @Test
+    fun libraryBoardRendersInDarkTheme() {
+        val darkVm = LibraryBoardViewModel(repository, "portfolio-snapshot")
+        show(ThemeName.Graphite) {
+            LibraryBoardScreen(darkVm, onBack = {}, onOpenBoard = {}, onOpenChat = {})
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Portfolio Snapshot").assertIsDisplayed()
+        snapshot("library-board-dark")
+    }
+
+    @Test
+    fun chatRendersInlineVisualCardsControlsAndClickableLibraryUpdate() {
+        val openedBoards = mutableListOf<String>()
+        val sentActions = mutableListOf<String>()
+        val reply =
+            ChatMessage(
+                id = "vis-1",
+                speaker = Speaker.Agent,
+                text = VISUAL_REPLY,
+                libraryUpdates =
+                    listOf(
+                        LibraryToolEvent(
+                            action = "upsert",
+                            slug = "portfolio-snapshot",
+                            title = "Portfolio Snapshot",
+                            blockCount = 4,
+                        ),
+                    ),
+            )
+        val talk = MutableStateFlow(Conversation(listOf(reply)))
+        val repo =
+            object : AgentRepository by chatWith(talk) {
+                override suspend fun send(
+                    agentId: String,
+                    text: String,
+                    files: List<OutgoingFile>,
+                    steer: Boolean,
+                ) {
+                    sentActions += text
+                }
+            }
+        val model = ChatViewModel(repo, "optimus")
+        show(ThemeName.Paper) {
+            ChatScreen(model, onBack = {}, onOpenProfile = {}, onOpenBoard = { openedBoards += it })
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Weekly Overview").assertIsDisplayed()
+        compose.onNodeWithText("₹8.42L").assertIsDisplayed()
+        compose.onNodeWithText("Equity Trend").assertIsDisplayed()
+        snapshot("chat-visuals-paper")
+
+        compose.onNodeWithText("Rebalance now").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("Rebalance my portfolio"), sentActions)
+
+        compose.onNodeWithText("Saved Portfolio Snapshot").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("portfolio-snapshot"), openedBoards)
+    }
+
+    @Test
+    fun chatVisualsRenderInDarkTheme() {
+        val reply =
+            ChatMessage(
+                id = "vis-dark-1",
+                speaker = Speaker.Agent,
+                text = VISUAL_REPLY,
+                libraryUpdates =
+                    listOf(
+                        LibraryToolEvent(
+                            action = "upsert",
+                            slug = "portfolio-snapshot",
+                            title = "Portfolio Snapshot",
+                            blockCount = 4,
+                        ),
+                    ),
+            )
+        val talk = MutableStateFlow(Conversation(listOf(reply)))
+        val model = ChatViewModel(chatWith(talk), "optimus")
+        show(ThemeName.Graphite) {
+            ChatScreen(model, onBack = {}, onOpenProfile = {}, onOpenBoard = {})
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Weekly Overview").assertIsDisplayed()
+        snapshot("chat-visuals-dark")
+    }
+
+    @Test
+    fun chatDictationListeningShowsAcousticWaveAndSilkHalo() {
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+        val repo =
+            object : AgentRepository by repository {
+                override suspend fun dictationToken(): DictationToken =
+                    DictationToken("ya29.ui", "proj", "eu", "gemini-transcribe-live-1", "wss://example.com/ws")
+            }
+        val runner =
+            DictationRunner { _, _, events ->
+                events.trySend(DictationEvent.Listening)
+                events.trySend(DictationEvent.Level(0.72f))
+                events.trySend(DictationEvent.Interim("Check my portfolio and update the Library board"))
+                object : DictationHandle {
+                    override fun stop() {
+                        events.trySend(DictationEvent.Stopped)
+                    }
+
+                    override fun cancel() = Unit
+                }
+            }
+        val model = ChatViewModel(repo, "tifa", dictationRunner = runner, dictationCache = DictationTokenCache())
+        show(ThemeName.Paper) { ChatScreen(model, onBack = {}, onOpenProfile = {}) }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Dictate").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Listening · tap mic to finish").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Stop dictation").assertIsDisplayed()
+        snapshot("chat-dictation-paper")
+    }
 }
+
+private val VISUAL_REPLY =
+    """
+    Here is your weekly check-in from [Portfolio Snapshot](renoa-library:portfolio-snapshot).
+
+    ```renoa-visual
+    {
+      "kind": "metrics",
+      "title": "Weekly Overview",
+      "items": [
+        { "label": "Net Value", "value": "₹8.42L", "delta": "+2.4%", "tone": "sage", "spark": [8.12, 8.20, 8.18, 8.31, 8.42] },
+        { "label": "Cash Buffer", "value": "₹1.15L", "delta": "13.6%", "tone": "cobalt" }
+      ]
+    }
+    ```
+
+    ```renoa-visual
+    {
+      "kind": "area",
+      "title": "Equity Trend",
+      "x": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+      "series": [{ "name": "NAV", "values": [8.12, 8.20, 8.18, 8.31, 8.42], "color": "sage" }]
+    }
+    ```
+
+    ```renoa-visual
+    {
+      "kind": "controls",
+      "title": "Next action",
+      "actions": [
+        { "label": "Rebalance now", "send": "Rebalance my portfolio", "primary": true },
+        { "label": "Hold", "send": "Hold positions this week" }
+      ]
+    }
+    ```
+    """.trimIndent()
 
 /** Thursday 29 October 2026, 7:40 PM, when the demo evening is set. */
 private val EVENING = java.time.ZonedDateTime.of(2026, 10, 29, 19, 40, 0, 0, java.time.ZoneId.of("Asia/Kolkata"))

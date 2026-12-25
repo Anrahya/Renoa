@@ -40,11 +40,13 @@ class ReplyTest {
     fun aFileAnAgentSharedOpensInTheAppAndOnlyRenoasOwnFormOfLinkIsOne() {
         val browser = Browser()
         val files = mutableListOf<Uuid>()
+        val boards = mutableListOf<String>()
         val share = "0f0e0d0c-0b0a-4908-8706-050403020100"
-        val links = WebLinks(browser) { files += it }
-        val tried = listOf("/s/$share", "/s/${share.uppercase()}", "/s/${share.dropLast(1)}A", "/s/$share/x", "/s/$share?ticket=ab", "s/$share", "/s/0f0e0d0c0b0a490887060504030201000", "https://renoa.live/s/$share")
+        val links = WebLinks(browser, shared = { files += it }, library = { boards += it })
+        val tried = listOf("/s/$share", "/s/${share.uppercase()}", "/s/${share.dropLast(1)}A", "/s/$share/x", "/s/$share?ticket=ab", "s/$share", "/s/0f0e0d0c0b0a490887060504030201000", "https://renoa.live/s/$share", "renoa-library:portfolio-snapshot", "renoa-library:INVALID/slug")
         tried.forEach(links::openUri)
         assertEquals(listOf(Uuid.parse(share)), files)
+        assertEquals(listOf("portfolio-snapshot"), boards)
         assertEquals(listOf("https://renoa.live/s/$share"), browser.opened, "a full address is the web's")
 
         WebLinks(browser).openUri("/s/$share")

@@ -5,14 +5,8 @@ package live.renoa.design
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -65,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.platform.LocalDensity
@@ -178,27 +173,30 @@ import com.kyant.shapes.RoundedRectangle
     }
 }
 
-/** Loading indicator: a thin arc that turns. */
+/** Loading indicator: a thin arc that turns in the draw phase without recomposing. */
 @Composable fun Spinner(modifier: Modifier = Modifier, size: Dp = 14.dp, color: Color = Palette.secondary) {
-    val turn = if (LocalReducedMotion.current) 0f else rememberInfiniteTransition(label = "Spinner").animateFloat(0f, 360f,
-        infiniteRepeatable(tween(800, easing = LinearEasing), RepeatMode.Restart), label = "Turn").value
+    val reduced = LocalReducedMotion.current
+    val clock = rememberFrameSeconds(active = !reduced)
     val width = with(LocalDensity.current) { maxOf(1.5.dp, size / 9).toPx() }
-    Canvas(modifier.size(size).rotate(turn).semantics { contentDescription = "Loading" }) {
-        drawArc(color, 0f, 252f, false, style = Stroke(width, cap = StrokeCap.Round))
+    Canvas(modifier.size(size).semantics { contentDescription = "Loading" }) {
+        val turn = if (reduced) 0f else (clock.value * 450f) % 360f
+        rotate(turn) {
+            drawArc(color, 0f, 252f, false, style = Stroke(width, cap = StrokeCap.Round))
+        }
     }
 }
 
 /** Picks one of a few values side by side: the replacement for `.segmented`. */
 @Composable fun <T> SegmentedChoice(selection: T, options: List<Pair<T, String>>, select: (T) -> Unit, modifier: Modifier = Modifier) {
-    BoxWithConstraints(modifier.fillMaxWidth().clip(Capsule()).background(Palette.bubbleUser).padding(3.dp)) {
+    BoxWithConstraints(modifier.fillMaxWidth().clip(Capsule()).background(Palette.bubbleAgent).border(1.dp, Palette.border, Capsule()).padding(3.dp)) {
         val index = options.indexOfFirst { it.first == selection }
         val segment = (maxWidth - 2.dp * (options.size - 1)) / options.size
         val thumb by animateDpAsState((segment + 2.dp) * index, Motion.morph(), label = "Thumb")
-        if (index >= 0) Box(Modifier.offset { IntOffset(thumb.roundToPx(), 0) }.width(segment).height(36.dp).clip(Capsule()).background(Palette.background))
+        if (index >= 0) Box(Modifier.offset { IntOffset(thumb.roundToPx(), 0) }.width(segment).height(34.dp).clip(Capsule()).background(Palette.surface).border(1.dp, Palette.border, Capsule()))
         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             for ((id, label) in options) {
                 val on = id == selection
-                Box(Modifier.width(segment).height(36.dp).clip(Capsule())
+                Box(Modifier.width(segment).height(34.dp).clip(Capsule())
                     .selectable(on, role = Role.Tab) { select(id) }, contentAlignment = Alignment.Center) {
                     Text(label, style = Type.subheadline.medium, color = if (on) Palette.text else Palette.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -281,7 +279,7 @@ class CardRows internal constructor() {
         }
         if (list.isNotEmpty()) Column(Modifier.fillMaxWidth().cardGroup()) {
             for ((index, row) in list.withIndex()) {
-                Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp).heightIn(min = 32.dp),
+                Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).heightIn(min = 30.dp),
                     contentAlignment = Alignment.CenterStart) {
                     CompositionLocalProvider(LocalTextStyle provides Type.body, LocalContentColor provides Palette.text) { row() }
                 }
@@ -304,7 +302,8 @@ val LocalCardStyle = staticCompositionLocalOf { CardStyle.Filled }
 
 /** A `CardSection`'s group, drawn in the [LocalCardStyle]. */
 @Composable fun Modifier.cardGroup(): Modifier =
-    if (LocalCardStyle.current == CardStyle.Outlined) cardOutline() else clip(RoundedRectangle(16.dp)).background(Palette.surface)
+    if (LocalCardStyle.current == CardStyle.Outlined) cardOutline()
+    else clip(RoundedRectangle(16.dp)).background(Palette.surface).border(1.dp, Palette.border, RoundedRectangle(16.dp))
 
 /** List cards (routines): an outline on the page, no fill. */
 @Composable fun Modifier.outlinedCard(vertical: Dp = 12.dp): Modifier =

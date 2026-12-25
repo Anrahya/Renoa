@@ -1,5 +1,6 @@
 package live.renoa.app.agents
 
+import live.renoa.app.library.LibraryToolEvent
 import live.renoa.rcp.Attachment
 
 import kotlinx.serialization.Serializable
@@ -69,6 +70,8 @@ data class Glance(
     val doing: String? = null,
     /** The agent it is working with right now, by id. */
     val with: String? = null,
+    /** Deduplicated active/recent work marks for the running turn (up to 4). */
+    val steps: List<WorkStep> = emptyList(),
 )
 
 @Serializable
@@ -126,6 +129,14 @@ data class ChatMessage(
     val from: String? = null,
     /** For [Speaker.OtherAgent], the compact exchange pill and any folded reply turns. */
     val exchange: AgentExchange? = null,
+    /** Settled provenance steps for an agent reply, opened on demand in the Activity sheet. */
+    val steps: List<WorkStep> = emptyList(),
+    /** Mid-run progress updates folded into the Activity sheet when the final reply settled. */
+    val notes: List<String> = emptyList(),
+    /** True when this earlier mid-run update was superseded by a final reply in the same turn. */
+    val intermediate: Boolean = false,
+    /** Mutating `library` tool updates recorded on this turn, shown as clickable board cards. */
+    val libraryUpdates: List<LibraryToolEvent> = emptyList(),
 )
 
 /**
@@ -138,4 +149,11 @@ data class StreamingReply(val id: String, val text: String)
  * One endless chat. Whether the agent is working is the agent's [AgentState], not a second
  * flag here.
  */
-data class Conversation(val messages: List<ChatMessage> = emptyList(), val streaming: StreamingReply? = null)
+data class Conversation(
+    val messages: List<ChatMessage> = emptyList(),
+    val streaming: StreamingReply? = null,
+    /** Live work steps for the currently running turn. */
+    val liveSteps: List<WorkStep> = emptyList(),
+    /** Stable UI keys mapping promoted command ids back to their initial optimistic local key. */
+    val stableKeys: Map<String, String> = emptyMap(),
+)

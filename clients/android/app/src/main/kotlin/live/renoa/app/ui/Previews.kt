@@ -14,6 +14,7 @@ import live.renoa.app.editor.AgentEditorScreen
 import live.renoa.app.editor.AgentEditorViewModel
 import live.renoa.app.editor.EditorMode
 import live.renoa.app.home.HomeScreen
+import live.renoa.app.home.HomeUiState
 import live.renoa.app.home.HomeViewModel
 import live.renoa.app.home.SettingsPage
 import live.renoa.app.signin.SignInScreen
@@ -98,6 +99,7 @@ internal fun ChatGraphitePreview() {
 internal fun SettingsPaperPreview() {
     RenoaTheme(ThemeName.Paper, reducedMotion = true) {
         SettingsPage(
+            state = HomeUiState(ownerName = "Yash"),
             appearance = Appearance.System,
             onAppearance = {},
             onSignOut = {},

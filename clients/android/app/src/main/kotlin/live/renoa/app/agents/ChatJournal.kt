@@ -65,6 +65,12 @@ internal class ChatJournal {
     /** Messages the owner sent that the coordinator has not admitted yet, by command. */
     private val unsent = LinkedHashMap<Uuid, Outgoing>()
 
+    /** Local echoes inserted at 0ms while the outbox write finishes, keyed by local id. */
+    private val optimistic = LinkedHashMap<Uuid, Outgoing>()
+
+    /** Stable UI keys mapping promoted command ids back to their initial optimistic local key. */
+    private val stableKeys = HashMap<String, String>()
+
     /** Commands that will never arrive, refused or deleted, so a late [sending] from an older read of the outbox cannot bring one back. */
     private val gone = HashSet<Uuid>()
 
@@ -76,6 +82,9 @@ internal class ChatJournal {
 
     /** In-flight `message_agent` tool calls awaiting a non-error `ToolFinished`. */
     private val pendingSends = HashMap<Pair<Uuid, String>, Pair<String, String>>()
+    private val trace = WorkTraceTracker()
+    internal var libraryRevision: Long = 0L
+        private set
     private var draft: Draft? = null
     private var doing: String? = null
     private var seen: String? = null
@@ -139,18 +148,24 @@ internal class ChatJournal {
                             }
                         } else {
                             messages += ChatMessage(messageId(kind.commandId, index), Speaker.Agent, activity.text)
+                            trace.onAssistantMessage(kind.commandId, messages.lastIndex, messages)
                         }
                         doing = null
                         // The record supersedes the live text it completes.
                         if (draft?.let { it.commandId == kind.commandId && it.index <= index } == true) draft = null
                     }
                     is ExecutionEventKind.ToolStarted -> {
-                        doing = sanitizeActivity(activity.activity)
+                        val sanitized = sanitizeActivity(activity.activity)
+                        doing = sanitized
+                        trace.onToolStarted(kind.commandId, activity.callId, activity.name, activity.arguments, sanitized, kind.event.recordedAtMs)
                         if (activity.name == "message_agent") {
                             parseMessageAgentArgs(activity.arguments)?.let { pendingSends[kind.commandId to activity.callId] = it }
                         }
                     }
                     is ExecutionEventKind.ToolFinished -> {
+                        if (trace.onToolFinished(kind.commandId, activity.callId, activity.output, activity.isError, kind.event.recordedAtMs) != null) {
+                            libraryRevision++
+                        }
                         val pending = pendingSends.remove(kind.commandId to activity.callId)
                         if (pending != null && !activity.isError) {
                             val (to, body) = pending
@@ -167,6 +182,7 @@ internal class ChatJournal {
                     is ExecutionEventKind.ExecutionTerminated -> {
                         terminals[kind.commandId] = activity.terminal
                         pendingSends.keys.removeAll { it.first == kind.commandId }
+                        trace.onTerminated(kind.commandId, messages)
                         val requestIdx = requestIndexes.remove(kind.commandId)
                         failureNotice(activity.terminal)?.let { notice ->
                             if (requestIdx != null) {
@@ -240,6 +256,24 @@ internal class ChatJournal {
         doing = null
     }
 
+    /** Inserts an optimistic echo immediately on Send tap before the outbox write completes. */
+    fun sendingOptimistic(localId: Uuid, text: String, attachments: List<Attachment> = emptyList()) {
+        optimistic[localId] = Outgoing(text, attachments)
+    }
+
+    /** Promotes an optimistic echo to its durable [commandId] while preserving its UI list key. */
+    fun confirmOptimistic(localId: Uuid, commandId: Uuid, text: String, attachments: List<Attachment> = emptyList()) {
+        if (optimistic.remove(localId) != null) {
+            stableKeys[commandId.toString()] = localId.toString()
+        }
+        sending(commandId, text, attachments)
+    }
+
+    /** Removes an optimistic echo cleanly when pre-outbox validation or persistence fails. */
+    fun rollbackOptimistic(localId: Uuid) {
+        optimistic.remove(localId)
+    }
+
     /** Shows a message the owner sent until its record arrives; it keeps the record's id, so nothing jumps. */
     fun sending(commandId: Uuid, text: String, attachments: List<Attachment> = emptyList()) {
         if (commandId !in gone && messages.none { it.id == commandId.toString() }) unsent[commandId] = Outgoing(text, attachments)
@@ -250,6 +284,7 @@ internal class ChatJournal {
         gone += commandId
         unsent.remove(commandId)
         notSent.remove(commandId)
+        stableKeys.remove(commandId.toString())
     }
 
     /** The app stopped sending the message. It stays, marked, so the owner can send it again. */
@@ -265,17 +300,24 @@ internal class ChatJournal {
         if (!notSent.remove(commandId)) return false
         unsent.remove(commandId)
         gone += commandId
+        stableKeys.remove(commandId.toString())
         return true
     }
 
     val conversation: Conversation
         get() =
             Conversation(
-                messages +
-                    unsent.map { (commandId, outgoing) ->
-                        ChatMessage(commandId.toString(), Speaker.Owner, outgoing.text, notSent = commandId in notSent, attachments = outgoing.attachments)
-                    },
-                draft?.takeIf { it.text.isNotEmpty() }?.let { StreamingReply(messageId(it.commandId, it.index), it.text) },
+                messages =
+                    messages +
+                        unsent.map { (commandId, outgoing) ->
+                            ChatMessage(commandId.toString(), Speaker.Owner, outgoing.text, notSent = commandId in notSent, attachments = outgoing.attachments)
+                        } +
+                        optimistic.map { (localId, outgoing) ->
+                            ChatMessage(localId.toString(), Speaker.Owner, outgoing.text, attachments = outgoing.attachments)
+                        },
+                streaming = draft?.takeIf { it.text.isNotEmpty() }?.let { StreamingReply(messageId(it.commandId, it.index), it.text) },
+                liveSteps = trace.liveSteps(running),
+                stableKeys = if (stableKeys.isEmpty()) emptyMap() else HashMap(stableKeys),
             )
 
     /** The state the task's journal defines: working until the latest command ends, stuck if it failed. */
@@ -301,10 +343,12 @@ internal class ChatJournal {
         get() {
             val said = messages.lastOrNull { it.speaker == Speaker.Agent }
             val last = messages.lastOrNull()
+            val working = state == AgentState.Working
             return Glance(
                 line = said?.text,
-                doing = doing.takeIf { state == AgentState.Working },
+                doing = doing.takeIf { working },
                 unread = last?.speaker == Speaker.Agent && last.id != seen,
+                steps = if (working) trace.compactMarks(running) else emptyList(),
             )
         }
 
@@ -340,6 +384,7 @@ internal class ChatJournal {
             pendingSends.entries.map { (key, value) ->
                 PendingSendSnapshot(key.first.toString(), key.second, value.first, value.second)
             }
+        val activeCommands = keptSubmitted.filterTo(HashSet()) { it !in terminals }
         return ChatSnapshot(
             through = seq,
             messages = messages.toList(),
@@ -349,6 +394,7 @@ internal class ChatJournal {
             recorded = keptRecorded,
             requestIndexes = keptRequests,
             pendingSends = keptSends,
+            pendingTraces = trace.snapshot(activeCommands),
             seen = seen,
         )
     }
@@ -383,6 +429,7 @@ internal class ChatJournal {
             val cmd = Uuid.parseOrNull(send.commandId) ?: continue
             pendingSends[cmd to send.callId] = send.peer to send.body
         }
+        trace.restore(snapshot.pendingTraces)
         seen = snapshot.seen
     }
 
@@ -396,6 +443,7 @@ internal class ChatJournal {
         submitted.clear()
         requestIndexes.clear()
         pendingSends.clear()
+        trace.clear()
         draft = null
         doing = null
         seen = null

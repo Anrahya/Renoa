@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -63,7 +64,7 @@ val LocalDismissModal = staticCompositionLocalOf<() -> Unit> { {} }
  * drags down to close (also from content scrolled to its top). Content titles itself with
  * `ModalHeader` and closes with `LocalDismissModal`.
  */
-@Composable fun DesignSheet(isPresented: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+@Composable fun DesignSheet(isPresented: Boolean, onDismiss: () -> Unit, fitContent: Boolean = false, content: @Composable () -> Unit) {
     val shown = remember { Animatable(0f) }
     var mounted by remember { mutableStateOf(isPresented) }
     LaunchedEffect(isPresented) {
@@ -78,23 +79,24 @@ val LocalDismissModal = staticCompositionLocalOf<() -> Unit> { {} }
     if (!mounted) return
     val dismiss by rememberUpdatedState(onDismiss)
     BackHandler(isPresented) { dismiss() }
-    Overlay { SheetFrame(shown.value, { dismiss() }, content) }
+    Overlay { SheetFrame(shown.value, fitContent, { dismiss() }, content) }
 }
 
 /** `.designSheet(item:)`: keeps showing the last item while the sheet slides away. */
-@Composable fun <T : Any> DesignSheet(item: T?, onDismiss: () -> Unit, content: @Composable (T) -> Unit) {
+@Composable fun <T : Any> DesignSheet(item: T?, onDismiss: () -> Unit, fitContent: Boolean = false, content: @Composable (T) -> Unit) {
     var last by remember { mutableStateOf(item) }
     if (item != null) last = item
-    DesignSheet(item != null, onDismiss) { last?.let { content(it) } }
+    DesignSheet(item != null, onDismiss, fitContent) { last?.let { content(it) } }
 }
 
-@Composable private fun SheetFrame(shown: Float, dismiss: () -> Unit, content: @Composable () -> Unit) {
+@Composable private fun SheetFrame(shown: Float, fitContent: Boolean, dismiss: () -> Unit, content: @Composable () -> Unit) {
     val dark = LocalDark.current
     val scope = rememberCoroutineScope()
     val drag = remember { Animatable(0f) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val height = with(LocalDensity.current) { maxHeight.toPx() }
-        val closeAt = height * 0.25f
+        val maxSheetHeight = maxHeight * 0.78f
+        val closeAt = if (fitContent) height * 0.14f else height * 0.25f
         fun release(velocity: Float) {
             scope.launch {
                 if (drag.value > closeAt || velocity > 1600f) dismiss() else drag.animateTo(0f, Motion.layout())
@@ -125,23 +127,36 @@ val LocalDismissModal = staticCompositionLocalOf<() -> Unit> { {} }
         // The dimmed app behind; a tap outside closes, like the system sheet's.
         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = (if (dark) 0.48f else 0.2f) * shown))
             .clickable(remember { MutableInteractionSource() }, null, onClick = dismiss))
-        val offset = (1f - shown) * height + drag.value
-        Column(Modifier.align(Alignment.TopCenter).widthIn(max = 600.dp).fillMaxSize()) {
-            Spacer(Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
-            Spacer(Modifier.height(10.dp))
-            Box(Modifier.fillMaxSize()
+        val offset = (1f - shown) * (if (fitContent) height * 0.6f else height) + drag.value
+        val sheetModifier =
+            Modifier
                 .offset { IntOffset(0, offset.roundToInt()) }
-                .graphicsLayer { shadowElevation = if (dark) 0f else 24f; shape = SheetShape; clip = true }
+                .graphicsLayer { shadowElevation = if (dark) 0f else 24f; shape = if (fitContent) CompactSheetShape else SheetShape; clip = true }
                 .background(Palette.background)
                 .clickable(remember { MutableInteractionSource() }, null) {}
                 .draggable(rememberDraggableState { delta -> scope.launch { drag.snapTo((drag.value + delta).coerceAtLeast(0f)) } },
                     Orientation.Vertical, onDragStopped = { velocity -> release(velocity) })
-                .nestedScroll(pull)) {
+                .nestedScroll(pull)
+        if (fitContent) {
+            Box(Modifier.align(Alignment.BottomCenter).widthIn(max = 600.dp).fillMaxWidth().heightIn(max = maxSheetHeight).then(sheetModifier)) {
                 CompositionLocalProvider(LocalDismissModal provides dismiss) {
-                    GlassStage(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) { content() }
+                    Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(top = 8.dp)) { content() }
                 }
-                Box(Modifier.fillMaxWidth().padding(top = 5.dp), contentAlignment = Alignment.TopCenter) {
-                    Box(Modifier.size(36.dp, 5.dp).clip(Capsule()).background(if (dark) Color(0xFF5A5A5A) else Color(0xFFC6C6C6)))
+                Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.TopCenter) {
+                    Box(Modifier.size(36.dp, 4.dp).clip(Capsule()).background(Palette.border))
+                }
+            }
+        } else {
+            Column(Modifier.align(Alignment.TopCenter).widthIn(max = 600.dp).fillMaxSize()) {
+                Spacer(Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.fillMaxSize().then(sheetModifier)) {
+                    CompositionLocalProvider(LocalDismissModal provides dismiss) {
+                        Box(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) { content() }
+                    }
+                    Box(Modifier.fillMaxWidth().padding(top = 6.dp), contentAlignment = Alignment.TopCenter) {
+                        Box(Modifier.size(36.dp, 4.dp).clip(Capsule()).background(Palette.border))
+                    }
                 }
             }
         }
@@ -149,3 +164,4 @@ val LocalDismissModal = staticCompositionLocalOf<() -> Unit> { {} }
 }
 
 private val SheetShape = UnevenRoundedRectangle(topStart = 40.dp, topEnd = 40.dp)
+private val CompactSheetShape = UnevenRoundedRectangle(topStart = 28.dp, topEnd = 28.dp)

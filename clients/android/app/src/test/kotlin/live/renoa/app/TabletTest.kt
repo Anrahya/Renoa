@@ -1,7 +1,8 @@
 package live.renoa.app
 
 import android.provider.Settings
-import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isHeading
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,9 +28,9 @@ class TabletTest : ScreenTest() {
         compose.setContent { RenoaApp({ FakeAgentRepository(scope) }, signedIn = true, signingIn = { _, _ -> }) }
         compose.waitForIdle()
         val density = compose.activity.resources.displayMetrics.density
-        val mark = compose.onNodeWithContentDescription("Account").fetchSemanticsNode().boundsInRoot
+        val mark = compose.onNode(hasText("Agents") and isHeading()).fetchSemanticsNode().boundsInRoot
         val margin = (900 - MAX_CONTENT_WIDTH.value) / 2
-        // The Account capsule sits 16dp inside the column's left edge, so the column starts at the margin: centred.
+        // The Agents heading sits 16dp inside the column's left edge, so the column starts at the margin: centred.
         assertEquals(margin + 16, mark.left / density, 1f, "Home's left edge")
         snapshot("tablet-home")
     }

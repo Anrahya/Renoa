@@ -29,7 +29,7 @@ data class HomeSnapshot(val agents: List<AgentSummary>, val routines: List<Routi
             agents =
                 agents.map { agent ->
                     val state = if (agent.state == AgentState.Working) AgentState.Resting else agent.state
-                    agent.copy(state = state, glance = agent.glance.copy(doing = null, with = null, ask = null))
+                    agent.copy(state = state, glance = agent.glance.copy(doing = null, with = null, ask = null, steps = emptyList()))
                 },
         )
 }

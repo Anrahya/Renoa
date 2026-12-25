@@ -30,7 +30,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import live.renoa.app.agents.AgentRepository
 import live.renoa.app.agents.Link
@@ -43,6 +45,9 @@ import live.renoa.app.editor.AgentEditorViewModel
 import live.renoa.app.editor.EditorMode
 import live.renoa.app.home.HomeScreen
 import live.renoa.app.home.HomeViewModel
+import live.renoa.app.library.LibraryBoardScreen
+import live.renoa.app.library.LibraryBoardViewModel
+import live.renoa.app.library.LibraryListViewModel
 import live.renoa.app.nav.EntryStores
 import live.renoa.app.nav.Route
 import live.renoa.app.nav.rememberNavigator
@@ -154,10 +159,13 @@ internal fun RenoaApp(
                     }
                     Route.Home -> {
                         val model: HomeViewModel = viewModel(viewModelStoreOwner = owner, factory = viewModelFactory { initializer { HomeViewModel(repository()) } })
+                        val library: LibraryListViewModel = viewModel(viewModelStoreOwner = owner, factory = viewModelFactory { initializer { LibraryListViewModel(repository()) } })
                         HomeScreen(
                             model,
                             onOpenChat = { navigator.push(Route.Chat(it)) },
                             onNewAgent = { navigator.push(Route.Create) },
+                            libraryViewModel = library,
+                            onOpenBoard = { navigator.push(Route.LibraryBoard(it)) },
                             appearance = appearance,
                             onAppearance = setAppearance,
                             onSignUp = { startOver(Route.SignUp) },
@@ -188,12 +196,27 @@ internal fun RenoaApp(
                     }
                     is Route.Chat -> {
                         val model: ChatViewModel = viewModel(viewModelStoreOwner = owner, factory = viewModelFactory { initializer { ChatViewModel(repository(), route.agentId) } })
-                        ChatScreen(model, onBack = { navigator.pop() }, onOpenProfile = { navigator.push(Route.Edit(it)) }, onRefresh = retryNow)
+                        ChatScreen(
+                            model,
+                            onBack = { navigator.pop() },
+                            onOpenProfile = { navigator.push(Route.Edit(it)) },
+                            onRefresh = retryNow,
+                            onOpenBoard = { navigator.push(Route.LibraryBoard(it)) },
+                        )
                         LifecycleStartEffect(route.agentId) {
                             chatShown(route.agentId, true)
                             onStopOrDispose { chatShown(route.agentId, false) }
                         }
-                        AskToNotify(model.state.collectAsState().value.sending, notificationsAnswered)
+                        ObserveSending(model, notificationsAnswered)
+                    }
+                    is Route.LibraryBoard -> {
+                        val model: LibraryBoardViewModel = viewModel(viewModelStoreOwner = owner, factory = viewModelFactory { initializer { LibraryBoardViewModel(repository(), route.slug) } })
+                        LibraryBoardScreen(
+                            model,
+                            onBack = { navigator.pop() },
+                            onOpenBoard = { navigator.push(Route.LibraryBoard(it)) },
+                            onOpenChat = { navigator.openChat(it) },
+                        )
                     }
                     is Route.Edit, Route.Create -> Unit
                 }
@@ -222,4 +245,10 @@ internal fun RenoaApp(
             }
         }
     }
+}
+
+@Composable
+private fun ObserveSending(model: ChatViewModel, notificationsAnswered: () -> Unit) {
+    val sending by remember(model) { model.state.map { it.sending }.distinctUntilChanged() }.collectAsState(initial = false)
+    AskToNotify(sending, notificationsAnswered)
 }

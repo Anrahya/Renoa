@@ -5,8 +5,8 @@ import androidx.compose.ui.graphics.Color
 import live.renoa.design.Tones
 
 /**
- * Renoa app tokens. The neutrals are the design module's [Tones], so the app and its glass share one
- * black-and-white palette; the six part pigments, which colour the agents' faces, stay as
+ * Renoa app tokens. The neutrals are the design module's [Tones], so the app and its design system
+ * share one Tactile Studio palette; the six part pigments, which colour the agents' faces, stay as
  * `design/system/tokens.css` has them. Ink is the accent: `primary` is the ink, and there is no brand hue.
  */
 @Immutable

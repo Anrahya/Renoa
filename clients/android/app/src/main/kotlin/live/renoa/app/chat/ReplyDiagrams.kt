@@ -2,27 +2,40 @@ package live.renoa.app.chat
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.remember
 import com.mikepenz.markdown.compose.components.CurrentComponentsBridge
 import com.mikepenz.markdown.compose.components.MarkdownComponents
 import com.mikepenz.markdown.compose.components.markdownComponents
+import live.renoa.app.visuals.StreamingVisualPill
+import live.renoa.app.visuals.VisualBlockView
+import live.renoa.app.visuals.isDiagramFence
+import live.renoa.app.visuals.isVisualJsonFence
+import live.renoa.app.visuals.parseVisualJson
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.ast.getTextInNode
 
-/** A fence whose language is `mermaid`: the diagram's [source], and whether its closing fence has arrived. */
+/** A fenced code block extracted from Markdown: its [language], [source], and whether its closing fence arrived. */
+internal class CodeFence(val language: String, val source: String, val closed: Boolean)
+
+/** A fence whose language is `mermaid`/`diagram`/`pele`: its [source] and whether its closing fence arrived. */
 internal class MermaidFence(val source: String, val closed: Boolean)
 
-/** The Mermaid diagram in the code fence [node] of [content], or null when the fence holds anything else. */
-internal fun mermaidFence(content: String, node: ASTNode): MermaidFence? {
-    val language = node.findChildOfType(MarkdownTokenTypes.FENCE_LANG)?.getTextInNode(content)?.trim()?.split(Regex("\\s+"))?.first()
-    if (!language.equals("mermaid", ignoreCase = true)) return null
+private fun extractFence(content: String, node: ASTNode): CodeFence? {
+    val language = node.findChildOfType(MarkdownTokenTypes.FENCE_LANG)?.getTextInNode(content)?.trim()?.split(Regex("\\s+"))?.first() ?: return null
     val parts = node.children
     val end = parts.indexOfFirst { it.type == MarkdownTokenTypes.CODE_FENCE_END }
-    // The source is everything after the opening line, up to the closing fence or, without one, the end.
     val body = parts.subList(0, if (end < 0) parts.size else end).dropWhile { it.type != MarkdownTokenTypes.EOL }.drop(1)
     val source = if (body.isEmpty()) "" else content.substring(body.first().startOffset, body.last().endOffset).replaceIndent()
-    return MermaidFence(source, closed = end >= 0)
+    return CodeFence(language, source, closed = end >= 0)
+}
+
+/** The diagram in the code fence [node] of [content], or null when the fence holds anything else. */
+internal fun mermaidFence(content: String, node: ASTNode): MermaidFence? {
+    val fence = extractFence(content, node) ?: return null
+    if (!isDiagramFence(fence.language)) return null
+    return MermaidFence(fence.source, closed = fence.closed)
 }
 
 /**
@@ -40,18 +53,36 @@ class ReplyDiagrams {
 }
 
 /**
- * The markdown components for a reply whose diagrams [diagrams] keeps. While the reply is
- * [arriving], a diagram whose fence is still open is a placeholder rather than half a diagram;
- * any other code fence draws as the library draws it.
+ * The markdown components for a reply: renders native `renoa-visual` / `visual` cards (metrics,
+ * charts, controls) and Pele/Mermaid `diagram` / `mermaid` / `pele` fences cleanly inline,
+ * falling back to ordinary code blocks on malformed input and showing calm placeholders while streaming.
  */
 internal fun replyComponents(diagrams: ReplyDiagrams, arriving: Boolean): MarkdownComponents =
     markdownComponents(
         codeFence = { model ->
-            val fence = mermaidFence(model.content, model.node)
+            val fence = extractFence(model.content, model.node)
             when {
                 fence == null -> CurrentComponentsBridge.codeFence(model)
-                arriving && !fence.closed -> DiagramPlaceholder()
-                else -> diagrams.Show(model.node.startOffset, fence.source) { CurrentComponentsBridge.codeFence(model) }
+                isVisualJsonFence(fence.language) -> {
+                    if (arriving && !fence.closed) {
+                        StreamingVisualPill("Rendering visual…")
+                    } else {
+                        val block = remember(fence.source) { parseVisualJson(fence.source) }
+                        if (block != null) {
+                            VisualBlockView(block) { CurrentComponentsBridge.codeFence(model) }
+                        } else {
+                            CurrentComponentsBridge.codeFence(model)
+                        }
+                    }
+                }
+                isDiagramFence(fence.language) -> {
+                    if (arriving && !fence.closed) {
+                        DiagramPlaceholder()
+                    } else {
+                        diagrams.Show(model.node.startOffset, fence.source) { CurrentComponentsBridge.codeFence(model) }
+                    }
+                }
+                else -> CurrentComponentsBridge.codeFence(model)
             }
         },
     )

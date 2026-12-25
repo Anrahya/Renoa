@@ -114,7 +114,15 @@ object FakeWorld {
         listOf(
             seed(
                 "Renoa", AgentState.Working, "Keeps an eye on everything and tells you what matters.",
-                Glance(doing = "Picking three posts worth your reply", with = "kaisa"),
+                Glance(
+                    doing = "Picking three posts worth your reply",
+                    with = "kaisa",
+                    steps =
+                        listOf(
+                            WorkStep("demo-x", "twitter", "X", "Scanned recent discussions", 1_000L, 2_400L),
+                            WorkStep("demo-kaisa", "agent:kaisa", "Kai'Sa", "Shortlisting replies in your voice", 2_400L, null, isAgent = true),
+                        ),
+                ),
                 doing = "Reading through tonight's posts",
                 messages =
                     listOf(
@@ -141,7 +149,11 @@ object FakeWorld {
             ),
             seed(
                 "Kai'Sa", AgentState.Working, "Helps you post on Twitter, and nudges you when you go quiet.",
-                Glance(doing = "Finding posts worth replying to", with = LEAD),
+                Glance(
+                    doing = "Finding posts worth replying to",
+                    with = LEAD,
+                    steps = listOf(WorkStep("kaisa-x", "twitter", "X", "Finding posts worth replying to", 1_000L, null)),
+                ),
                 doing = "Finding posts worth replying to",
             ),
             seed(

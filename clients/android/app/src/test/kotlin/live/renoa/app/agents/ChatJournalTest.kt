@@ -394,4 +394,136 @@ class ChatJournalTest {
         assertEquals("Media Centre suggests Arrival tonight.", chat.conversation.messages[2].text)
         assertTrue(chat.glance.unread, "agent's final answer to owner raises unread")
     }
+
+    @Test
+    fun tracksWorkStepsFoldsMidRunUpdatesOnCompletionAndSupportsOptimisticRollback() {
+        val local = Uuid.random()
+        chat.sendingOptimistic(local, "Check GitHub and X")
+        assertEquals(listOf(local.toString() to "Check GitHub and X"), chat.conversation.messages.map { it.id to it.text })
+
+        chat.confirmOptimistic(local, command, "Check GitHub and X")
+        assertEquals(local.toString(), chat.conversation.stableKeys[command.toString()])
+        record(journal.submitted(command, "Check GitHub and X"))
+
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolStarted(
+                    callId = "c1",
+                    name = "tool_execute",
+                    arguments = JsonObject(mapOf("tool_name" to JsonPrimitive("mcp:github:abcd:list_issues"))),
+                    activity = "Checking GitHub issues",
+                ),
+            ),
+        )
+        assertEquals(listOf("github"), chat.conversation.liveSteps.map { it.service })
+        assertEquals(listOf("github"), chat.glance.steps.map { it.service })
+        assertTrue(chat.conversation.liveSteps.single().active)
+
+        record(journal.executed(command, ExecutionEventKind.ToolFinished("c1", "ok", isError = false)))
+        assertFalse(chat.conversation.liveSteps.single().active)
+
+        // Mid-run check-in remains visible while working, then folds into final brief once turn settles.
+        record(journal.said(command, "Found 3 issues so far, scanning X next."))
+        assertFalse(chat.conversation.messages.last().intermediate, "visible on canvas while still working")
+
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolStarted(
+                    callId = "c2",
+                    name = "tool_execute",
+                    arguments = JsonObject(mapOf("tool_name" to JsonPrimitive("mcp:twitter:ef01:search"))),
+                    activity = "Scanning X",
+                ),
+            ),
+        )
+        record(journal.executed(command, ExecutionEventKind.ToolFinished("c2", "rate limited", isError = true)))
+        record(journal.said(command, "Here is the final brief."))
+        record(journal.ended(command))
+
+        assertTrue(chat.conversation.liveSteps.isEmpty())
+        assertTrue(chat.glance.steps.isEmpty())
+        val midRun = chat.conversation.messages[1]
+        val finalReply = chat.conversation.messages[2]
+        assertTrue(midRun.intermediate, "mid-run check-in folds after final reply settles")
+        assertFalse(finalReply.intermediate)
+        assertEquals(listOf("Found 3 issues so far, scanning X next."), finalReply.notes)
+        assertEquals(listOf("github" to false, "x" to true), finalReply.steps.map { it.service to it.failed })
+
+        // Failed optimistic send rolls back cleanly with zero residue.
+        val doomed = Uuid.random()
+        chat.sendingOptimistic(doomed, "Will fail")
+        assertEquals(4, chat.conversation.messages.size)
+        chat.rollbackOptimistic(doomed)
+        assertEquals(3, chat.conversation.messages.size)
+    }
+
+    @Test
+    fun libraryToolCallsAttachDeduplicatedInlineCardsAndBumpLibraryRevision() {
+        assertEquals(0L, chat.libraryRevision)
+        record(journal.submitted(command, "Update my portfolio board"))
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolStarted(
+                    callId = "lib-1",
+                    name = "library",
+                    arguments = JsonObject(mapOf("action" to JsonPrimitive("upsert"))),
+                ),
+            ),
+        )
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolFinished(
+                    "lib-1",
+                    """{"action":"upsert","slug":"portfolio-snapshot","title":"Portfolio Snapshot","block_count":4}""",
+                    isError = false,
+                ),
+            ),
+        )
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolStarted(
+                    callId = "lib-2",
+                    name = "library",
+                    arguments = JsonObject(mapOf("action" to JsonPrimitive("append"))),
+                ),
+            ),
+        )
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolFinished(
+                    "lib-2",
+                    """{"action":"append","slug":"portfolio-snapshot","title":"Portfolio Snapshot","item_label":"Check gold ETF"}""",
+                    isError = false,
+                ),
+            ),
+        )
+        // Errored and read-only library calls must not emit cards or bump revision.
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolStarted(callId = "lib-err", name = "library", arguments = JsonObject(emptyMap())),
+            ),
+        )
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolFinished("lib-err", """{"action":"upsert","slug":"bad"}""", isError = true),
+            ),
+        )
+        record(journal.said(command, "Updated your board."))
+        record(journal.ended(command))
+
+        assertEquals(2L, chat.libraryRevision)
+        val reply = chat.conversation.messages.last()
+        assertEquals(1, reply.libraryUpdates.size, "same slug edited twice collapses to latest event")
+        assertEquals("portfolio-snapshot", reply.libraryUpdates.single().slug)
+        assertEquals("append", reply.libraryUpdates.single().action)
+        assertEquals("Added Check gold ETF", reply.libraryUpdates.single().detail())
+    }
 }

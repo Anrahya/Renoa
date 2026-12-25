@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,26 +79,54 @@ private val SetupLinkKind.words: String
             SetupLinkKind.Credentials -> "Enter its key on a private Renoa page."
         }
 
-/** The mark of the service at [url] on a tile, or the first letter of [label], what it connects. */
+/**
+ * The mark of the service at [url] on a tile, or the first letter of [label], what it connects.
+ * When [trustedKey] is supplied (e.g. a connected app's own connection/name from the Host),
+ * official brand icons match by that key too; untrusted setup links match by [url] host only.
+ */
 @Composable
-internal fun ServiceLogo(url: String, label: String, size: Dp = 46.dp) {
+internal fun ServiceLogo(url: String, label: String, size: Dp = 46.dp, trustedKey: String? = null) {
+    val brand =
+        resolveBrandByUrl(url)
+            ?: trustedKey?.let { resolveBrand(it, label) }
+    if (brand != null) {
+        BrandTile(brand, size)
+        return
+    }
     val mark = serviceMark(url)
+    val accent = serviceTileTint(trustedKey ?: label)
+    val shape = RoundedRectangle((size.value * 0.24f).coerceIn(5f, 11f).dp)
     Box(
         Modifier
             .size(size)
-            .clip(RoundedRectangle(size * 12 / 46))
-            .background(Palette.bubbleAgent)
+            .clip(shape)
+            .background(accent.copy(alpha = 0.13f))
+            .border(0.75.dp, accent.copy(alpha = 0.26f), shape)
             .clearAndSetSemantics {},
         contentAlignment = Alignment.Center,
     ) {
         if (mark != null) {
-            ServiceGlyph(mark.path, Palette.text, size = size * 26 / 46)
+            ServiceGlyph(mark.path, accent, size = size * 0.56f)
         } else {
             Text(
                 label.firstOrNull()?.uppercase() ?: "?",
-                style = Type.system(size.value * 0.4f, FontWeight.SemiBold),
-                color = Palette.text,
+                style = Type.system(size.value * 0.42f, FontWeight.SemiBold),
+                color = accent,
             )
         }
     }
+}
+
+private val SERVICE_ACCENTS =
+    listOf(
+        Color(0xFF3E6BC8),
+        Color(0xFFC4553F),
+        Color(0xFF1F8A65),
+        Color(0xFF7B5AC4),
+        Color(0xFFC48628),
+    )
+
+private fun serviceTileTint(key: String): Color {
+    val hash = key.lowercase().fold(2166136261u) { acc, ch -> (acc xor ch.code.toUInt()) * 16777619u }
+    return SERVICE_ACCENTS[(hash % SERVICE_ACCENTS.size.toUInt()).toInt()]
 }

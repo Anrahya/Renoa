@@ -2,6 +2,11 @@ package live.renoa.app.agents
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import live.renoa.app.dictation.DictationToken
+import live.renoa.app.library.LibraryDelete
+import live.renoa.app.library.LibraryItem
+import live.renoa.app.library.LibraryPage
+import live.renoa.app.library.LibraryPatch
 import kotlin.uuid.Uuid
 
 /** An agent with everything the edit screen shows. */
@@ -185,4 +190,22 @@ interface AgentRepository {
 
     /** Runs a routine now. A repeat of [operationId] runs it once; a run already under way counts as this one. */
     suspend fun runRoutine(routineId: String, operationId: String)
+
+    /** Increments whenever an agent's live `library` tool call mutates a board over RCP. */
+    val libraryVersion: StateFlow<Long>
+
+    /** Reads one page of Library boards (`GET /v1/host/library` or `/after/{cursor}`). */
+    suspend fun libraryList(cursor: String? = null): LibraryPage
+
+    /** Reads one Library board with all of its structured blocks (`GET /v1/host/library/{slug}`). */
+    suspend fun libraryBoard(slug: String): LibraryItem
+
+    /** Applies an idempotent owner patch (`POST /v1/host/library/{slug}/patch`). */
+    suspend fun patchLibrary(slug: String, patch: LibraryPatch): LibraryItem
+
+    /** Deletes a Library board (`POST /v1/host/library/{slug}/delete`). */
+    suspend fun deleteLibrary(slug: String, delete: LibraryDelete)
+
+    /** Mints a short-lived live dictation session (`POST /v1/host/dictation/token`). */
+    suspend fun dictationToken(): DictationToken
 }

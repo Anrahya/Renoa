@@ -64,9 +64,9 @@ import live.renoa.design.Palette
 import live.renoa.design.Spinner
 import live.renoa.design.Symbol
 import live.renoa.design.Type
-import live.renoa.design.glass
 import live.renoa.design.rememberPress
 import live.renoa.design.semibold
+import live.renoa.design.tonalSurface
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -148,7 +148,7 @@ internal fun SharedFileView(share: Uuid, from: String, linkTo: suspend (Uuid) ->
                     .align(Alignment.CenterStart)
                     .minimumInteractiveComponentSize()
                     .size(44.dp)
-                    .glass(Capsule(), pressed = pressed)
+                    .tonalSurface(Capsule(), pressed = pressed)
                     .clickable(source, null, role = Role.Button, onClick = onClose)
                     .semantics { contentDescription = "Close" },
                 contentAlignment = Alignment.Center,

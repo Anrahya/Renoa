@@ -12,6 +12,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import live.renoa.app.dictation.DictationToken
+import live.renoa.app.library.FakeLibraryStore
+import live.renoa.app.library.LibraryDelete
+import live.renoa.app.library.LibraryItem
+import live.renoa.app.library.LibraryPage
+import live.renoa.app.library.LibraryPatch
+import live.renoa.app.library.demoLibraryBoards
 import live.renoa.rcp.Attachment
 import java.time.ZonedDateTime
 import java.util.UUID
@@ -68,6 +75,7 @@ class FakeAgentRepository(
     feed: Feed = FakeWorld.feed(now().toInstant()),
     private val notes: List<MemoryNote> = FakeWorld.notes(),
     appSeeds: List<AgentApp> = FakeWorld.apps(),
+    librarySeeds: List<LibraryItem> = demoLibraryBoards(),
 ) : AgentRepository {
     private class Room(val conversation: MutableStateFlow<Conversation>, val doing: String) {
         val queue = ArrayDeque<String>()
@@ -88,7 +96,9 @@ class FakeAgentRepository(
         )
     private val abilities = seeds.associate { it.summary.id to it.abilities }.toMutableMap()
     private val rooms =
-        seeds.associate { it.summary.id to Room(MutableStateFlow(Conversation(it.messages)), it.doing) }.toMutableMap()
+        seeds.associate {
+            it.summary.id to Room(MutableStateFlow(Conversation(it.messages, liveSteps = it.summary.glance.steps)), it.doing)
+        }.toMutableMap()
     private val receipts = mutableMapOf<String, Pair<CreateAgent, String>>()
 
     override val agents: StateFlow<List<AgentSummary>> = roster.asStateFlow()
@@ -107,6 +117,25 @@ class FakeAgentRepository(
     private val linkState = MutableStateFlow(Link.Connected)
 
     override val link: StateFlow<Link> = linkState.asStateFlow()
+
+    private val libraryStore = FakeLibraryStore(librarySeeds)
+    private val libraryChanges = MutableStateFlow(0L)
+    override val libraryVersion: StateFlow<Long> = libraryChanges.asStateFlow()
+
+    override suspend fun libraryList(cursor: String?): LibraryPage = libraryStore.list()
+
+    override suspend fun libraryBoard(slug: String): LibraryItem = libraryStore.get(slug)
+
+    override suspend fun patchLibrary(slug: String, patch: LibraryPatch): LibraryItem =
+        libraryStore.patch(slug, patch).also { libraryChanges.update { v -> v + 1L } }
+
+    override suspend fun deleteLibrary(slug: String, delete: LibraryDelete) {
+        libraryStore.delete(slug, delete)
+        libraryChanges.update { v -> v + 1L }
+    }
+
+    override suspend fun dictationToken(): DictationToken =
+        throw RepositoryException(Problem.NotFound, "dictation is not configured in preview")
 
     /** Sets how the app is connected, as a dropped connection or a sign-out elsewhere would. */
     fun setLink(link: Link) {
@@ -261,7 +290,7 @@ class FakeAgentRepository(
                 // Everything is settled here, under the lock: a turn that has not seen its cancellation yet finds it is
                 // no longer the room's turn and changes nothing, and a message sent right after starts a fresh turn.
                 if (summaryLocked(agentId).state == AgentState.Working) endTurnLocked(agentId)
-                room.conversation.update { it.copy(streaming = null) }
+                room.conversation.update { it.copy(streaming = null, liveSteps = emptyList()) }
                 room.turn.also { room.turn = null }
             }
         turn?.cancel()
@@ -397,7 +426,7 @@ class FakeAgentRepository(
         roster.update { list ->
             list.map {
                 when {
-                    it.id == agentId -> it.copy(glance = it.glance.copy(doing = null, with = null))
+                    it.id == agentId -> it.copy(glance = it.glance.copy(doing = null, with = null, steps = emptyList()))
                     it.glance.with == agentId -> it.copy(glance = it.glance.copy(with = null))
                     else -> it
                 }

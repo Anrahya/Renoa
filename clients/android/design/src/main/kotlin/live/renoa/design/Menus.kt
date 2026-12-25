@@ -236,12 +236,12 @@ class ContextDrag(val start: () -> Unit, val move: (Float) -> Unit, val end: () 
     }) { content() }
 }
 
-private val MenuShape = RoundedRectangle(26.dp)
+private val MenuShape = RoundedRectangle(20.dp)
 
-/** The glass panel of rows. A submenu replaces the rows, with its parent as a back row. */
+/** Single-pass elevated panel of rows. A submenu replaces the rows, with its parent as a back row. */
 @Composable private fun MenuPanel(items: List<MenuItem>, close: () -> Unit, reactions: ReactionPick?) {
     var submenu by remember { mutableStateOf<MenuItem?>(null) }
-    Column(Modifier.width(250.dp).glass(MenuShape, GlassStyle.Menu).clip(MenuShape).padding(vertical = 10.dp)) {
+    Column(Modifier.width(248.dp).tonalSurface(MenuShape, fill = Palette.surface, elevation = 14.dp).padding(vertical = 8.dp)) {
         if (reactions != null) ReactionRow(reactions, close)
         AnimatedContent(submenu, transitionSpec = { fadeIn(Motion.fade()) togetherWith fadeOut(Motion.fade()) }, label = "Submenu") { open ->
             Column(Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
@@ -267,7 +267,7 @@ private val MenuShape = RoundedRectangle(26.dp)
 @Composable private fun MenuRow(item: MenuItem, bold: Boolean = false, tap: () -> Unit) {
     val ink = when {
         !item.enabled -> Palette.text.copy(alpha = 0.3f)
-        item.destructive -> Color(0xFFFF3B30)
+        item.destructive -> Palette.danger
         else -> Palette.text
     }
     val (source, pressed) = rememberPress()
@@ -327,7 +327,7 @@ private val MenuShape = RoundedRectangle(26.dp)
             val height = with(density) { maxHeight.toPx() }
             val width = with(density) { maxWidth.toPx() }
             Box(Modifier.fillMaxSize().graphicsLayer { alpha = shown.value }
-                .frost(14.dp, Color.Black.copy(alpha = if (LocalDark.current) 0.3f else 0.14f))
+                .background(Color.Black.copy(alpha = if (LocalDark.current) 0.52f else 0.22f))
                 .clickable(remember { MutableInteractionSource() }, null, onClick = close))
             // The lifted row: a rounded card in place, swelling slightly.
             Box(Modifier.offset { IntOffset(anchor.left.roundToInt(), anchor.top.roundToInt()) }

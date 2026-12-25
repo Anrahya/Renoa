@@ -34,7 +34,6 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.activity.compose)
     debugImplementation(libs.androidx.compose.ui.tooling)
-    // Liquid glass: blur, rim refraction and highlight drawn from a recorded backdrop, and the shapes it clips to.
-    api(libs.backdrop)
+    // Continuous rounded shapes for cards, pills and sheets.
     api(libs.kyant.shapes)
 }

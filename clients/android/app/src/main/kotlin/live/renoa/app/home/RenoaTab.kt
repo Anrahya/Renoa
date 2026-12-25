@@ -9,7 +9,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,28 +22,35 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.kyant.shapes.Capsule
 import live.renoa.app.agents.Routine
 import live.renoa.app.badge.Badge
-import live.renoa.app.badge.hexPath
 import live.renoa.design.CardSection
 import live.renoa.design.DesignSwitch
 import live.renoa.design.Motion
 import live.renoa.design.Palette
 import live.renoa.design.ScreenHeader
-import live.renoa.design.SecondaryButton
 import live.renoa.design.SegmentedChoice
 import live.renoa.design.ThinkingOrb
 import live.renoa.design.ThinkingOrbState
 import live.renoa.design.Type
+import live.renoa.design.medium
+import live.renoa.design.rememberPress
 import live.renoa.design.semibold
+import live.renoa.design.tonalSurface
 import java.time.ZonedDateTime
 
 /** The Renoa tab: header and segmented choice over its pages, [page] showing, each fading in for the last. */
@@ -53,7 +62,7 @@ internal fun RenoaTab(state: HomeUiState, now: ZonedDateTime, page: HomePage, ac
             page,
             HomePage.entries.map { it to it.title },
             act.open,
-            Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp),
+            Modifier.padding(horizontal = 16.dp).padding(bottom = 4.dp),
         )
         AnimatedContent(
             page,
@@ -63,8 +72,8 @@ internal fun RenoaTab(state: HomeUiState, now: ZonedDateTime, page: HomePage, ac
         ) { shown ->
             LazyColumn(
                 Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 16.dp, bottom = bottom),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = bottom),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 item(key = shown.name) {
                     when (shown) {
@@ -87,7 +96,7 @@ internal class RenoaActions(
     val retry: (HomePage) -> Unit,
     val switchRoutine: (String, Boolean) -> Unit,
     val runRoutine: (String) -> Unit,
-    val switchApp: (String, Boolean) -> Unit,
+    val switchApp: (String, String, Boolean) -> Unit,
     val ask: (String) -> Unit,
 )
 
@@ -102,15 +111,43 @@ private fun Routines(state: HomeUiState, now: ZonedDateTime, onSwitch: (String, 
                 DesignSwitch(on, { onSwitch(routine.id, it) }, enabled = routine.id !in state.switching) {
                     RoutineBadge(state, routine, 34.dp)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(routine.name, style = Type.subheadline.semibold, color = Palette.text)
-                        Text(listOfNotNull(state.agent(routine.agentId)?.name, routine.schedule).joinToString(" · "), style = Type.footnote, color = Palette.secondary)
-                        Text(routineStatus(routine.copy(on = on, next = routine.next.takeIf { on }), now), style = Type.footnote, color = Palette.secondary)
+                        Text(routine.name, style = Type.subheadline.semibold, color = Palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            listOfNotNull(state.agent(routine.agentId)?.name, routine.schedule).joinToString(" · "),
+                            style = Type.caption,
+                            color = Palette.secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            routineStatus(routine.copy(on = on, next = routine.next.takeIf { on }), now),
+                            style = Type.caption,
+                            color = Palette.tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     val started = routine.id in state.started
-                    SecondaryButton(if (started) "Started" else "Run now", enabled = !started) { onRun(routine.id) }
+                    CompactRunButton(if (started) "Started" else "Run now", enabled = !started) { onRun(routine.id) }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CompactRunButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    val (source, pressed) = rememberPress()
+    Box(
+        Modifier
+            .minimumInteractiveComponentSize()
+            .tonalSurface(Capsule(), fill = Palette.bubbleUser, border = Palette.border, pressed = pressed)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
+            .clickable(source, null, enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = Type.caption.medium, color = Palette.text, maxLines = 1)
     }
 }
 
@@ -125,10 +162,15 @@ private fun RoutineBadge(state: HomeUiState, routine: Routine, size: Dp) {
 private fun EmptyBadgeOutline(size: Dp) {
     val border = Palette.border
     Canvas(Modifier.size(size)) {
-        val s = this.size.minDimension / 84f
-        withTransform({ translate(this.size.width / 2, this.size.height / 2); scale(s, s, Offset.Zero) }) {
-            drawPath(hexPath(0f, 0f, 36f, 4f), border, style = Stroke(1.5f))
-        }
+        val stroke = 1.5.dp.toPx()
+        val r = this.size.minDimension * 0.24f
+        drawRoundRect(
+            color = border,
+            topLeft = Offset(stroke / 2f, stroke / 2f),
+            size = Size(this.size.width - stroke, this.size.height - stroke),
+            cornerRadius = CornerRadius(r, r),
+            style = Stroke(stroke),
+        )
     }
 }
 

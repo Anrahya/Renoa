@@ -19,13 +19,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -91,14 +89,14 @@ object Renoa {
 }
 
 /**
- * [reducedMotion] and [clock] default to the phone's setting and a clock that follows the display;
- * a test passes a still pair so the screen can settle.
+ * [reducedMotion] defaults to the phone's setting. [clock] stays null in production so frame loops
+ * run only for visible animated elements; a test passes a frozen clock so screenshots settle.
  */
 @Composable
 fun RenoaTheme(
     theme: ThemeName,
     reducedMotion: Boolean = rememberReducedMotion(),
-    clock: State<Float> = rememberMotionClock(running = !reducedMotion),
+    clock: State<Float>? = null,
     content: @Composable () -> Unit,
 ) {
     val colors = theme.colors
@@ -167,16 +165,3 @@ private fun rememberReducedMotion(): Boolean {
 }
 
 private fun animationsOff(resolver: ContentResolver) = Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-
-@Composable
-private fun rememberMotionClock(running: Boolean): State<Float> {
-    val seconds = remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(running) {
-        if (!running) return@LaunchedEffect
-        val start = withFrameNanos { it }
-        while (true) {
-            withFrameNanos { seconds.floatValue = (it - start) / 1_000_000_000f }
-        }
-    }
-    return seconds
-}

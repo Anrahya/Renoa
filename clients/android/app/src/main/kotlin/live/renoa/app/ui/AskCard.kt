@@ -31,6 +31,7 @@ import live.renoa.design.PrimaryButton
 import live.renoa.design.SecondaryButton
 import live.renoa.design.Type
 import live.renoa.design.semibold
+import live.renoa.design.tonalSurface
 
 /**
  * The answers an agent offers on Home, as capsule buttons. The first is the one it expects, so it
@@ -54,14 +55,13 @@ fun AskChoices(choices: List<String>, onAnswer: (String) -> Unit, modifier: Modi
     }
 }
 
-/** A question only the owner can answer, sitting above the composer in Codync's choice-card style. */
+/** A question only the owner can answer, lifted as a crisp Tactile Studio card above the composer. */
 @Composable
 fun AskCard(ask: Ask, onAnswer: (String) -> Unit, modifier: Modifier = Modifier) {
     Column(
         modifier
             .fillMaxWidth()
-            .clip(RoundedRectangle(22.dp))
-            .background(Palette.bubbleAgent)
+            .tonalSurface(shape = RoundedRectangle(20.dp), fill = Palette.surface, border = Palette.border, elevation = 3.dp)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -69,11 +69,15 @@ fun AskCard(ask: Ask, onAnswer: (String) -> Unit, modifier: Modifier = Modifier)
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(Modifier.padding(top = 7.dp).size(7.dp).clip(Capsule()).background(Palette.warning))
+            Box(Modifier.padding(top = 7.dp).size(7.dp).clip(Capsule()).background(Palette.attention))
             Text(ask.question, Modifier.weight(1f), style = Type.subheadline.semibold, color = Palette.text)
         }
         if (ask.choices.isNotEmpty()) {
-            Column(Modifier.fillMaxWidth().clip(RoundedRectangle(14.dp)).background(Palette.background)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .tonalSurface(shape = RoundedRectangle(14.dp), fill = Palette.background, border = Palette.border),
+            ) {
                 ask.choices.forEachIndexed { index, choice ->
                     if (index > 0) Hairline(Modifier.padding(horizontal = 14.dp))
                     Row(

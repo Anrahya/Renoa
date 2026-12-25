@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -54,6 +55,7 @@ data class ChatSnapshot(
     val recorded: Map<String, Int> = emptyMap(),
     val requestIndexes: Map<String, Int> = emptyMap(),
     val pendingSends: List<PendingSendSnapshot> = emptyList(),
+    val pendingTraces: List<PendingTraceSnapshot> = emptyList(),
     val seen: String? = null,
 )
 
@@ -68,6 +70,7 @@ class SavedChats(
     private val dir: File,
     private val owner: String,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val debounceMs: Long = 400L,
 ) {
     @Serializable
     private data class Saved(
@@ -83,8 +86,10 @@ class SavedChats(
     private val lastSavedThrough = HashMap<Uuid, Long>()
     private val queueLock = Any()
     private val dirtyTasks = LinkedHashSet<Uuid>()
+    private val urgentTasks = HashSet<Uuid>()
     private val resetEpochs = HashMap<Uuid, Long>()
     private val nudges = Channel<Unit>(Channel.CONFLATED)
+    private val urgent = Channel<Unit>(Channel.CONFLATED)
 
     /** Reads one cached chat snapshot for [owner], or null if missing, oversized, or invalid. */
     fun load(taskId: Uuid): ChatSnapshot? {
@@ -129,6 +134,7 @@ class SavedChats(
     suspend fun forgetTask(taskId: Uuid) {
         synchronized(queueLock) {
             dirtyTasks.remove(taskId)
+            urgentTasks.remove(taskId)
             resetEpochs[taskId] = (resetEpochs[taskId] ?: 0L) + 1L
         }
         changed {
@@ -141,7 +147,10 @@ class SavedChats(
 
     /** Drops every cached chat snapshot, as on sign-out, and blocks any later saves from resurrecting files. */
     suspend fun forget() {
-        synchronized(queueLock) { dirtyTasks.clear() }
+        synchronized(queueLock) {
+            dirtyTasks.clear()
+            urgentTasks.clear()
+        }
         changed {
             forgotten = true
             lastSavedThrough.clear()
@@ -162,15 +171,28 @@ class SavedChats(
         if (restore(cached)) state.advanceCursor(taskId, cached.through)
     }
 
-    /** Marks [taskId] dirty for the single serialized [keep] writer loop. */
+    /** Marks [taskId] dirty for coalesced background persistence so bursts avoid repeated fsyncs. */
     internal fun enqueue(taskId: Uuid) {
         synchronized(queueLock) { dirtyTasks += taskId }
         nudges.trySend(Unit)
     }
 
-    /** Drains dirty task notifications sequentially so saves never race or reorder. */
+    /** Marks [taskId] dirty and wakes the writer immediately (used on terminal events and read marks). */
+    internal fun flush(taskId: Uuid) {
+        synchronized(queueLock) {
+            dirtyTasks += taskId
+            urgentTasks += taskId
+        }
+        urgent.trySend(Unit)
+        nudges.trySend(Unit)
+    }
+
+    /** Drains dirty task notifications sequentially, coalescing mid-turn bursts while flushing urgent writes at once. */
     internal suspend fun keep(snapshotOf: (Uuid) -> ChatSnapshot?) {
         for (signal in nudges) {
+            if (debounceMs > 0L && synchronized(queueLock) { urgentTasks.isEmpty() }) {
+                withTimeoutOrNull(debounceMs) { urgent.receive() }
+            }
             while (true) {
                 val next =
                     synchronized(queueLock) {
@@ -180,6 +202,7 @@ class SavedChats(
                         } else {
                             val id = iter.next()
                             iter.remove()
+                            urgentTasks.remove(id)
                             id to (resetEpochs[id] ?: 0L)
                         }
                     } ?: break

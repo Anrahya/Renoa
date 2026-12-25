@@ -121,6 +121,7 @@ class ThemeTest {
     fun theWindowAndTheIconStandOnATokenToo() {
         assertEquals(ThemeName.Paper.colors.background, resourceColour("values", "window_background"))
         assertEquals(ThemeName.Graphite.colors.background, resourceColour("values-night", "window_background"))
-        assertEquals(ThemeName.Paper.colors.partModel, resourceColour("values", "ic_launcher_background"))
+        assertTrue(File("src/main/res/drawable/ic_launcher_background.xml").isFile, "adaptive launcher backdrop drawable exists")
+        assertTrue(File("src/main/res/drawable/ic_launcher_foreground.xml").isFile, "adaptive launcher foreground drawable exists")
     }
 }

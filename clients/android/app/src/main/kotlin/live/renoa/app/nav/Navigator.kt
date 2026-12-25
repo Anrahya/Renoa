@@ -17,6 +17,8 @@ sealed interface Route {
 
     data class Chat(val agentId: String) : Route
 
+    data class LibraryBoard(val slug: String) : Route
+
     data class Edit(val agentId: String) : Route
 
     data object Create : Route
@@ -31,6 +33,7 @@ sealed interface Route {
             SignUp -> "signup"
             Home -> "home"
             is Chat -> "chat/$agentId"
+            is LibraryBoard -> "library/$slug"
             is Edit -> "edit/$agentId"
             Create -> "create"
         }
@@ -43,6 +46,7 @@ sealed interface Route {
                 text == "home" -> Home
                 text == "create" -> Create
                 text.startsWith("chat/") -> Chat(text.removePrefix("chat/"))
+                text.startsWith("library/") -> LibraryBoard(text.removePrefix("library/"))
                 text.startsWith("edit/") -> Edit(text.removePrefix("edit/"))
                 else -> throw IllegalArgumentException("not a route: \"$text\"")
             }
