@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 LoadCredential=ops-token:/etc/renoa/ops-token
-UMask=0077
+UMask=0022
 ExecStart=/usr/bin/python3 /usr/local/sbin/renoa-ops --host 127.0.0.1 --port 7845
 Restart=on-failure
 RestartSec=2s

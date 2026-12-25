@@ -229,10 +229,17 @@ class RenoaOpsTest(unittest.TestCase):
 
         unit_text = (SCRIPT.parent / "renoa-ops.service").read_text(encoding="utf-8")
         rw_paths: list[Path] = []
+        umask: str | None = None
         for line in unit_text.splitlines():
             stripped = line.strip()
             if stripped.startswith("ReadWritePaths="):
                 rw_paths.extend(Path(p.lstrip("-")) for p in stripped.split("=", 1)[1].split())
+            elif stripped.startswith("UMask="):
+                umask = stripped.split("=", 1)[1].strip()
+
+        # renoa-deploy extracts /opt/renoa/releases/<tag> as root for user renoa
+        # to execute, so UMask=0077 would make release dirs 0700 and lock renoa out.
+        self.assertEqual(umask, "0022", "renoa-ops.service must use UMask=0022 for extracted releases")
 
         def covered(target: Path) -> bool:
             return any(target == rw or rw in target.parents for rw in rw_paths)
