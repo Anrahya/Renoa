@@ -5,13 +5,16 @@ description: Deploy releases, check live service health, read journalctl logs, r
 
 # Renoa VPS Ops Bridge (`https://ops.renoa.live`)
 
-Use this skill from Antigravity Remote Agent cloud sessions (or anywhere HTTPS access to `ops.renoa.live` is configured via Antigravity **Network Secrets**).
+Use this skill from Antigravity Remote Agent cloud sessions where the `ops.renoa.live` **Network Secret** is configured.
 
 ## How auth works
 
-Do **not** pass an `Authorization` header manually and never print or look for the token. Antigravity's outbound Network Secrets proxy automatically injects `Authorization: Bearer <token>` on HTTPS requests to `ops.renoa.live`.
+Antigravity Network Secrets exposes a **fake placeholder** in `$RENOA_OPS_TOKEN` inside the cloud environment. Pass `-H "Authorization: Bearer $RENOA_OPS_TOKEN"` on requests to `https://ops.renoa.live` — Google's outbound proxy swaps in the real secret on the wire only for `ops.renoa.live`. Never print `$RENOA_OPS_TOKEN` or send it to any other host.
 
-If a request returns `401 Unauthorized`, tell the user to check the **Network Secret** for `ops.renoa.live` (Bearer token matching `/etc/renoa/ops-token` on the VPS) under **Project Settings → Environment → Network secrets**.
+If a request returns `401 Unauthorized` (or `$RENOA_OPS_TOKEN` is unset), tell the user to check the **Network Secret** under **Project Settings → Environment → Network secrets**:
+- Allowed hosts: `ops.renoa.live`
+- Auth format: `Bearer`
+- Placeholder env var: `RENOA_OPS_TOKEN`
 
 ## Endpoints
 
@@ -20,7 +23,8 @@ Base URL: `https://ops.renoa.live` (override with `$RENOA_OPS_URL` only if expli
 ### 1. Check live VPS status (release, systemd units, Host agents, browse, disk/load)
 
 ```bash
-curl -fsS https://ops.renoa.live/v1/status
+curl -fsS -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
+  https://ops.renoa.live/v1/status
 ```
 
 ### 2. Deploy a published GitHub release tag (`vX.Y.Z`)
@@ -29,18 +33,22 @@ Always wait for `.github/workflows/release.yml` to finish publishing the GitHub 
 
 ```bash
 # Start deploy (returns 202 Accepted immediately with job_id; idempotent for same tag)
-job_id=$(curl -fsS -X POST https://ops.renoa.live/v1/deploy \
+job_id=$(curl -fsS -X POST \
+  -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"tag":"v0.55.0"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["job_id"])')
+  -d '{"tag":"v0.55.0"}' \
+  https://ops.renoa.live/v1/deploy | python3 -c 'import json,sys; print(json.load(sys.stdin)["job_id"])')
 
 # Poll job until completion (avoids Cloudflare 100s timeout during turn drain)
-curl -fsS "https://ops.renoa.live/v1/deploy/$job_id"
+curl -fsS -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
+  "https://ops.renoa.live/v1/deploy/$job_id"
 ```
 
 Check the latest deploy job at any time with:
 
 ```bash
-curl -fsS https://ops.renoa.live/v1/deploy
+curl -fsS -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
+  https://ops.renoa.live/v1/deploy
 ```
 
 ### 3. Read service logs (`journalctl`)
@@ -49,7 +57,8 @@ Allowed units: `renoa-coordinator`, `renoa-registry`, `renoa-node`, `renoa-disco
 `lines`: `1..500` (default `100`). Optional `since`: e.g. `15m`, `2h`, `1d`.
 
 ```bash
-curl -fsS 'https://ops.renoa.live/v1/logs?unit=renoa-node&lines=100&since=30m'
+curl -fsS -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
+  'https://ops.renoa.live/v1/logs?unit=renoa-node&lines=100&since=30m'
 ```
 
 ### 4. Restart an allowlisted Renoa service
@@ -57,17 +66,21 @@ curl -fsS 'https://ops.renoa.live/v1/logs?unit=renoa-node&lines=100&since=30m'
 Restartable units: `renoa-coordinator`, `renoa-registry`, `renoa-node`, `renoa-discord`, `renoa-cli-node` (`renoa-cloudflared` and `renoa-ops` are intentionally refused so a remote agent cannot lock itself out).
 
 ```bash
-curl -fsS -X POST https://ops.renoa.live/v1/restart \
+curl -fsS -X POST \
+  -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"unit":"renoa-node"}'
+  -d '{"unit":"renoa-node"}' \
+  https://ops.renoa.live/v1/restart
 ```
 
 ### 5. Trigger immediate `renoa.browse` binary update
 
 ```bash
-curl -fsS -X POST https://ops.renoa.live/v1/browse/update \
+curl -fsS -X POST \
+  -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{}'
+  -d '{}' \
+  https://ops.renoa.live/v1/browse/update
 ```
 
 ## Monty Code Mode tests in cloud sessions

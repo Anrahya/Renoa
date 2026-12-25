@@ -1302,7 +1302,9 @@ curl -fsS http://127.0.0.1:7845/healthz
 
 Then publish `ops.renoa.live` -> `http://127.0.0.1:7845` in the existing
 Cloudflare Tunnel (`renoa-cloudflared.service`), and add the token as an
-Antigravity Remote Agents **Network Secret** (Bearer token scoped strictly to
-`ops.renoa.live`) so the secret is injected by the outbound proxy and never
-exposed inside the cloud container. Repository setup lives in
-`.agents/environment.json`, `.agents/setup.sh`, and `.agents/skills/vps-ops/SKILL.md`.
+Antigravity Remote Agents **Network Secret** (Allowed hosts: `ops.renoa.live`,
+Auth format: `Bearer`, Placeholder env var: `RENOA_OPS_TOKEN`) so the outbound
+proxy swaps the placeholder for the real secret only on requests to
+`ops.renoa.live` without exposing it inside the cloud container. Repository
+setup lives in `.agents/environment.json`, `.agents/setup.sh`, and
+`.agents/skills/vps-ops/SKILL.md`.
