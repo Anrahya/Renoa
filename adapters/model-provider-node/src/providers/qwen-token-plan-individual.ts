@@ -1,6 +1,6 @@
 /**
  * Qwen Token Plan Individual's international gateway, as Pi
- * `packages/ai/src/providers/qwen-token-plan-individual.ts` (v1.8.0) configures
+ * `packages/ai/src/providers/qwen-token-plan-individual.ts` (v1.11.0) configures
  * it.
  */
 export const QWEN_TOKEN_PLAN_INDIVIDUAL_BASE_URL =
