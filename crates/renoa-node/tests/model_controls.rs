@@ -534,70 +534,74 @@ async fn describe_failure_for_target_reasoning_leaves_no_partial_model_switch() 
 
 #[tokio::test]
 async fn queued_session_control_never_steers_and_honors_cancellation() {
-    timeout(Duration::from_secs(20), async {
-        let mut system = TestSystem::start().await;
-        let fixture = MultiProviderFixture::install(&mut system).await;
-        let node = start_node(&system, system.enroll_node().await, &fixture);
-        let mut surface = system.connect_surface().await;
-        attach(&mut surface, system.task_id).await;
+    timeout(
+        Duration::from_secs(20),
+        Box::pin(async {
+            let mut system = TestSystem::start().await;
+            let fixture = MultiProviderFixture::install(&mut system).await;
+            let node = start_node(&system, system.enroll_node().await, &fixture);
+            let mut surface = system.connect_surface().await;
+            attach(&mut surface, system.task_id).await;
 
-        let held_command = CommandId::new();
-        submit_when_node_is_online(&mut surface, system.task_id, held_command, "Hold turn.").await;
-        wait_for_path(&fixture.hold_started()).await;
+            let held_command = CommandId::new();
+            submit_when_node_is_online(&mut surface, system.task_id, held_command, "Hold turn.")
+                .await;
+            wait_for_path(&fixture.hold_started()).await;
 
-        // Queue /sonnet-medium with steer: true behind the held turn from an
-        // unattached socket so CommandAccepted never interleaves with the
-        // attached event stream, then stop it before releasing the held turn.
-        let mut submitter = system.connect_surface().await;
-        let cancelled_control = CommandId::new();
-        submit_input_when_node_is_online(
-            &mut submitter,
-            system.task_id,
-            cancelled_control,
-            CommandInput::Text {
-                text: "/sonnet-medium".to_owned(),
-                context: None,
-                author: Author::Principal,
-                quiet: false,
-                steer: true,
-                attachments: Vec::new(),
-            },
-        )
-        .await;
-        let _ = stop_command(&system, system.task_id, cancelled_control).await;
-        fixture.release_hold();
+            // Queue /sonnet-medium with steer: true behind the held turn from an
+            // unattached socket so CommandAccepted never interleaves with the
+            // attached event stream, then stop it before releasing the held turn.
+            let mut submitter = system.connect_surface().await;
+            let cancelled_control = CommandId::new();
+            submit_input_when_node_is_online(
+                &mut submitter,
+                system.task_id,
+                cancelled_control,
+                CommandInput::Text {
+                    text: "/sonnet-medium".to_owned(),
+                    context: None,
+                    author: Author::Principal,
+                    quiet: false,
+                    steer: true,
+                    attachments: Vec::new(),
+                },
+            )
+            .await;
+            let _ = stop_command(&system, system.task_id, cancelled_control).await;
+            fixture.release_hold();
 
-        let first = collect_through_terminal(&mut surface).await;
-        let second = collect_through_terminal(&mut surface).await;
-        let all: Vec<TaskEvent> = first.into_iter().chain(second).collect();
-        assert_eq!(
-            assistant_reply(&recorded(&all, held_command)),
-            "running:xai/fixture-model@high:Hold turn."
-        );
-        let cancelled_events = recorded(&all, cancelled_control);
-        assert!(
-            matches!(
-                cancelled_events.as_slice(),
-                [
-                    ExecutionEventKind::ExecutionStarted,
-                    ExecutionEventKind::ExecutionTerminated {
-                        terminal: ExecutionTerminal::Cancelled { .. },
-                    },
-                ]
-            ),
-            "expected cancelled terminal event, got {cancelled_events:?}"
-        );
+            let first = collect_through_terminal(&mut surface).await;
+            let second = collect_through_terminal(&mut surface).await;
+            let all: Vec<TaskEvent> = first.into_iter().chain(second).collect();
+            assert_eq!(
+                assistant_reply(&recorded(&all, held_command)),
+                "running:xai/fixture-model@high:Hold turn."
+            );
+            let cancelled_events = recorded(&all, cancelled_control);
+            assert!(
+                matches!(
+                    cancelled_events.as_slice(),
+                    [
+                        ExecutionEventKind::ExecutionStarted,
+                        ExecutionEventKind::ExecutionTerminated {
+                            terminal: ExecutionTerminal::Cancelled { .. },
+                        },
+                    ]
+                ),
+                "expected cancelled terminal event, got {cancelled_events:?}"
+            );
 
-        let (after, _) = say(&mut surface, system.task_id, "Still xai.").await;
-        assert_eq!(
-            assistant_reply(&after),
-            "running:xai/fixture-model@high:Still xai.",
-            "a cancelled /sonnet-medium must not mutate the session"
-        );
+            let (after, _) = say(&mut surface, system.task_id, "Still xai.").await;
+            assert_eq!(
+                assistant_reply(&after),
+                "running:xai/fixture-model@high:Still xai.",
+                "a cancelled /sonnet-medium must not mutate the session"
+            );
 
-        node.stop().await;
-        system.stop().await;
-    })
+            node.stop().await;
+            system.stop().await;
+        }),
+    )
     .await
     .expect("queued cancellation test timed out");
 }
