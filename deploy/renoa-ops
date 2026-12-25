@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Loopback-only authenticated HTTP ops bridge for a Renoa Host.
+
+    renoa-ops [--host 127.0.0.1] [--port 7845] [--token-file /etc/renoa/ops-token]
+
+Designed to sit behind Cloudflare Tunnel (ops.renoa.live -> 127.0.0.1:7845) and
+receive Bearer tokens injected by Antigravity Remote Agents Network Secrets.
+Exposes only strictly allowlisted Renoa operations — never arbitrary shell.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+MIN_TOKEN_LEN = 32
+MAX_BODY_BYTES = 8 * 1024
+MAX_OUTPUT_BYTES = 64 * 1024
+MAX_LOG_BYTES = 256 * 1024
+MAX_LOG_LINES = 500
+MAX_JOBS = 20
+DEPLOY_TIMEOUT_SECONDS = 720
+COMMAND_TIMEOUT_SECONDS = 30
+
+TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$")
+SINCE_RE = re.compile(r"^[1-9][0-9]{0,3}[smhd]$")
+
+LOG_UNITS = (
+    "renoa-coordinator.service",
+    "renoa-registry.service",
+    "renoa-node.service",
+    "renoa-discord.service",
+    "renoa-cloudflared.service",
+    "renoa-cli-node.service",
+    "renoa-ops.service",
+)
+RESTART_UNITS = (
+    "renoa-coordinator.service",
+    "renoa-registry.service",
+    "renoa-node.service",
+    "renoa-discord.service",
+    "renoa-cli-node.service",
+)
+
+BROWSE_HOME = "/home/renoa/.renoa/plugin-data/renoa.browse/browse"
+BROWSE_BIN = f"{BROWSE_HOME}/bin/browse"
+RENOA_HOME = "/home/renoa/.renoa"
+RENOA_HOST_BIN = "/opt/renoa/current/bin/renoa-host"
+RENOA_DEPLOY_BIN = "/usr/local/sbin/renoa-deploy"
+OPT_RENOA = Path("/opt/renoa")
+
+
+class OpsError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def clip_text(text: str, limit: int = MAX_OUTPUT_BYTES) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= limit:
+        return text
+    prefix = "... (truncated)\n"
+    kept = encoded[-(limit - len(prefix)) :].decode("utf-8", errors="ignore")
+    return prefix + kept
+
+
+def normalize_unit(raw: Any, allowed: tuple[str, ...]) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise OpsError(HTTPStatus.BAD_REQUEST, "unit must be a non-empty string")
+    unit = raw if raw.endswith(".service") else f"{raw}.service"
+    if unit not in allowed:
+        raise OpsError(HTTPStatus.BAD_REQUEST, f"unit '{raw}' is not allowed")
+    return unit
+
+
+def validate_tag(raw: Any) -> str:
+    if not isinstance(raw, str) or len(raw) > 64 or not TAG_RE.fullmatch(raw):
+        raise OpsError(HTTPStatus.BAD_REQUEST, "tag must match vMAJOR.MINOR.PATCH[-prerelease]")
+    return raw
+
+
+def load_token(path: Path) -> str:
+    if not path.is_file():
+        raise RuntimeError(f"ops token file not found: {path}")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        raise RuntimeError(f"ops token file {path} must not be group/world readable (mode {oct(mode)})")
+    token = path.read_text(encoding="utf-8").strip("\r\n")
+    if len(token) < MIN_TOKEN_LEN or any(ch.isspace() or ord(ch) < 32 for ch in token):
+        raise RuntimeError(f"ops token must be at least {MIN_TOKEN_LEN} non-whitespace printable characters")
+    return token
+
+
+class OpsHost:
+    """Every host interaction; unit tests replace this boundary."""
+
+    def __init__(self, opt_renoa: Path = OPT_RENOA):
+        self.opt_renoa = opt_renoa
+
+    def run(self, argv: list[str], *, timeout: int = COMMAND_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=timeout, check=False)
+        except FileNotFoundError as error:
+            return subprocess.CompletedProcess(argv, 127, "", str(error))
+        except subprocess.TimeoutExpired as error:
+            out = error.stdout.decode("utf-8", "replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
+            err = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
+            return subprocess.CompletedProcess(argv, 124, out, f"{err}\ncommand timed out after {timeout}s".strip())
+
+    def deploy_info(self) -> dict[str, Any]:
+        manifest_path = self.opt_renoa / "current-release.json"
+        manifest = None
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                manifest = {"error": str(error)}
+        links = {n: (self.opt_renoa / n).resolve().name if (self.opt_renoa / n).exists() else None for n in ("current", "previous")}
+        return {"manifest": manifest, "links": links}
+
+    def system_info(self) -> dict[str, Any]:
+        usage = shutil.disk_usage("/")
+        info: dict[str, Any] = {
+            "disk_root": {"total_gib": round(usage.total / (1024**3), 2), "free_gib": round(usage.free / (1024**3), 2)}
+        }
+        try:
+            info["load_avg"] = [round(x, 2) for x in os.getloadavg()]
+        except OSError:
+            pass
+        return info
+
+
+class OpsState:
+    def __init__(self, host: OpsHost, token: str):
+        self.host = host
+        self.token_bytes = token.encode("utf-8")
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._job_order: deque[str] = deque()
+        self._active_deploy_id: str | None = None
+        self._active_restart = False
+
+    def authorized(self, header: str | None) -> bool:
+        if not header or not header.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(header[7:].encode("utf-8", errors="ignore"), self.token_bytes)
+
+    def _active_deploy_unlocked(self) -> dict[str, Any] | None:
+        if self._active_deploy_id is None:
+            return None
+        job = self._jobs.get(self._active_deploy_id)
+        if job and job["status"] == "running":
+            return dict(job)
+        self._active_deploy_id = None
+        return None
+
+    def start_deploy(self, tag: str) -> dict[str, Any]:
+        with self._lock:
+            if self._active_restart:
+                raise OpsError(HTTPStatus.CONFLICT, "a service restart is currently in progress")
+            active = self._active_deploy_unlocked()
+            if active is not None:
+                if active["tag"] == tag:
+                    return active
+                raise OpsError(HTTPStatus.CONFLICT, f"deploy {active['job_id']} for {active['tag']} is already running")
+            job_id = f"dep-{int(time.time())}-{secrets.token_hex(4)}"
+            job: dict[str, Any] = {
+                "job_id": job_id,
+                "tag": tag,
+                "status": "running",
+                "started_at": utc_now(),
+                "finished_at": None,
+                "exit_code": None,
+                "stdout": "",
+                "stderr": "",
+            }
+            self._jobs[job_id] = job
+            self._job_order.append(job_id)
+            while len(self._job_order) > MAX_JOBS:
+                oldest = self._job_order.popleft()
+                if oldest != job_id:
+                    self._jobs.pop(oldest, None)
+            self._active_deploy_id = job_id
+            snapshot = dict(job)
+        threading.Thread(target=self._run_deploy, args=(job_id, tag), daemon=True).start()
+        return snapshot
+
+    def _run_deploy(self, job_id: str, tag: str) -> None:
+        result = self.host.run([RENOA_DEPLOY_BIN, "install", tag], timeout=DEPLOY_TIMEOUT_SECONDS)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job["exit_code"] = result.returncode
+                job["status"] = "succeeded" if result.returncode == 0 else "failed"
+                job["finished_at"] = utc_now()
+                job["stdout"] = clip_text(result.stdout)
+                job["stderr"] = clip_text(result.stderr)
+            if self._active_deploy_id == job_id:
+                self._active_deploy_id = None
+
+    def get_deploy(self, job_id: str | None) -> dict[str, Any]:
+        with self._lock:
+            if job_id is None:
+                latest_id = self._job_order[-1] if self._job_order else None
+                return {
+                    "active": self._active_deploy_unlocked() is not None,
+                    "job": dict(self._jobs[latest_id]) if latest_id and latest_id in self._jobs else None,
+                }
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise OpsError(HTTPStatus.NOT_FOUND, f"unknown deploy job '{job_id}'")
+            return dict(job)
+
+    def _browse_cmd(self, subcommand: str, timeout: int) -> subprocess.CompletedProcess[str]:
+        return self.host.run(
+            [
+                "sudo", "-u", "renoa", "-H", "env",
+                f"OPENCODE_BROWSER_HOME={BROWSE_HOME}",
+                "OPENCODE_BROWSER_AUTO_UPDATE=on",
+                BROWSE_BIN, subcommand,
+            ],
+            timeout=timeout,
+        )
+
+    def status(self) -> dict[str, Any]:
+        services = {
+            u: (r.stdout.strip() or r.stderr.strip() or "unknown")
+            for u in LOG_UNITS
+            for r in (self.host.run(["systemctl", "is-active", u], timeout=10),)
+        }
+        host_res = self.host.run(["sudo", "-u", "renoa", "-H", RENOA_HOST_BIN, "inspect", RENOA_HOME], timeout=15)
+        host_summary: dict[str, Any]
+        if host_res.returncode == 0:
+            try:
+                parsed = json.loads(host_res.stdout)
+                sessions = parsed.get("sessions", [])
+                host_summary = {
+                    "ok": True,
+                    "host_id": parsed.get("host_id"),
+                    "agents": [{"id": a.get("id"), "name": a.get("name"), "preset_id": a.get("preset_id")} for a in parsed.get("agents", [])],
+                    "session_count": len(sessions),
+                    "active_operations": sum(1 for s in sessions if s.get("active_operation") is not None),
+                }
+            except json.JSONDecodeError as error:
+                host_summary = {"ok": False, "error": f"invalid inspect json: {error}"}
+        else:
+            host_summary = {"ok": False, "exit_code": host_res.returncode, "stderr": clip_text(host_res.stderr, 2048)}
+
+        browse_res = self._browse_cmd("status", timeout=15)
+        with self._lock:
+            active_deploy = self._active_deploy_unlocked()
+        return {
+            "checked_at": utc_now(),
+            "deploy": self.host.deploy_info(),
+            "active_deploy": active_deploy,
+            "services": services,
+            "host": host_summary,
+            "browse": {"ok": browse_res.returncode == 0, "output": clip_text(browse_res.stdout or browse_res.stderr, 4096).strip()},
+            "system": self.host.system_info(),
+        }
+
+    def logs(self, unit_raw: str, lines: int, since: str | None) -> dict[str, Any]:
+        unit = normalize_unit(unit_raw, LOG_UNITS)
+        if lines < 1 or lines > MAX_LOG_LINES:
+            raise OpsError(HTTPStatus.BAD_REQUEST, f"lines must be between 1 and {MAX_LOG_LINES}")
+        argv = ["journalctl", "-u", unit, "-n", str(lines), "--no-pager"]
+        if since is not None:
+            if not SINCE_RE.fullmatch(since):
+                raise OpsError(HTTPStatus.BAD_REQUEST, "since must match <number><s|m|h|d>, e.g. 15m or 2h")
+            argv.append(f"--since=-{since}")
+        res = self.host.run(argv, timeout=15)
+        return {"unit": unit, "lines": lines, "since": since, "exit_code": res.returncode, "output": clip_text(res.stdout, MAX_LOG_BYTES), "stderr": clip_text(res.stderr, 4096)}
+
+    def restart(self, unit_raw: Any) -> dict[str, Any]:
+        unit = normalize_unit(unit_raw, RESTART_UNITS)
+        with self._lock:
+            if self._active_deploy_unlocked() is not None or self._active_restart:
+                raise OpsError(HTTPStatus.CONFLICT, "another deploy or restart is in progress")
+            self._active_restart = True
+        try:
+            res = self.host.run(["systemctl", "restart", unit], timeout=60)
+            state_res = self.host.run(["systemctl", "is-active", unit], timeout=10)
+            return {"unit": unit, "exit_code": res.returncode, "active": state_res.stdout.strip() or "unknown", "stderr": clip_text(res.stderr, 4096)}
+        finally:
+            with self._lock:
+                self._active_restart = False
+
+    def browse_update(self) -> dict[str, Any]:
+        res = self._browse_cmd("update", timeout=60)
+        return {"exit_code": res.returncode, "stdout": clip_text(res.stdout, 8192), "stderr": clip_text(res.stderr, 8192)}
+
+
+def make_handler(state: OpsState) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[renoa-ops] {utc_now()} {self.command} {self.path} - {fmt % args}\n")
+
+        def _send_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            body = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            self.close_connection = True
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _require_auth(self) -> bool:
+            if state.authorized(self.headers.get("Authorization")):
+                return True
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"})
+            return False
+
+        def _read_json_object(self, allowed_keys: frozenset[str], *, allow_empty: bool = False) -> dict[str, Any]:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                if allow_empty:
+                    return {}
+                raise OpsError(HTTPStatus.BAD_REQUEST, "Content-Length header is required")
+            try:
+                length = int(raw_len)
+            except ValueError as error:
+                raise OpsError(HTTPStatus.BAD_REQUEST, "invalid Content-Length") from error
+            if length < 0:
+                raise OpsError(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
+            if length > MAX_BODY_BYTES:
+                raise OpsError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body exceeds {MAX_BODY_BYTES} bytes")
+            if length == 0:
+                if allow_empty:
+                    return {}
+                raise OpsError(HTTPStatus.BAD_REQUEST, "request body must be a JSON object")
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                raise OpsError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json")
+            try:
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise OpsError(HTTPStatus.BAD_REQUEST, f"invalid JSON body: {error}") from error
+            if not isinstance(data, dict):
+                raise OpsError(HTTPStatus.BAD_REQUEST, "request body must be a JSON object")
+            extra = set(data.keys()) - allowed_keys
+            if extra:
+                raise OpsError(HTTPStatus.BAD_REQUEST, f"unknown fields: {', '.join(sorted(extra))}")
+            return data
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/healthz":
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            if not self._require_auth():
+                return
+            try:
+                if parsed.path == "/v1/status":
+                    self._send_json(HTTPStatus.OK, state.status())
+                elif parsed.path == "/v1/deploy":
+                    self._send_json(HTTPStatus.OK, state.get_deploy(None))
+                elif parsed.path.startswith("/v1/deploy/"):
+                    job_id = parsed.path[len("/v1/deploy/") :]
+                    if not job_id or "/" in job_id:
+                        raise OpsError(HTTPStatus.BAD_REQUEST, "invalid deploy job_id")
+                    self._send_json(HTTPStatus.OK, state.get_deploy(job_id))
+                elif parsed.path == "/v1/logs":
+                    query = parse_qs(parsed.query, strict_parsing=False)
+                    unit = (query.get("unit") or [""])[0]
+                    try:
+                        lines = int((query.get("lines") or ["100"])[0])
+                    except ValueError as error:
+                        raise OpsError(HTTPStatus.BAD_REQUEST, "lines must be an integer") from error
+                    since = (query.get("since") or [None])[0]
+                    self._send_json(HTTPStatus.OK, state.logs(unit, lines, since))
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            except OpsError as error:
+                self._send_json(error.status, {"error": error.message})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if not self._require_auth():
+                return
+            try:
+                if parsed.path == "/v1/deploy":
+                    body = self._read_json_object(frozenset({"tag"}))
+                    self._send_json(HTTPStatus.ACCEPTED, state.start_deploy(validate_tag(body.get("tag"))))
+                elif parsed.path == "/v1/restart":
+                    body = self._read_json_object(frozenset({"unit"}))
+                    result = state.restart(body.get("unit"))
+                    self._send_json(HTTPStatus.OK if result["exit_code"] == 0 else HTTPStatus.BAD_GATEWAY, result)
+                elif parsed.path == "/v1/browse/update":
+                    self._read_json_object(frozenset(), allow_empty=True)
+                    result = state.browse_update()
+                    self._send_json(HTTPStatus.OK if result["exit_code"] == 0 else HTTPStatus.BAD_GATEWAY, result)
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            except OpsError as error:
+                self._send_json(error.status, {"error": error.message})
+
+    return Handler
+
+
+def build_server(host_addr: str, port: int, state: OpsState) -> ThreadingHTTPServer:
+    if host_addr not in LOOPBACK_HOSTS:
+        raise ValueError(f"renoa-ops refuses non-loopback bind address '{host_addr}'")
+    server = ThreadingHTTPServer((host_addr, port), make_handler(state))
+    server.daemon_threads = True
+    return server
+
+
+def resolve_token_path(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit)
+    if env_file := os.environ.get("RENOA_OPS_TOKEN_FILE"):
+        return Path(env_file)
+    if cred_dir := os.environ.get("CREDENTIALS_DIRECTORY"):
+        return Path(cred_dir) / "ops-token"
+    return Path("/etc/renoa/ops-token")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="renoa-ops", description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1", help="loopback bind address (127.0.0.1 or ::1)")
+    parser.add_argument("--port", type=int, default=7845, help="TCP port (default: 7845)")
+    parser.add_argument("--token-file", default=None, help="path to 0600 bearer token file")
+    args = parser.parse_args(argv)
+
+    token = load_token(resolve_token_path(args.token_file))
+    server = build_server(args.host, args.port, OpsState(OpsHost(), token))
+
+    def _shutdown(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    sys.stderr.write(f"[renoa-ops] listening on http://{args.host}:{args.port}\n")
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

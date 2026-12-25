@@ -1278,3 +1278,31 @@ Host sync. The existing laptop Host then published eight immutable package
 revisions; a fresh second Host pulled all eight over the tailnet and durably
 advanced to revision `8`. The hardened systemd unit scored `1.3 OK` under
 `systemd-analyze security` on that host.
+
+## Loopback ops bridge for cloud sessions (`renoa-ops`)
+
+`deploy/renoa-ops` exposes a strictly allowlisted loopback HTTP API on
+`127.0.0.1:7845` for deploying published releases (`POST /v1/deploy` + async
+status polling), checking service/Host/browse health (`GET /v1/status`),
+reading `journalctl` logs (`GET /v1/logs`), restarting allowlisted Renoa units
+(`POST /v1/restart`), and triggering `browse update` (`POST /v1/browse/update`).
+It never executes arbitrary shell commands and refuses non-loopback bind
+addresses.
+
+Install it on the VPS:
+
+```sh
+sudo install -D -o root -g root -m 0755 deploy/renoa-ops /usr/local/sbin/renoa-ops
+sudo install -D -o root -g root -m 0644 deploy/renoa-ops.service /etc/systemd/system/renoa-ops.service
+sudo sh -c 'umask 077 && openssl rand -hex 32 > /etc/renoa/ops-token'
+sudo systemctl daemon-reload
+sudo systemctl enable --now renoa-ops.service
+curl -fsS http://127.0.0.1:7845/healthz
+```
+
+Then publish `ops.renoa.live` -> `http://127.0.0.1:7845` in the existing
+Cloudflare Tunnel (`renoa-cloudflared.service`), and add the token as an
+Antigravity Remote Agents **Network Secret** (Bearer token scoped strictly to
+`ops.renoa.live`) so the secret is injected by the outbound proxy and never
+exposed inside the cloud container. Repository setup lives in
+`.agents/environment.json`, `.agents/setup.sh`, and `.agents/skills/vps-ops/SKILL.md`.
