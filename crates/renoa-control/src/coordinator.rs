@@ -16,10 +16,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    DeviceId, ErrorCode, NodeId, PasskeyBootstrapToken, PeerIdentity, TaskEvent, TaskId,
-    android_apps::AndroidApps, browser_identity::BrowserIdentity, browser_identity_http,
-    connection::upgrade_connection, fcm::PushSettings, oauth_relay_http, store::ControlStore,
-    wire::Outgoing,
+    DeviceId, DevicePairingToken, ErrorCode, NodeId, PasskeyBootstrapToken, PeerIdentity,
+    TaskEvent, TaskId, android_apps::AndroidApps, browser_identity::BrowserIdentity,
+    browser_identity_http, connection::upgrade_connection, fcm::PushSettings, oauth_relay_http,
+    store::ControlStore, wire::Outgoing,
 };
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
@@ -311,6 +311,34 @@ impl Coordinator {
             .await
     }
 
+    /// Creates a short-lived single-use device pairing token for one principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the expiry is invalid, capacity is reached, or
+    /// storage fails.
+    pub async fn create_device_pairing(
+        &self,
+        principal_id: PrincipalId,
+        expires_at: SystemTime,
+    ) -> Result<(DevicePairingToken, i64), ControlError> {
+        self.state
+            .store
+            .create_device_pairing(principal_id, SystemTime::now(), expires_at)
+            .await
+    }
+
+    /// Returns the sole principal known to this coordinator, or an error when
+    /// none or more than one exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no principal exists, more than one exists, or
+    /// storage fails.
+    pub async fn sole_principal(&self) -> Result<PrincipalId, ControlError> {
+        self.state.store.sole_principal().await
+    }
+
     /// Revokes a device credential and terminates its active connections.
     ///
     /// # Errors
@@ -345,6 +373,7 @@ impl Coordinator {
             app = app
                 .merge(browser_identity_http::routes())
                 .merge(crate::device_requests_http::routes())
+                .merge(crate::device_pairings_http::routes())
                 .merge(crate::browser_sessions_http::routes())
                 .merge(oauth_relay_http::routes())
                 .merge(crate::credential_relay_http::routes())

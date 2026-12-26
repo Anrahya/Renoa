@@ -99,7 +99,7 @@ internal fun openConnection(http: OkHttpClient, endpoint: String): Connection {
     return Connection(socket, inbound, heard)
 }
 
-private val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "[::1]", "::1")
+internal val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "[::1]", "::1")
 
 /**
  * Credentials are sent in the first frame, so the endpoint must be `wss://`. Plain `ws://` is

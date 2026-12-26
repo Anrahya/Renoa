@@ -63,10 +63,9 @@ android {
         versionCode = renoaVersionCode
         versionName = renoaVersion ?: "0.0.0-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // The Renoa the app signs in to; its passkeys and assetlinks.json belong to this origin.
+        // Default Renoa origin for legacy passkey-only sign-in; QR pairing sets the origin dynamically.
         buildConfigField("String", "RENOA_ORIGIN", "\"https://renoa.live\"")
-        buildConfigField("String", "RENOA_CONNECT", "\"wss://renoa.live/connect\"")
-        // The newest app Renoa serves, as renoa-deploy places it; see scripts/publish-android-app.
+        // Default release descriptor fallback; signed-in sessions derive `<origin>/app/android.json`.
         buildConfigField("String", "RENOA_APP_RELEASE", "\"https://renoa.live/app/android.json\"")
         // Firebase reads these resources as the app starts, as it would those the google-services plugin writes.
         firebaseResources(googleServices, "live.renoa.app").forEach { (name, value) -> resValue("string", name, value) }
@@ -158,6 +157,8 @@ dependencies {
     implementation(libs.androidx.credentials)
     // Credential Manager reaches passkeys through Play services on Android 13 and earlier.
     implementation(libs.androidx.credentials.play.services)
+    // In-app QR pairing scanner via Google Play services (requires no CAMERA permission).
+    implementation(libs.play.services.code.scanner)
     // Push wake-ups: Firebase Cloud Messaging delivers them, and WorkManager runs the catch-up each one starts.
     implementation(libs.firebase.messaging)
     implementation(libs.androidx.work.runtime)

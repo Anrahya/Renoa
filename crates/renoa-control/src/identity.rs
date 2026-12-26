@@ -7,7 +7,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{ConnectionTicket, ControlError, DeviceCredential, EnrollmentToken};
+use crate::{
+    ConnectionTicket, ControlError, DeviceCredential, DevicePairingToken, EnrollmentToken,
+};
 
 const SECRET_BYTES: usize = 32;
 const SECRET_HEX_LENGTH: usize = SECRET_BYTES * 2;
@@ -90,6 +92,7 @@ macro_rules! secret_type {
 wire_secret!(EnrollmentToken, b"renoa enrollment v1\0");
 wire_secret!(DeviceCredential, b"renoa device credential v1\0");
 wire_secret!(ConnectionTicket, b"renoa browser connection ticket v1\0");
+wire_secret!(DevicePairingToken, b"renoa device pairing v1\0");
 secret_type!(PasskeyBootstrapToken, b"renoa passkey bootstrap v1\0");
 secret_type!(BrowserSessionToken, b"renoa browser session v1\0");
 secret_type!(BrowserPairingToken, b"renoa browser pairing v1\0");

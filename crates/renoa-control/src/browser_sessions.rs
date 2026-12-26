@@ -257,6 +257,40 @@ impl BrowserSessions {
             })
             .await
     }
+
+    pub(crate) async fn create_device_pairing(
+        &self,
+        session: &BrowserSession,
+        now: SystemTime,
+        expires_at: SystemTime,
+    ) -> Result<Option<(crate::DevicePairingToken, i64)>, ControlError> {
+        let hash = session
+            .token
+            .digest()
+            .ok_or_else(ControlError::authentication_failed)?;
+        let now_ms = timestamp_millis(now)?;
+        let expiry_ms = timestamp_millis(expires_at)?;
+        self.db
+            .with_connection(move |db| {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sqlite_error)?;
+                // Recheck inside issuance transaction so logout cannot race a new pairing grant.
+                let Some((principal, _)) = lookup_active_session(&tx, &hash, now_ms)? else {
+                    return Ok(None);
+                };
+                let principal_id = PrincipalId::from_uuid(principal.parse().map_err(id_error)?);
+                let token = crate::device_pairings::insert_device_pairing(
+                    &tx,
+                    principal_id,
+                    now_ms,
+                    expiry_ms,
+                )?;
+                tx.commit().map_err(sqlite_error)?;
+                Ok(Some((token, expiry_ms)))
+            })
+            .await
+    }
 }
 
 fn lookup_active_session(

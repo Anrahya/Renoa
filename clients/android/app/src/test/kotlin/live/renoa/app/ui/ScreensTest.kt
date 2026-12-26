@@ -1078,15 +1078,20 @@ class ScreensTest : ScreenTest() {
     }
 
     @Test
-    fun signInTakesACodeAndShowsWhyItStopped() {
+    fun signInTakesQrOrCodeAndShowsWhyItStopped() {
         var submitted = 0
+        var scanned = 0
         var state: SignInState by mutableStateOf(SignInState.Ready)
         var code by mutableStateOf("")
-        show { SignInScreen(state, code, { code = it }) { submitted++ } }
+        show { SignInScreen(state, code, { code = it }, onScanQr = { scanned++ }) { submitted++ } }
         compose.mainClock.advanceTimeBy(3_500)
         compose.waitForIdle()
         compose.onNodeWithText("Your agents,\nin your pocket.").assertIsDisplayed()
         compose.onNodeWithText("Get started").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Scan QR code").performClick()
+        assertEquals(1, scanned)
+        compose.onNodeWithText("Paste pairing link or passkey code").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Continue with passkey").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Sign-in code").performTextInput("ab12cd")
@@ -1099,9 +1104,9 @@ class ScreensTest : ScreenTest() {
         compose.waitForIdle()
         compose.onNodeWithContentDescription("Loading").assertIsDisplayed()
         snapshot("sign-in-linking")
-        state = SignInState.Failed("That code didn't work. A setup code works once, for 30 minutes.")
+        state = SignInState.Failed("That QR code expired or was already used. Generate a fresh QR code and scan again.")
         compose.waitForIdle()
-        compose.onNodeWithText("That code didn't work. A setup code works once, for 30 minutes.").assertIsDisplayed()
+        compose.onNodeWithText("That QR code expired or was already used. Generate a fresh QR code and scan again.").assertIsDisplayed()
         snapshot("sign-in-failed")
     }
 

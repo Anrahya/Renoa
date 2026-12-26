@@ -71,39 +71,54 @@ import live.renoa.design.Symbol
 import live.renoa.design.Type
 import live.renoa.design.WideButton
 import live.renoa.design.monospaced
+import live.renoa.design.plainButton
 import live.renoa.design.rememberFrameSeconds
 import live.renoa.design.tonalSurface
 import kotlin.math.sin
 
-private enum class SignInStep { Welcome, Code }
+private enum class SignInStep { Welcome, Connect }
 
 /**
- * Onboarding and sign-in: Codync's four-beat welcome pitch followed by the passkey code screen.
- * When [state] already carries an error or work in progress, or [code] is already typed, the code
- * screen opens right away.
+ * Onboarding and sign-in: Codync's four-beat welcome pitch followed by QR pairing (with manual link
+ * and passkey code fallback). When [state] already carries an error or work in progress, or [code]
+ * is already typed, the connect screen opens right away.
  */
 @Composable
-internal fun SignInScreen(state: SignInState, code: String, onCodeChange: (String) -> Unit, onSubmit: () -> Unit) {
-    val startsOnCode = state != SignInState.Ready || code.isNotEmpty()
-    var step by rememberSaveable { mutableStateOf(if (startsOnCode) SignInStep.Code else SignInStep.Welcome) }
+internal fun SignInScreen(
+    state: SignInState,
+    code: String,
+    onCodeChange: (String) -> Unit,
+    onScanQr: () -> Unit = {},
+    onSubmit: () -> Unit,
+) {
+    val startsOnConnect = state != SignInState.Ready || code.isNotEmpty()
+    var step by rememberSaveable { mutableStateOf(if (startsOnConnect) SignInStep.Connect else SignInStep.Welcome) }
     val working = state == SignInState.Working
     LaunchedEffect(state) {
-        if (state != SignInState.Ready) step = SignInStep.Code
+        if (state != SignInState.Ready) step = SignInStep.Connect
     }
-    BackHandler(enabled = step == SignInStep.Code && !working) { step = SignInStep.Welcome }
+    BackHandler(enabled = step == SignInStep.Connect && !working) { step = SignInStep.Welcome }
     AnimatedContent(
         targetState = step,
         modifier = Modifier.fillMaxSize().background(Palette.background).safeDrawingPadding().imePadding(),
         transitionSpec = {
-            val forward = targetState == SignInStep.Code
+            val forward = targetState == SignInStep.Connect
             (slideInHorizontally(Motion.spring(0.45f)) { if (forward) it else -it } + fadeIn(Motion.spring(0.45f))) togetherWith
                 (slideOutHorizontally(Motion.spring(0.45f)) { if (forward) -it else it } + fadeOut(Motion.spring(0.45f)))
         },
         label = "Sign-in step",
     ) { shown ->
         when (shown) {
-            SignInStep.Welcome -> WelcomePage(onStart = { step = SignInStep.Code })
-            SignInStep.Code -> CodePage(state, code, onCodeChange, onBack = { step = SignInStep.Welcome }, onSubmit = onSubmit)
+            SignInStep.Welcome -> WelcomePage(onStart = { step = SignInStep.Connect })
+            SignInStep.Connect ->
+                ConnectPage(
+                    state = state,
+                    code = code,
+                    onCodeChange = onCodeChange,
+                    onBack = { step = SignInStep.Welcome },
+                    onScanQr = onScanQr,
+                    onSubmit = onSubmit,
+                )
         }
     }
 }
@@ -236,10 +251,22 @@ private fun GlimpseBubble(text: String, fill: Color) =
     )
 
 @Composable
-private fun CodePage(state: SignInState, code: String, onCodeChange: (String) -> Unit, onBack: () -> Unit, onSubmit: () -> Unit) {
+private fun ConnectPage(
+    state: SignInState,
+    code: String,
+    onCodeChange: (String) -> Unit,
+    onBack: () -> Unit,
+    onScanQr: () -> Unit,
+    onSubmit: () -> Unit,
+) {
     val working = state == SignInState.Working
-    val ready = !working && SignInCode.parse(code) != null
+    val parsed = SignInCode.parse(code)
+    val ready = !working && parsed != null
     val failure = (state as? SignInState.Failed)?.message
+    var manualOpen by rememberSaveable { mutableStateOf(code.isNotEmpty()) }
+    LaunchedEffect(code) {
+        if (code.isNotEmpty()) manualOpen = true
+    }
 
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(leading = { if (!working) BackButton(onBack) })
@@ -251,42 +278,67 @@ private fun CodePage(state: SignInState, code: String, onCodeChange: (String) ->
                 Badge("Renoa", if (working) AgentState.Working else AgentState.Resting, 72.dp, primary = true, look = null, label = "")
             }
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Sign in to Renoa", style = PAGE_TITLE, color = Palette.text)
-                Text("Enter the code from your Renoa. Your passkey does the rest.", style = Type.body, color = Palette.secondary)
-            }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .tonalSurface(RoundedRectangle(12.dp), fill = Palette.surface, border = Palette.border)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-            ) {
-                PlainTextField(
-                    text = code,
-                    onChange = onCodeChange,
-                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Sign-in code" },
-                    prompt = "Sign-in code",
-                    singleLine = true,
-                    style = Type.callout.monospaced,
-                    enabled = !working,
-                    keyboard = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.None,
-                        autoCorrectEnabled = false,
-                        keyboardType = KeyboardType.Ascii,
-                        imeAction = ImeAction.Go,
-                    ),
-                    actions = KeyboardActions(onGo = { if (ready) onSubmit() }),
+                Text("Connect to Renoa", style = PAGE_TITLE, color = Palette.text)
+                Text(
+                    "Scan the QR code from your computer or Control Room. You can also scan with your phone's camera.",
+                    style = Type.body,
+                    color = Palette.secondary,
                 )
             }
+            WideButton("Scan QR code", enabled = !working, busy = working && !manualOpen, action = onScanQr)
             AnimatedVisibility(failure != null, enter = fadeIn(Motion.fade()), exit = fadeOut(Motion.fade())) {
                 Text(failure.orEmpty(), style = Type.footnote, color = Palette.danger)
             }
+            Row(
+                Modifier.fillMaxWidth().plainButton(enabled = !working) { manualOpen = !manualOpen },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Symbol("key", size = 16.dp, tint = Palette.secondary)
+                Text("Paste pairing link or passkey code", Modifier.weight(1f), style = Type.subheadline, color = Palette.secondary)
+                Symbol(if (manualOpen) "chevron.down" else "chevron.right", size = 13.dp, tint = Palette.tertiary)
+            }
+            AnimatedVisibility(manualOpen, enter = fadeIn(Motion.fade()), exit = fadeOut(Motion.fade())) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .tonalSurface(RoundedRectangle(12.dp), fill = Palette.surface, border = Palette.border)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        PlainTextField(
+                            text = code,
+                            onChange = onCodeChange,
+                            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Sign-in code" },
+                            prompt = "Pairing link or sign-in code",
+                            singleLine = true,
+                            style = Type.callout.monospaced,
+                            enabled = !working,
+                            keyboard = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Ascii,
+                                imeAction = ImeAction.Go,
+                            ),
+                            actions = KeyboardActions(onGo = { if (ready) onSubmit() }),
+                        )
+                    }
+                    WideButton(
+                        if (parsed is SignInCode.Pair) "Connect" else "Continue with passkey",
+                        enabled = ready,
+                        busy = working && manualOpen,
+                        action = onSubmit,
+                    )
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Symbol("lock.fill", Modifier.padding(top = 1.dp), size = 16.dp, tint = Palette.tertiary)
-                Text("A setup code works once, for 30 minutes, with your passkey.", style = Type.footnote, color = Palette.tertiary)
+                Text(
+                    "Each QR code works once for 5 minutes and binds directly to this phone's hardware key.",
+                    style = Type.footnote,
+                    color = Palette.tertiary,
+                )
             }
-        }
-        Box(Modifier.padding(horizontal = 24.dp).padding(bottom = 12.dp)) {
-            WideButton("Continue with passkey", enabled = ready, busy = working, action = onSubmit)
         }
     }
 }

@@ -11,6 +11,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,15 +42,20 @@ import live.renoa.app.push.markRead
 import live.renoa.app.push.sender
 import live.renoa.app.push.firebaseToken
 import live.renoa.app.signin.DeviceKeys
+import live.renoa.app.signin.LocalServerOrigin
 import live.renoa.app.signin.NoticeKeys
-import live.renoa.app.signin.RENOA_ORIGIN
 import live.renoa.app.signin.SavedSignIn
 import live.renoa.app.signin.SignInStore
 import live.renoa.app.signin.SignInViewModel
 import live.renoa.app.signup.SavedSignUp
 import live.renoa.rcp.Authentication
+import live.renoa.rcp.PairingLink
 import live.renoa.rcp.RcpTimeouts
 import live.renoa.rcp.WebSocketRcpSurface
+import live.renoa.rcp.appReleaseUrl
+import live.renoa.rcp.canonicalOrigin
+import live.renoa.rcp.connectEndpoint
+import live.renoa.rcp.parsePairingUri
 
 /** Owns what outlives a screen. */
 class RenoaApplication : Application() {
@@ -82,7 +89,7 @@ class RenoaApplication : Application() {
             val state = SavedOutbox(outboxFile())
             val kept = SavedHome(homeFile(), owner(saved))
             val keptChats = SavedChats(chatsDir(), owner(saved))
-            val client = WebSocketRcpSurface(BuildConfig.RENOA_CONNECT, authentication(saved), state)
+            val client = WebSocketRcpSurface(connectEndpoint(saved.origin), authentication(saved), state)
             val running = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val registration = pushing(saved).registration
             val links = HeldSetupLinks(client, saved.credentials.deviceId, noticeKeys::getOrCreate)
@@ -159,8 +166,20 @@ class RenoaApplication : Application() {
         chatToOpen = agentId
     }
 
-    /** Where Settings checks renoa.live for a newer app, and keeps its download: one for the process, so a rotation cannot start a second. */
-    val updates by lazy { AppUpdates(File(cacheDir, "update")) }
+    private var updatesForOrigin: Pair<String, AppUpdates>? = null
+
+    /** Where Settings checks the connected server for a newer app, kept per origin across rotations. */
+    @Synchronized
+    fun updatesFor(origin: String): AppUpdates {
+        val canonical = canonicalOrigin(origin) ?: BuildConfig.RENOA_ORIGIN
+        updatesForOrigin?.takeIf { it.first == canonical }?.let { return it.second }
+        return AppUpdates(File(cacheDir, "update"), appReleaseUrl(canonical)).also {
+            updatesForOrigin = canonical to it
+        }
+    }
+
+    /** Origin of the active saved sign-in, or the build default while signed out. */
+    fun serverOrigin(): String = signedIn()?.origin ?: BuildConfig.RENOA_ORIGIN
 
     /** Takes the chat a tapped notice asked for, once. */
     @Synchronized
@@ -172,12 +191,15 @@ class RenoaApplication : Application() {
      */
     @Synchronized
     internal fun wakeUp(): WakeUp? {
-        val saved = SignInStore(this).read()?.takeIf { it.origin == RENOA_ORIGIN } ?: return null
+        val saved =
+            SignInStore(this).read()?.let { stored ->
+                canonicalOrigin(stored.origin)?.let { stored.copy(origin = it) }
+            } ?: return null
         val agents = SavedHome(homeFile(), owner(saved)).load()?.agents.orEmpty()
         val kept = pushing(saved)
         return WakeUp(
             kept.cursors,
-            connect = { state -> WebSocketRcpSurface(BuildConfig.RENOA_CONNECT, authentication(saved), state) },
+            connect = { state -> WebSocketRcpSurface(connectEndpoint(saved.origin), authentication(saved), state) },
             register = kept.registration::register,
             sender = { task -> sender(task, agents) },
             onScreen = { it in shownChats },
@@ -240,7 +262,10 @@ class RenoaApplication : Application() {
         checkNotNull(synchronized(this) { surface }) { "not connected" }.revokeDevice(device)
     }
 
-    private fun signedIn(): SavedSignIn? = SignInStore(this).load()?.takeIf { it.origin == RENOA_ORIGIN }
+    private fun signedIn(): SavedSignIn? =
+        SignInStore(this).load()?.let { stored ->
+            canonicalOrigin(stored.origin)?.let { stored.copy(origin = it) }
+        }
 
     /** Kept per sign-in: a device id belongs to one principal, so another owner's Home never shows. */
     private fun owner(saved: SavedSignIn): String {
@@ -269,9 +294,24 @@ class RenoaApplication : Application() {
 }
 
 
+/**
+ * Keeps an incoming `renoa://pair` link in process memory across configuration changes (such as
+ * rotating while confirming the dialog) without persisting the secret token to saved instance state.
+ */
+internal class PairingIntentStore : ViewModel() {
+    var pendingPair by mutableStateOf<PairingLink?>(null)
+    var queuedPair by mutableStateOf<PairingLink?>(null)
+}
+
 class MainActivity : ComponentActivity() {
     /** The chat a tapped notice asks for, until the screens open it. */
     private var opening by mutableStateOf<String?>(null)
+
+    /** The origin of the currently signed-in server, updated whenever sign-in or sign-out completes. */
+    private var activeOrigin by mutableStateOf(BuildConfig.RENOA_ORIGIN)
+
+    private val pairingIntents: PairingIntentStore
+        get() = ViewModelProvider(this)[PairingIntentStore::class.java]
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -279,25 +319,53 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         val application = application as RenoaApplication
         val store = SignInStore(applicationContext)
-        // A credential from another Renoa, as after a build that signs in elsewhere, does not count.
-        val signedIn = store.load()?.origin == RENOA_ORIGIN
+        val saved =
+            store.load()?.let { stored ->
+                canonicalOrigin(stored.origin)?.let { stored.copy(origin = it) }
+            }
+        val signedIn = saved != null
+        activeOrigin = saved?.origin ?: BuildConfig.RENOA_ORIGIN
         opening = application.takeChatToOpen()
+        val intents = pairingIntents
+        if (savedInstanceState == null) {
+            extractAndConsumePairingLink(intent)?.let { intents.pendingPair = it }
+        }
         setContent {
-            CompositionLocalProvider(LocalAppUpdates provides application.updates) {
+            CompositionLocalProvider(
+                LocalAppUpdates provides application.updatesFor(activeOrigin),
+                LocalServerOrigin provides activeOrigin,
+            ) {
                 RenoaApp(
                     application::repository, signedIn, SignInViewModel.signingIn(applicationContext, store), application::signOut,
                     revoke = application::revokeThisPhone, chatShown = application::chatShown, notificationsAnswered = application::notificationsChanged,
                     openChat = opening, chatOpened = { opening = null }, setupLinks = application::setupLinks,
                     retryNow = application::retryNow,
+                    pendingPair = intents.pendingPair,
+                    onPendingPairHandled = { intents.pendingPair = null },
+                    queuedPair = intents.queuedPair,
+                    onQueuePair = { intents.queuedPair = it },
+                    onSignInChanged = { activeOrigin = application.serverOrigin() },
                 )
             }
         }
     }
 
-    /** A tap on a notice while the app runs. No chat is read from [intent]: only the app's own notices name one. */
+    /** A tap on a notice or a scanned `renoa://pair` QR link while the app runs. */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         (application as RenoaApplication).takeChatToOpen()?.let { opening = it }
+        // Never persist a secret pairing Intent via setIntent(intent); consume and drop it immediately.
+        extractAndConsumePairingLink(intent)?.let { pairingIntents.pendingPair = it }
+    }
+
+    private fun extractAndConsumePairingLink(intent: Intent?): PairingLink? {
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return null
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return null
+        val link = parsePairingUri(intent.dataString.orEmpty()) ?: return null
+        // Clear the secret URI from the Activity's Intent so Recents or recreation never replays it.
+        intent.data = null
+        intent.action = Intent.ACTION_MAIN
+        return link
     }
 
     override fun onStart() {

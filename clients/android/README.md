@@ -27,17 +27,19 @@ The Kotlin app shell. Three modules:
   work marks with shimmer status, adaptive scroll island, on-demand Activity sheet, and live
   streaming Vertex dictation over `/v1/host/dictation/token`), modal create/edit agent sheets, and
   onboarding/sign-in.
-  Settings checks `https://renoa.live/app/android.json` for a newer app, downloads it, checks its
+  Settings checks `<origin>/app/android.json` on the connected Renoa server for a newer app, downloads it, checks its
   size and SHA-256, and hands it to the phone's installer; tagged releases build and attach the
   release-signed APK automatically in `.github/workflows/release.yml` (with `scripts/publish-android-app`
   for manual republishing; see `deploy/README.md`).
   Settings also signs in a computer: the owner types the code it shows and the app sends
   `approve_device` (`docs/identity-v0.md`).
-  Sign-in is real: a setup code (or the ID of a passkey the person already
-  has), a passkey through Credential Manager, and a P-256 device key in the Android Keystore;
-  the device credential is kept encrypted with a Keystore key. The app signs in to
-  `BuildConfig.RENOA_ORIGIN`, which must serve `assetlinks.json` for this package and signing
-  certificate (`deploy/README.md`). Once signed in, the screens run on `RcpAgentRepository`:
+  Sign-in is QR-first: scan a `renoa://pair?origin=…&code=…` QR code minted by
+  `renoa-coordinator pair-device` or Control Room (either with the in-app Play services QR scanner
+  or with the phone's stock camera, which opens a one-tap confirmation dialog) to bind a hardware
+  P-256 device key in the Android Keystore to any self-hosted HTTPS origin, without `assetlinks.json`.
+  Legacy passkey sign-in against `BuildConfig.RENOA_ORIGIN` remains available under the manual code
+  toggle; the device credential and server origin are kept encrypted with a Keystore key. Once signed
+  in, the screens run on `RcpAgentRepository`:
   chat over `:rcp`, and making an agent or reading its profile through the Host over the same
   connection. While an agent works, tapping Send steers: the message asks to join the running
   turn. Holding Send offers "Send when it's done", which waits for a turn of its own. Stop shows

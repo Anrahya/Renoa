@@ -27,3 +27,54 @@ fn the_control_room_directory_is_optional_and_must_be_absolute() {
     ));
     assert!(serve(Some("control-room")).is_err());
 }
+
+#[test]
+fn pair_device_parses_origin_optional_principal_and_json_flag() {
+    let home = tempfile::tempdir().expect("home directory");
+    let principal = PrincipalId::new();
+
+    let parsed = Operation::parse(
+        [
+            OsString::from("renoa-coordinator"),
+            OsString::from("pair-device"),
+            home.path().into(),
+            OsString::from("https://renoa.live/"),
+        ]
+        .into_iter(),
+    )
+    .expect("origin only");
+    assert!(matches!(
+        parsed,
+        Operation::PairDevice { args, .. }
+            if args.origin == "https://renoa.live" && args.principal_id.is_none() && !args.json
+    ));
+
+    let with_principal = Operation::parse(
+        [
+            OsString::from("renoa-coordinator"),
+            OsString::from("pair-device"),
+            home.path().into(),
+            OsString::from("https://renoa.live"),
+            OsString::from(principal.to_string()),
+            OsString::from("--json"),
+        ]
+        .into_iter(),
+    )
+    .expect("origin, principal, json");
+    assert!(matches!(
+        with_principal,
+        Operation::PairDevice { args, .. }
+            if args.origin == "https://renoa.live" && args.principal_id == Some(principal) && args.json
+    ));
+
+    let insecure = Operation::parse(
+        [
+            OsString::from("renoa-coordinator"),
+            OsString::from("pair-device"),
+            home.path().into(),
+            OsString::from("http://renoa.live"),
+        ]
+        .into_iter(),
+    );
+    assert!(insecure.is_err());
+}

@@ -59,7 +59,7 @@ import kotlinx.coroutines.withContext
 import live.renoa.app.SHARED_FILES
 import live.renoa.app.agents.RepositoryException
 import live.renoa.app.agents.wordsOr
-import live.renoa.app.signin.RENOA_ORIGIN
+import live.renoa.app.signin.LocalServerOrigin
 import live.renoa.design.Palette
 import live.renoa.design.Spinner
 import live.renoa.design.Symbol
@@ -106,6 +106,7 @@ private sealed interface Showing {
 internal fun SharedFileView(share: Uuid, from: String, linkTo: suspend (Uuid) -> String, onClose: () -> Unit) {
     val context = LocalContext.current
     val browser = LocalUriHandler.current
+    val serverOrigin = LocalServerOrigin.current
     val scope = rememberCoroutineScope()
     var showing by remember(share) { mutableStateOf<Showing>(Showing.Asking) }
     // A failure the owner reads; a cancelled screen just stops.
@@ -125,14 +126,14 @@ internal fun SharedFileView(share: Uuid, from: String, linkTo: suspend (Uuid) ->
             showing = Showing.Problem(NOT_OPENED)
         }
     }
-    LaunchedEffect(share) { attempt { showing = Showing.Page(RENOA_ORIGIN + linkTo(share)) } }
+    LaunchedEffect(share) { attempt { showing = Showing.Page(serverOrigin + linkTo(share)) } }
     val fetch = fetch@{
         // A second event from the same page fetches nothing more.
         if (showing == Showing.Fetching) return@fetch
         showing = Showing.Fetching
         scope.launch {
             attempt {
-                val fetched = fetchShared(http, RENOA_ORIGIN + linkTo(share), File(context.cacheDir, SHARED_FILE_DIR))
+                val fetched = fetchShared(http, serverOrigin + linkTo(share), File(context.cacheDir, SHARED_FILE_DIR))
                 openElsewhere(context, fetched)
                 onClose()
             }

@@ -64,6 +64,11 @@ redacted!(
     /// every collection of that request, so whoever holds it may collect.
     DeviceRequestProof
 );
+redacted!(
+    /// A single-use, short-lived token (e.g. carried in a QR code) that pairs
+    /// a key-bound device without a `WebAuthn` passkey ceremony.
+    DevicePairingToken
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +92,7 @@ mod tests {
             format!("{:?}", ShareLink::new(VALUE)),
             format!("{:?}", DeviceCode::new(VALUE)),
             format!("{:?}", DeviceRequestProof::new(VALUE)),
+            format!("{:?}", DevicePairingToken::new(VALUE)),
             format!(
                 "{:?}",
                 DeviceCredentials {

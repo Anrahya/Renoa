@@ -2,41 +2,39 @@ use std::{
     env,
     ffi::OsString,
     io::{self, Write},
-    net::Ipv4Addr,
     path::PathBuf,
     process::ExitCode,
     time::{Duration, SystemTime},
 };
 
-use renoa_control::{
-    AndroidApps, Coordinator, PasskeyBootstrapToken, PeerIdentity, PushSettings, TaskSpec,
-};
+use renoa_control::{Coordinator, PasskeyBootstrapToken, PeerIdentity, TaskSpec};
 use renoa_protocol::{PrincipalId, SurfaceRef, TargetRef};
 use renoa_rcp_wire::{EnrollmentToken, NodeId, TaskId};
 use serde::Serialize;
-use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+#[path = "renoa-coordinator/pair_device.rs"]
+mod pair_device;
+#[path = "renoa-coordinator/serve.rs"]
+mod serve;
 
 const USAGE: &str = "usage:
   renoa-coordinator serve <renoa-home> <port> <passkey-rp-id> <passkey-origin> [<control-room-directory>]
+  renoa-coordinator pair-device <renoa-home> <origin> [<principal-id>] [--json]
   renoa-coordinator bootstrap-passkey <renoa-home> <principal-id>
   renoa-coordinator pair-browser <renoa-home> <principal-id>
   renoa-coordinator revoke-browser-logins <renoa-home> <principal-id>
   renoa-coordinator enroll-surface <renoa-home> <principal-id> <surface>
   renoa-coordinator enroll-node <renoa-home> <node-id> <owner-principal-id>
   renoa-coordinator create-task <renoa-home> <task-id> <principal-id> <node-id> <target>";
-/// Optional JSON file naming the Android apps whose passkey assertions the
-/// coordinator accepts and whose asset links it serves.
-const ANDROID_APPS_FILE_VARIABLE: &str = "RENOA_ANDROID_APPS_FILE";
-const MAX_ANDROID_APPS_FILE_BYTES: u64 = 16 * 1024;
-/// Optional Google service-account key that sends push wakes. Unset means
-/// push is off; a set but unusable file stops `serve` at startup.
-const FCM_SERVICE_ACCOUNT_FILE_VARIABLE: &str = "RENOA_FCM_SERVICE_ACCOUNT_FILE";
 const ENROLLMENT_LIFETIME: Duration = Duration::from_mins(5);
 const BROWSER_SETUP_LIFETIME: Duration = Duration::from_mins(30);
 
 enum Operation {
+    PairDevice {
+        database: PathBuf,
+        args: pair_device::PairDeviceArgs,
+    },
     PairBrowser {
         database: PathBuf,
         principal_id: PrincipalId,
@@ -84,6 +82,10 @@ impl Operation {
         let database = home.coordinator_database();
 
         match operation.to_str() {
+            Some("pair-device") => Ok(Self::PairDevice {
+                database,
+                args: pair_device::parse_args(arguments)?,
+            }),
             Some("pair-browser") => {
                 let principal_id =
                     PrincipalId::from_uuid(uuid_argument(&mut arguments, "principal id")?);
@@ -219,11 +221,6 @@ fn no_more_arguments(mut arguments: impl Iterator<Item = OsString>) -> Result<()
 }
 
 #[derive(Serialize)]
-struct Ready {
-    endpoint: String,
-}
-
-#[derive(Serialize)]
 struct EnrollmentCreated {
     token: EnrollmentToken,
 }
@@ -249,7 +246,8 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let operation = Operation::parse(env::args_os())?;
     let database = match &operation {
-        Operation::PairBrowser { database, .. }
+        Operation::PairDevice { database, .. }
+        | Operation::PairBrowser { database, .. }
         | Operation::RevokeBrowserLogins { database, .. }
         | Operation::Serve { database, .. }
         | Operation::BootstrapPasskey { database, .. }
@@ -265,6 +263,7 @@ async fn run() -> Result<(), String> {
         .and_then(|home| home.initialize())
         .map_err(|error| error.to_string())?;
     match operation {
+        Operation::PairDevice { database, args } => pair_device::run(database, args).await,
         Operation::PairBrowser {
             database,
             principal_id,
@@ -291,7 +290,7 @@ async fn run() -> Result<(), String> {
             passkey_origin,
             control_room,
         } => {
-            serve(
+            serve::run(
                 database,
                 port,
                 &passkey_rp_id,
@@ -336,74 +335,6 @@ async fn run() -> Result<(), String> {
         } => create_node_enrollment(database, node_id, owner).await,
         Operation::CreateTask { database, task } => create_task(database, task).await,
     }
-}
-
-async fn serve(
-    database: PathBuf,
-    port: u16,
-    passkey_rp_id: &str,
-    passkey_origin: &str,
-    control_room: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let android_apps = load_android_apps()?;
-    let mut coordinator =
-        Coordinator::open_with_android_apps(database, passkey_rp_id, passkey_origin, android_apps)
-            .map_err(|error| error.to_string())?;
-    if let Some(path) = env::var_os(FCM_SERVICE_ACCOUNT_FILE_VARIABLE) {
-        let settings = PushSettings::from_service_account_file(PathBuf::from(path))
-            .map_err(|error| format!("{FCM_SERVICE_ACCOUNT_FILE_VARIABLE} {error}"))?;
-        coordinator = coordinator.with_push(settings);
-    }
-    if let Some(directory) = control_room {
-        coordinator = coordinator
-            .with_control_room(directory)
-            .map_err(|error| error.to_string())?;
-    }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .await
-        .map_err(|error| format!("failed to bind loopback port {port}: {error}"))?;
-    let address = listener
-        .local_addr()
-        .map_err(|error| format!("failed to read listener address: {error}"))?;
-    // Register before readiness: a supervisor may terminate us immediately after it.
-    let signal =
-        shutdown_signal().map_err(|error| format!("failed to listen for shutdown: {error}"))?;
-    write_json(&Ready {
-        endpoint: format!("ws://{address}/connect"),
-    })?;
-
-    let shutdown = CancellationToken::new();
-    let server = coordinator.serve(listener, shutdown.clone());
-    tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => result.map_err(|error| error.to_string()),
-        result = signal => {
-            result.map_err(|error| format!("failed to listen for shutdown: {error}"))?;
-            shutdown.cancel();
-            server.await.map_err(|error| error.to_string())
-        }
-    }
-}
-
-/// Unset means no Android app is trusted. A set but unusable file stops
-/// `serve` at startup rather than at the first sign-in.
-fn load_android_apps() -> Result<AndroidApps, String> {
-    let Some(path) = env::var_os(ANDROID_APPS_FILE_VARIABLE) else {
-        return Ok(AndroidApps::default());
-    };
-    let path = PathBuf::from(path);
-    let shown = path.display();
-    let metadata = std::fs::metadata(&path)
-        .map_err(|error| format!("{ANDROID_APPS_FILE_VARIABLE} {shown}: {error}"))?;
-    if !metadata.is_file() || metadata.len() > MAX_ANDROID_APPS_FILE_BYTES {
-        return Err(format!(
-            "{ANDROID_APPS_FILE_VARIABLE} {shown} must be a regular file of at most \
-             {MAX_ANDROID_APPS_FILE_BYTES} bytes"
-        ));
-    }
-    let json = std::fs::read_to_string(&path)
-        .map_err(|error| format!("{ANDROID_APPS_FILE_VARIABLE} {shown}: {error}"))?;
-    AndroidApps::from_json(&json).map_err(|error| format!("{shown}: {error}"))
 }
 
 async fn create_passkey_bootstrap(
@@ -467,23 +398,6 @@ fn write_json(value: &impl Serialize) -> Result<(), String> {
     stdout
         .flush()
         .map_err(|error| format!("failed to flush output: {error}"))
-}
-
-#[cfg(unix)]
-fn shutdown_signal() -> io::Result<impl std::future::Future<Output = io::Result<()>>> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    Ok(async move {
-        tokio::select! {
-            _ = interrupt.recv() => Ok(()),
-            _ = terminate.recv() => Ok(()),
-        }
-    })
-}
-
-#[cfg(not(unix))]
-fn shutdown_signal() -> io::Result<impl std::future::Future<Output = io::Result<()>>> {
-    Ok(tokio::signal::ctrl_c())
 }
 
 #[cfg(test)]

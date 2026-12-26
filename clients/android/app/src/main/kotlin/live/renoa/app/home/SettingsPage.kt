@@ -50,8 +50,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.kyant.shapes.Capsule
 import live.renoa.app.agents.Link
 import live.renoa.app.push.Notices
+import live.renoa.app.signin.LocalServerOrigin
 import live.renoa.app.theme.Appearance
 import live.renoa.app.update.AppVersionSection
+import live.renoa.rcp.PairingLink
 import live.renoa.design.CardForm
 import live.renoa.design.CardSection
 import live.renoa.design.ChoicePicker
@@ -116,6 +118,7 @@ internal fun SettingsPage(
 /** Owner identity, live connection state, and quick studio totals inside Settings. */
 @Composable
 private fun AccountSection(state: HomeUiState) {
+    val serverHost = PairingLink(LocalServerOrigin.current, "").displayHost
     CardSection(title = "Account") {
         row {
             Row(
@@ -156,6 +159,7 @@ private fun AccountSection(state: HomeUiState) {
             row { ValueRow("Agents", "${state.roster.size}") }
             row { ValueRow("Routines", "${state.routines.count { it.on }} on") }
         }
+        row { ValueRow("Server", serverHost) }
     }
 }
 

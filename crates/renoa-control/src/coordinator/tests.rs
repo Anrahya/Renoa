@@ -814,7 +814,7 @@ async fn schema_18_migration_backfills_terminal_status_and_indexes_list_tasks() 
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 19);
+    assert_eq!(version, 20);
     let redundant_exists: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'task_events_task_sequence')",
