@@ -397,7 +397,7 @@ fn schema_four_gains_the_table_of_steers() {
         .expect("reopen")
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 /// Runs one effect, then tries to accept steers instead of deciding on it.

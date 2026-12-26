@@ -28,8 +28,9 @@ pub use configuration::{
     build_runtime_with_code_mode_and_events, build_runtime_with_events,
 };
 pub use context::{
-    CompactionValidationError, ContextEntry, ContextInput, ContextPreparation, ContextProjector,
-    ContextStrategy, ContextStrategyError, ExplicitCompactionPreparation, FullHistoryStrategy,
+    CompactionValidationError, ContextEntry, ContextEventScope, ContextInput, ContextPreparation,
+    ContextProjector, ContextStrategy, ContextStrategyError, ExplicitCompactionPreparation,
+    FullHistoryStrategy,
 };
 pub use format::{
     AgentCommand, COMPACTION_RESULT_EVENT_KIND, CONTEXT_CHECKPOINT_EVENT_KIND, CompactionResult,

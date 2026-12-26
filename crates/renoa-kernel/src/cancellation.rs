@@ -1,12 +1,11 @@
 use crate::{
-    AgentId, CancellationId, Checkpoint, Command, EffectBatchFacts, EventCursor, Kernel,
-    KernelError, LoopPlugin, NewEvent, OperationId, OperationOutcome, RuntimeManifest,
-    SemanticEvent, SessionId,
+    AgentId, CancellationId, Checkpoint, Command, EffectBatchFacts, Kernel, KernelError,
+    LoopPlugin, NewEvent, OperationId, OperationOutcome, RuntimeManifest, SemanticEvent, SessionId,
     admission::{from_sql_integer, parse_agent_id, parse_operation_id},
     decision_store::append_events,
     effect_store::close_dispatched_batch_for_cancellation,
     effect_supervision::signal_running_operation,
-    events::{load_event_page, validate_new_events},
+    events::{load_scoped_event_page, validate_new_events},
     operation_phase::OperationPhase,
     operation_store::load_operation,
     runtime::require_compatible_checkpoint,
@@ -147,12 +146,11 @@ impl Kernel {
         plugin: &dyn LoopPlugin,
         manifest: &RuntimeManifest,
     ) -> Result<Option<OperationOutcome>, KernelError> {
-        let Some(pending) = self.load_requested_cancellation(session_id, operation_id)? else {
+        let Some(pending) =
+            self.load_requested_cancellation(session_id, operation_id, plugin, manifest)?
+        else {
             return Ok(None);
         };
-        if &pending.manifest != manifest {
-            return Err(KernelError::RuntimeMismatch);
-        }
         let transition = plugin
             .cancel_operation(pending.input)
             .map_err(KernelError::Loop)?;
@@ -174,6 +172,8 @@ impl Kernel {
         &self,
         session_id: SessionId,
         operation_id: OperationId,
+        plugin: &dyn LoopPlugin,
+        expected_manifest: &RuntimeManifest,
     ) -> Result<Option<PendingCancellation>, KernelError> {
         self.database.with_connection(|connection| {
             // Fast indexed read before upgrading to `BEGIN IMMEDIATE`: avoids
@@ -212,6 +212,12 @@ impl Kernel {
                     "cancellation request targets a non-cancellable operation".to_owned(),
                 ));
             }
+            let manifest = stored.manifest.ok_or_else(|| {
+                KernelError::Corrupt("cancelled operation has no manifest".to_owned())
+            })?;
+            if &manifest != expected_manifest {
+                return Err(KernelError::RuntimeMismatch);
+            }
             if phase == OperationPhase::EffectDispatched {
                 let batch_id = stored.current_effect_batch_id.ok_or_else(|| {
                     KernelError::Corrupt(
@@ -237,9 +243,6 @@ impl Kernel {
                     _ => unreachable!("batch cancellation closure returns a terminal batch phase"),
                 }
             }
-            let manifest = stored.manifest.ok_or_else(|| {
-                KernelError::Corrupt("cancelled operation has no manifest".to_owned())
-            })?;
             let effect_batch = load_cancellation_effect_batch(
                 &transaction,
                 operation_id,
@@ -248,7 +251,8 @@ impl Kernel {
                 stored.input_effect_batch_id,
                 &manifest,
             )?;
-            let page = load_event_page(&transaction, session_id, EventCursor::START)?;
+            let scope = plugin.event_scope(stored.checkpoint.as_ref());
+            let page = load_scoped_event_page(&transaction, session_id, operation_id, scope)?;
             let pending = PendingCancellation {
                 input: CancellationInput {
                     agent_id: parse_agent_id(&agent_id)?,

@@ -9,18 +9,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    LocalHistoryEntry, LocalHostError, LocalSession, LocalWorkspace, ModelChoice, ModelProvider,
-    ReasoningLevel,
-    host::{
-        HostConfig, RuntimeRequest, initial_reasoning, refresh_models_for, require_model,
-        resolve_runtime, selected_model_by_selection_id,
-    },
-    selection::{RuntimeSelection, append_selection},
-    speaker::ToolAccess,
+    LocalHistoryEntry, LocalHostError, LocalSession, ModelChoice, ModelProvider, ReasoningLevel,
+    host::{HostConfig, require_model},
+    selection::RuntimeSelection,
     trace::TraceStore,
 };
 
 pub(crate) mod claim;
+mod configuration;
 mod context;
 mod execution;
 mod memory_job;
@@ -143,6 +139,21 @@ impl AgentSession {
         Ok(self.kernel.history()?)
     }
 
+    /// Returns the kernel-backed transcript of one command for surface
+    /// projection, leaving out a receipted operation's exchange.
+    ///
+    /// # Errors
+    ///
+    /// Returns durable history corruption or storage failures.
+    pub fn command_history(
+        &self,
+        request_id: Uuid,
+    ) -> Result<Vec<LocalHistoryEntry>, LocalHostError> {
+        Ok(self
+            .kernel
+            .command_history(renoa_kernel::CommandId::from_uuid(request_id))?)
+    }
+
     /// Returns an owned snapshot of selectable model configuration.
     ///
     /// # Errors
@@ -156,38 +167,6 @@ impl AgentSession {
             model: model.selection_id(),
             reasoning: state.reasoning,
         })
-    }
-
-    /// Refreshes this agent's provider catalog without changing the active selection.
-    ///
-    /// # Errors
-    ///
-    /// Rejects concurrent work and preserves the previous catalog if discovery or
-    /// validation fails.
-    pub async fn refresh_configuration(&self) -> Result<AgentSessionConfiguration, LocalHostError> {
-        let _claim = self.host.claims.surface_uncancelled(self.id).await?;
-        let guard = self.begin_configuration()?;
-        let (provider, model_id, reasoning) = {
-            let state = self.state()?;
-            (state.provider, state.model.clone(), state.reasoning)
-        };
-        let definition = self.definition().await?;
-        let models = refresh_models_for(&self.host, definition.provider_restriction()).await?;
-        let model = require_model(&models, provider, &model_id, "active")?;
-        if !model.reasoning_levels().contains(&reasoning) {
-            return Err(LocalHostError::Configuration(format!(
-                "active {model_id} model no longer supports {} reasoning",
-                reasoning.as_str()
-            )));
-        }
-        let configuration = AgentSessionConfiguration {
-            models: models.clone(),
-            model: model.selection_id(),
-            reasoning,
-        };
-        self.state()?.models = models;
-        drop(guard);
-        Ok(configuration)
     }
 
     /// Returns the active model's advertised context-window size.
@@ -240,92 +219,6 @@ impl AgentSession {
             }
             notified.await;
         }
-    }
-
-    /// Selects and durably records one supported reasoning level.
-    ///
-    /// # Errors
-    ///
-    /// Rejects unsupported or concurrent changes and preserves the prior selection on failure.
-    pub async fn set_reasoning(&self, reasoning: ReasoningLevel) -> Result<(), LocalHostError> {
-        let _claim = self.host.claims.surface_uncancelled(self.id).await?;
-        let guard = self.begin_configuration()?;
-        let (model, current) = {
-            let state = self.state()?;
-            (
-                require_model(&state.models, state.provider, &state.model, "active")?.clone(),
-                state.reasoning,
-            )
-        };
-        if current == reasoning {
-            return Ok(());
-        }
-        if !model.reasoning_levels().contains(&reasoning) {
-            return Err(LocalHostError::InvalidRequest(format!(
-                "{} does not support {} reasoning",
-                model.id(),
-                reasoning.as_str()
-            )));
-        }
-        self.validate_and_persist(&model, reasoning, model.id().to_owned())
-            .await?;
-        self.state()?.reasoning = reasoning;
-        drop(guard);
-        Ok(())
-    }
-
-    /// Selects and durably records one discovered provider model.
-    ///
-    /// # Errors
-    ///
-    /// Rejects unknown or concurrent changes and preserves the prior selection on failure.
-    pub async fn set_model(&self, model_id: &str) -> Result<(), LocalHostError> {
-        let _claim = self.host.claims.surface_uncancelled(self.id).await?;
-        let guard = self.begin_configuration()?;
-        let (current_selection, current_reasoning) = {
-            let state = self.state()?;
-            (
-                require_model(&state.models, state.provider, &state.model, "active")?
-                    .selection_id(),
-                state.reasoning,
-            )
-        };
-        if current_selection == model_id {
-            return Ok(());
-        }
-        let definition = self.definition().await?;
-        let models = refresh_models_for(&self.host, definition.provider_restriction()).await?;
-        let model = if let Some(model) = selected_model_by_selection_id(&models, model_id) {
-            model.clone()
-        } else {
-            let mut matching = models.iter().filter(|model| model.id() == model_id);
-            let model = matching.next().ok_or_else(|| {
-                LocalHostError::InvalidRequest(format!(
-                    "model `{model_id}` is not available for this agent"
-                ))
-            })?;
-            if matching.next().is_some() {
-                return Err(LocalHostError::InvalidRequest(format!(
-                    "model id `{model_id}` exists under more than one provider; use its provider-qualified id"
-                )));
-            }
-            model.clone()
-        };
-        let reasoning = if model.reasoning_levels().contains(&current_reasoning) {
-            current_reasoning
-        } else {
-            initial_reasoning(&model, None)?
-        };
-        self.validate_and_persist(&model, reasoning, model.id().to_owned())
-            .await?;
-        let mut state = self.state()?;
-        state.models = models;
-        state.provider = model.provider();
-        model.id().clone_into(&mut state.model);
-        state.reasoning = reasoning;
-        drop(state);
-        drop(guard);
-        Ok(())
     }
 
     fn begin_prompt(
@@ -387,41 +280,6 @@ impl AgentSession {
             }
         }
         Ok(ActivityGuard::configuration(self))
-    }
-
-    async fn validate_and_persist(
-        &self,
-        model: &ModelChoice,
-        reasoning: ReasoningLevel,
-        model_id: String,
-    ) -> Result<(), LocalHostError> {
-        let workspace = LocalWorkspace::open(&self.workspace)?;
-        let definition = self.definition().await?;
-        resolve_runtime(
-            &self.host,
-            RuntimeRequest {
-                definition: &definition,
-                session_id: renoa_kernel::SessionId::from_uuid(self.id),
-                command_id: None,
-                peer_command_id: None,
-                direct_principal: None,
-                model,
-                reasoning,
-                workspace: &workspace,
-                events: None,
-                tools: ToolAccess::Granted,
-            },
-        )
-        .await?;
-        append_selection(
-            self.selection_path.clone(),
-            RuntimeSelection {
-                provider: model.provider(),
-                model: model_id,
-                reasoning,
-            },
-        )
-        .await
     }
 
     pub(crate) async fn definition(

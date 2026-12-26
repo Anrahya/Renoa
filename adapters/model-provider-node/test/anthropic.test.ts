@@ -10,7 +10,7 @@ import { runStream, streamFailure } from "./stream-support.js";
 
 const ANTHROPIC_KEY = { type: "api_key", key: "anthropic-test-key" } as const;
 
-test("Anthropic advertises Claude Haiku 5.5 on its own API", () => {
+test("Anthropic advertises Claude Haiku 5.5, Sonnet 5.6, and Opus 5.6 on its own API", () => {
   const haiku = findCatalogModel("anthropic", "claude-haiku-5-5");
   assert.ok(haiku);
   assert.equal(haiku.model.api, "anthropic-messages");
@@ -18,6 +18,25 @@ test("Anthropic advertises Claude Haiku 5.5 on its own API", () => {
   assert.equal(haiku.model.contextWindow, 1_000_000);
   assert.equal((haiku.model as { compat?: { forceAdaptiveThinking?: boolean } }).compat?.forceAdaptiveThinking, true);
   assert.ok(findCatalogModel("anthropic", "claude-sonnet-5-5"));
+
+  const sonnet56 = findCatalogModel("anthropic", "claude-sonnet-5-6");
+  assert.ok(sonnet56);
+  assert.equal(sonnet56.model.api, "anthropic-messages");
+  assert.equal(sonnet56.model.baseUrl, "https://api.anthropic.com");
+  assert.equal(sonnet56.model.contextWindow, 1_000_000);
+  assert.equal(sonnet56.model.maxTokens, 128_000);
+  assert.deepEqual([...sonnet56.reasoning_levels], ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(
+    (sonnet56.model as { compat?: { forceAdaptiveThinking?: boolean } }).compat?.forceAdaptiveThinking,
+    true,
+  );
+
+  const opus56 = findCatalogModel("anthropic", "claude-opus-5-6");
+  assert.ok(opus56);
+  assert.equal(opus56.model.api, "anthropic-messages");
+  assert.equal(opus56.model.baseUrl, "https://api.anthropic.com");
+  assert.deepEqual([...opus56.reasoning_levels], ["low", "medium", "high", "xhigh", "max"]);
+
   assert.throws(
     () =>
       validateModelSpec(
@@ -27,6 +46,40 @@ test("Anthropic advertises Claude Haiku 5.5 on its own API", () => {
       ),
     /invalid/u,
   );
+});
+
+test("Sonnet 5.6 streams at medium effort with adaptive thinking and effort markers", async () => {
+  const server = await startFakeServer();
+  server.enqueue({ sse: anthropicSse("ready") });
+  const directory = tempDir();
+  try {
+    const records = await runStream({
+      directory: directory.path,
+      provider: "anthropic",
+      modelId: "claude-sonnet-5-6",
+      baseUrl: server.origin,
+      credential: ANTHROPIC_KEY,
+      reasoningLevel: "medium",
+    });
+    assert.ok(records.some((record) => record.event === "completed"));
+    const request = server.requests[0];
+    assert.ok(request);
+    assert.equal(request.url, "/v1/messages?beta=true");
+    assert.equal(request.headers["x-api-key"], "anthropic-test-key");
+    const body = JSON.parse(request.body) as {
+      model?: string;
+      thinking?: { type?: string; block_binding?: { prefix_mismatch_behavior?: string } };
+      messages?: { role?: string; output_config?: { effort?: string } }[];
+    };
+    assert.equal(body.model, "claude-sonnet-5-6");
+    assert.equal(body.thinking?.type, "adaptive");
+    assert.equal(body.thinking?.block_binding?.prefix_mismatch_behavior, "drop_block");
+    assert.deepEqual(body.messages?.map((message) => message.role), ["user", "system"]);
+    assert.equal(body.messages?.at(-1)?.output_config?.effort, "medium");
+  } finally {
+    await server.close();
+    directory.close();
+  }
 });
 
 test("Anthropic requires an API key credential", async () => {

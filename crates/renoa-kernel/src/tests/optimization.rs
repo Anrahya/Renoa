@@ -436,7 +436,7 @@ async fn schema_five_migrates_to_six_releasing_outcomes_and_enforcing_indexes() 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .expect("read pragmas");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert_eq!(free, 0, "released outcome space must be vacuumed");
     assert!(
         pages < pages_before,

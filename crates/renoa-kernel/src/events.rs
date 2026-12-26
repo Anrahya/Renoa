@@ -1,6 +1,10 @@
+mod scoped;
+
+use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) use self::scoped::{load_scoped_event_page, verify_session_events_gapless};
 use crate::{
     CommandId, EventId, Kernel, KernelError, NewEvent, OperationId, SessionId,
     admission::{from_sql_integer, parse_command_id, parse_operation_id},
@@ -67,7 +71,7 @@ impl Kernel {
     ) -> Result<EventPage, KernelError> {
         self.database.with_connection(|connection| {
             let transaction = connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+                .transaction_with_behavior(TransactionBehavior::Deferred)
                 .map_err(sqlite_error)?;
             let page = load_event_page(&transaction, session_id, cursor)?;
             transaction.commit().map_err(sqlite_error)?;
@@ -98,10 +102,19 @@ pub(crate) fn load_event_page(
             high_water,
         });
     }
-    let start = i64::try_from(cursor.next_sequence())
+    load_event_page_from(connection, session_id, high_water, cursor.next_sequence())
+}
+
+pub(super) fn load_event_page_from(
+    connection: &rusqlite::Connection,
+    session_id: SessionId,
+    high_water: u64,
+    start: u64,
+) -> Result<EventPage, KernelError> {
+    let start_i64 = i64::try_from(start)
         .map_err(|error| KernelError::Corrupt(format!("event cursor exceeds i64: {error}")))?;
-    let events = load_events(connection, session_id, start)?;
-    validate_gapless(cursor.next_sequence(), high_water, &events)?;
+    let events = load_events(connection, session_id, start_i64)?;
+    validate_gapless(start, high_water, &events)?;
     Ok(EventPage {
         events,
         next_cursor: EventCursor::new(high_water),
@@ -134,13 +147,38 @@ fn validate_gapless(
     }
 }
 
+pub(super) type EventRow = (String, String, String, i64, String, String);
+
+pub(super) fn read_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    Ok((
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+        row.get::<_, i64>(3)?,
+        row.get::<_, String>(4)?,
+        row.get::<_, String>(5)?,
+    ))
+}
+
+pub(super) fn decode_event_row(row: EventRow) -> Result<SemanticEvent, KernelError> {
+    let (event_id, operation_id, command_id, sequence, kind, payload) = row;
+    Ok(SemanticEvent {
+        event_id: parse_event_id(&event_id)?,
+        operation_id: parse_operation_id(&operation_id)?,
+        command_id: parse_command_id(&command_id)?,
+        sequence: from_sql_integer(sequence, "event sequence")?,
+        kind,
+        payload: serde_json::from_str(&payload).map_err(crate::schema::json_error)?,
+    })
+}
+
 pub(crate) fn load_events(
     connection: &rusqlite::Connection,
     session_id: SessionId,
     start: i64,
 ) -> Result<Vec<SemanticEvent>, KernelError> {
     let mut statement = connection
-        .prepare(
+        .prepare_cached(
             "SELECT e.event_id, e.operation_id, o.command_id,
                     e.sequence, e.kind, e.payload_json
              FROM semantic_events AS e
@@ -151,29 +189,11 @@ pub(crate) fn load_events(
         )
         .map_err(sqlite_error)?;
     let rows = statement
-        .query_map(rusqlite::params![session_id.to_string(), start], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })
+        .query_map(params![session_id.to_string(), start], read_event_row)
         .map_err(sqlite_error)?;
     let mut events = Vec::new();
     for row in rows {
-        let (event_id, operation_id, command_id, sequence, kind, payload) =
-            row.map_err(sqlite_error)?;
-        events.push(SemanticEvent {
-            event_id: parse_event_id(&event_id)?,
-            operation_id: parse_operation_id(&operation_id)?,
-            command_id: parse_command_id(&command_id)?,
-            sequence: from_sql_integer(sequence, "event sequence")?,
-            kind,
-            payload: serde_json::from_str(&payload).map_err(crate::schema::json_error)?,
-        });
+        events.push(decode_event_row(row.map_err(sqlite_error)?)?);
     }
     Ok(events)
 }

@@ -7,8 +7,8 @@ use super::{
     checkpoint_message, validation,
 };
 use crate::context::{
-    CompactionValidationError, ContextInput, ContextPreparation, ContextProjector, ContextStrategy,
-    ContextStrategyError, ExplicitCompactionPreparation,
+    CompactionValidationError, ContextEventScope, ContextInput, ContextPreparation,
+    ContextProjector, ContextStrategy, ContextStrategyError, ExplicitCompactionPreparation,
 };
 
 /// Renoa's researched portable-summary context strategy.
@@ -186,6 +186,10 @@ impl CompactingContextStrategy {
 }
 
 impl ContextStrategy for CompactingContextStrategy {
+    fn event_scope(&self) -> ContextEventScope {
+        ContextEventScope::FromLatestCheckpoint
+    }
+
     fn project(&self, input: ContextInput) -> Result<Vec<Message>, ContextStrategyError> {
         self.projector.project(Self::projected_messages(&input)?)
     }

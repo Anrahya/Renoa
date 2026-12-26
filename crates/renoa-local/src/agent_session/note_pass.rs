@@ -185,11 +185,11 @@ impl AgentSession {
         let earlier = match first {
             Ok(Ok(true)) => {
                 let kernel = Arc::clone(&self.kernel);
-                tokio::task::spawn_blocking(move || kernel.history())
+                tokio::task::spawn_blocking(move || kernel.has_other_history(command))
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .is_none_or(|turns| turns.iter().any(|turn| turn.command_id != command))
+                    .unwrap_or(true)
             }
             Ok(Ok(false)) => false,
             unread => {
@@ -228,12 +228,9 @@ impl AgentSession {
     ) -> Result<Vec<renoa_agent::Message>, LocalHostError> {
         let command = CommandId::from_uuid(command);
         let kernel = Arc::clone(&self.kernel);
-        let messages = tokio::task::spawn_blocking(move || kernel.all_messages()).await??;
-        Ok(messages
-            .into_iter()
-            .filter(|entry| entry.command_id == command)
-            .map(|entry| entry.message)
-            .collect())
+        let messages =
+            tokio::task::spawn_blocking(move || kernel.command_messages(command)).await??;
+        Ok(messages.into_iter().map(|entry| entry.message).collect())
     }
 
     /// This conversation, as the pass's bookkeeping needs it.

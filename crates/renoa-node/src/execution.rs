@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     bridge::{NodeError, NodeRuntime},
-    control::{self, Refusal, Request},
+    control::{self, Refusal, Request, SessionControl},
     live::LiveEvents,
     node_log,
     node_store::ExecutionRecord,
@@ -59,23 +59,22 @@ impl NodeRuntime {
                 return Ok(());
             }
         };
-        node_log::event(
-            "info",
-            "execution_started",
-            &serde_json::json!({
-                "task_id": record.task_id,
-                "command_id": command_id,
-                "target": record.binding.target,
-                "agent_id": record.binding.agent_id,
-                "session_id": record.binding.session_id,
-            }),
-        );
+        let turn_request = match request {
+            Request::Turn => TurnRequest::Turn,
+            Request::Compact => TurnRequest::Compact,
+            Request::Session(control) => {
+                return self
+                    .execute_session_control(&record, agent_id, control, cancellation)
+                    .await;
+            }
+        };
+        log_execution_started(&record);
         let Some(Prepared {
             session,
             workspace,
             synthetic_tools,
             content,
-        }) = self.open_turn(&record, agent_id, request).await?
+        }) = self.open_turn(&record, agent_id, turn_request).await?
         else {
             return Ok(());
         };
@@ -99,7 +98,7 @@ impl NodeRuntime {
             .await?,
         );
         let run = run_request(
-            request,
+            turn_request,
             content,
             &record,
             &session,
@@ -140,6 +139,66 @@ impl NodeRuntime {
         Ok(())
     }
 
+    /// Runs an owner-only session control without opening turn tools or calling
+    /// the model. Pre-cancelled controls finish as cancelled before touching
+    /// the Host.
+    async fn execute_session_control(
+        &self,
+        record: &ExecutionRecord,
+        agent_id: AgentId,
+        control: SessionControl,
+        cancellation: CancellationToken,
+    ) -> Result<(), NodeError> {
+        let command_id = record.command.command_id;
+        if cancellation.is_cancelled() {
+            self.finish_unstarted(command_id, closing_events(LocalTurnOutcome::Cancelled))
+                .await?;
+            return Ok(());
+        }
+        log_execution_started(record);
+        if let Err(error) = self.host.agent_workspace(agent_id).await {
+            self.finish_failed(command_id, error.to_string()).await?;
+            return Ok(());
+        }
+        let session = match self
+            .host
+            .ensure_agent_session(
+                agent_id,
+                &record.binding.workspace,
+                record.binding.session_id,
+            )
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                self.finish_failed(command_id, error.to_string()).await?;
+                return Ok(());
+            }
+        };
+        match control::run_session_control(&session, control, &cancellation).await {
+            Ok(Some(text)) => {
+                self.finish_unstarted(
+                    command_id,
+                    vec![
+                        ExecutionEventKind::AssistantMessage { text },
+                        ExecutionEventKind::ExecutionTerminated {
+                            terminal: ExecutionTerminal::Completed,
+                        },
+                    ],
+                )
+                .await?;
+            }
+            Ok(None) => {
+                self.finish_unstarted(command_id, closing_events(LocalTurnOutcome::Cancelled))
+                    .await?;
+            }
+            Err(error) => {
+                self.finish_failed(command_id, error.to_string()).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Opens the turn of `record`, or ends the command before any turn runs
     /// and returns `None`: as failed when it cannot run, or as completed when
     /// the turn before it took it in as a steer. Its message is then part of
@@ -148,7 +207,7 @@ impl NodeRuntime {
         &self,
         record: &ExecutionRecord,
         agent_id: AgentId,
-        request: Request,
+        request: TurnRequest,
     ) -> Result<Option<Prepared>, NodeError> {
         let command_id = record.command.command_id;
         let mut prepared = match self.prepare(record, agent_id).await {
@@ -170,7 +229,7 @@ impl NodeRuntime {
             self.finish_unstarted(command_id, vec![completed]).await?;
             return Ok(None);
         }
-        if request == Request::Turn {
+        if request == TurnRequest::Turn {
             match turn_content(&self.host, &record.command, &prepared.workspace).await {
                 Ok(content) => prepared.content = content,
                 Err(error) => {
@@ -312,12 +371,33 @@ async fn while_offering<T>(run: impl Future<Output = T>, offers: impl Future<Out
     }
 }
 
+fn log_execution_started(record: &ExecutionRecord) {
+    node_log::event(
+        "info",
+        "execution_started",
+        &serde_json::json!({
+            "task_id": record.task_id,
+            "command_id": record.command.command_id,
+            "target": record.binding.target,
+            "agent_id": record.binding.agent_id,
+            "session_id": record.binding.session_id,
+        }),
+    );
+}
+
+/// A command that runs against the Host turn or compaction loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnRequest {
+    Turn,
+    Compact,
+}
+
 /// Runs one admitted command on its session. A turn observes when its text was
 /// received and receives `content`; a compaction needs only the command's
 /// identity. The inner result is the Host's outcome, the outer one a failure
 /// of the node itself.
 async fn run_request(
-    request: Request,
+    request: TurnRequest,
     content: Vec<ContentBlock>,
     record: &ExecutionRecord,
     session: &AgentSession,
@@ -326,7 +406,7 @@ async fn run_request(
 ) -> Result<Result<LocalTurnOutcome, LocalHostError>, NodeError> {
     let command = &record.command;
     Ok(match request {
-        Request::Turn => {
+        TurnRequest::Turn => {
             let observation =
                 TurnObservation::now().map_err(|error| NodeError::Task(error.to_string()))?;
             let observation = origin::observed(command, observation);
@@ -341,7 +421,7 @@ async fn run_request(
                 )
                 .await
         }
-        Request::Compact => {
+        TurnRequest::Compact => {
             session
                 .execute_compaction_with_cancellation(
                     command.command_id.as_uuid(),
@@ -359,14 +439,10 @@ fn session_events(
     synthetic_activity_tools: &HashSet<String>,
 ) -> Result<Vec<ExecutionEventKind>, NodeError> {
     let history = session
-        .history()
+        .command_history(command_id.as_uuid())
         .map_err(|error| NodeError::Task(format!("Host history projection failed: {error}")))?;
-    let kernel_command = renoa_kernel::CommandId::from_uuid(command_id.as_uuid());
     project_history(
-        history
-            .into_iter()
-            .filter(|entry| entry.command_id == kernel_command)
-            .map(|entry| entry.message),
+        history.into_iter().map(|entry| entry.message),
         synthetic_activity_tools,
     )
 }

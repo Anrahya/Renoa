@@ -30,6 +30,28 @@ val renoaVersionCode: Int =
         parts[0] * 1_000_000 + parts[1] * 1_000 + parts[2]
     } ?: 1
 
+/**
+ * Release APK signing, read from Gradle properties or environment variables (never in git).
+ * If all four values are provided, `assembleRelease` signs the APK; a partial configuration fails
+ * early so a typo never silently produces an unsigned release artifact.
+ */
+fun releaseSigningProp(prop: String, env: String): String? =
+    providers.gradleProperty(prop).orNull?.takeIf { it.isNotBlank() }
+        ?: providers.environmentVariable(env).orNull?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile: String? = releaseSigningProp("renoa.signingStoreFile", "RENOA_RELEASE_STORE_FILE")
+val releaseStorePassword: String? = releaseSigningProp("renoa.signingStorePassword", "RENOA_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias: String? = releaseSigningProp("renoa.signingKeyAlias", "RENOA_RELEASE_KEY_ALIAS")
+val releaseKeyPassword: String? = releaseSigningProp("renoa.signingKeyPassword", "RENOA_RELEASE_KEY_PASSWORD")
+val releaseSigningInputs = listOf(releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
+val hasReleaseSigning: Boolean = releaseSigningInputs.all { it != null }
+if (releaseSigningInputs.any { it != null } && !hasReleaseSigning) {
+    throw GradleException("Partial Android release signing config; set store file, store password, key alias, and key password together.")
+}
+if (releaseStoreFile != null && !File(releaseStoreFile).isFile) {
+    throw GradleException("Android release keystore not found at $releaseStoreFile")
+}
+
 android {
     namespace = "live.renoa.app"
     compileSdk = 37
@@ -50,11 +72,25 @@ android {
         firebaseResources(googleServices, "live.renoa.app").forEach { (name, value) -> resValue("string", name, value) }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = File(requireNotNull(releaseStoreFile))
+                storePassword = requireNotNull(releaseStorePassword)
+                keyAlias = requireNotNull(releaseKeyAlias)
+                keyPassword = requireNotNull(releaseKeyPassword)
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

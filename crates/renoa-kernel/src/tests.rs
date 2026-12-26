@@ -7,6 +7,7 @@ use tempfile::tempdir;
 
 mod optimization;
 mod request_release;
+mod scoped_events;
 mod steering;
 
 use crate::{

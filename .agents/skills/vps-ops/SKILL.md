@@ -27,21 +27,32 @@ curl -fsS -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
   https://ops.renoa.live/v1/status
 ```
 
-### 2. Deploy a published GitHub release tag (`vX.Y.Z`)
+### 2. Cut a release and deploy (`vX.Y.Z`, including Android in-app update)
 
-Always wait for `.github/workflows/release.yml` to finish publishing the GitHub Release for `vX.Y.Z` first, then start the async deploy job and poll until `status` is `succeeded` or `failed`:
+Pushing a `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which builds the VPS archive, Linux `.deb`, and release-signed Android APK + `android.json` in parallel and publishes one atomic GitHub Release with unified `SHA256SUMS`. Wait for the Release workflow to complete before calling `/v1/deploy`:
 
 ```bash
-# Start deploy (returns 202 Accepted immediately with job_id; idempotent for same tag)
+# 1. Tag main and push (triggers Release workflow: server + Linux .deb + signed Android APK)
+git tag v0.56.0 && git push origin v0.56.0
+
+# 2. Wait for the Release workflow run to finish
+gh run list --workflow=release.yml --limit 1
+gh run watch <run-id>
+
+# 3. Start async VPS deploy (returns 202 Accepted with job_id; idempotent for same tag)
+#    renoa-deploy also places renoa-X.Y.Z.apk + android.json at https://renoa.live/app/android.json
 job_id=$(curl -fsS -X POST \
   -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"tag":"v0.55.0"}' \
+  -d '{"tag":"v0.56.0"}' \
   https://ops.renoa.live/v1/deploy | python3 -c 'import json,sys; print(json.load(sys.stdin)["job_id"])')
 
-# Poll job until completion (avoids Cloudflare 100s timeout during turn drain)
+# 4. Poll job until completion (avoids Cloudflare 100s timeout during turn drain)
 curl -fsS -H "Authorization: Bearer $RENOA_OPS_TOKEN" \
   "https://ops.renoa.live/v1/deploy/$job_id"
+
+# 5. Confirm the Android app update endpoint serves the new version
+curl -fsS https://renoa.live/app/android.json
 ```
 
 Check the latest deploy job at any time with:

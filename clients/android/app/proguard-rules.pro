@@ -16,7 +16,7 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# Keep Kotlin reflection metadata if retained by libraries, silence harmless missing optional refs.
+# Silence harmless optional TLS provider references from OkHttp/Conscrypt/BouncyCastle.
 -dontwarn org.bouncycastle.**
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**

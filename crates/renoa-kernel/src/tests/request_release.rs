@@ -284,7 +284,7 @@ async fn schema_three_releases_finished_requests_and_reclaims_their_space() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .expect("read upgraded storage");
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert_eq!(free, 0, "the released space is returned");
     assert!(pages < pages_before, "{pages} pages, {pages_before} before");
 }
