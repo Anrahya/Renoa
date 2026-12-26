@@ -370,6 +370,118 @@ async fn interrupted_summary_replays_the_exact_intent_then_activates_once() {
     assert_eq!(requests[1], requests[2]);
 }
 
+struct PingTool(renoa_agent::ToolSpec);
+
+impl renoa_agent::Tool for PingTool {
+    fn spec(&self) -> &renoa_agent::ToolSpec {
+        &self.0
+    }
+
+    fn execute(
+        &self,
+        _call: renoa_agent::ToolCall,
+        _cancellation: tokio_util::sync::CancellationToken,
+        _updates: renoa_agent::ToolUpdates,
+    ) -> renoa_agent::BoxFuture<'_, Result<renoa_agent::ToolOutput, renoa_agent::ToolError>> {
+        Box::pin(async {
+            Ok(renoa_agent::ToolOutput {
+                content: vec![ContentBlock::text("tool done")],
+                details: None,
+                is_error: false,
+                closing: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn compacting_strategy_scopes_reads_to_checkpoint_boundary_and_preserves_mid_turn_anchor() {
+    use renoa_agent::{AssistantContent, ToolCall, ToolSpec};
+    use renoa_agent_loop::{
+        AgentLoopConfig, AgentToolBinding, ContextBinding, ContextEventScope, ContextStrategy,
+        ModelBinding, build_runtime,
+    };
+    use renoa_kernel::EffectRecovery;
+
+    let strategy = compaction_support::compacting_strategy(Arc::new(ThresholdSizer), nz32(2));
+    assert_eq!(
+        strategy.event_scope(),
+        ContextEventScope::FromLatestCheckpoint
+    );
+
+    let directory = tempdir().expect("temporary directory");
+    let database = directory.path().join("kernel.sqlite3");
+    let kernel = Kernel::open(&database).expect("open kernel");
+    let session_id = create_session(&kernel);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let tool_call_response = renoa_agent::ModelResponse {
+        content: vec![AssistantContent::ToolCall {
+            call: ToolCall {
+                id: "call_1".to_owned(),
+                name: "ping".to_owned(),
+                arguments: serde_json::json!({}),
+                thought_signature: None,
+                namespace: None,
+            },
+        }],
+        stop_reason: renoa_agent::StopReason::ToolUse,
+        usage: None,
+        metadata: renoa_agent::AssistantMetadata::default(),
+    };
+    let model = Arc::new(ScriptedModel::new(
+        [
+            Script::response(text_response("Answer one.")),
+            Script::response(text_response(SUMMARY)),
+            Script::response(tool_call_response),
+            Script::response(text_response(SUMMARY)),
+            Script::response(text_response("Answer two.")),
+            Script::response(text_response(SUMMARY)),
+            Script::response(text_response("Answer three.")),
+        ],
+        Arc::clone(&requests),
+    ));
+    let tool = Arc::new(PingTool(ToolSpec {
+        name: "ping".to_owned(),
+        description: "ping".to_owned(),
+        input_schema: serde_json::json!({"type": "object"}),
+    }));
+    let runtime = build_runtime(
+        AgentLoopConfig::new("Test scoped compaction.", nz32(6), nz32(2)),
+        ContextBinding::new("test-scoped-compaction-v1", Arc::new(strategy)),
+        ModelBinding::new("model-v1", model, EffectRecovery::SafeToReplay),
+        vec![AgentToolBinding::new(
+            "tool-ping-v1",
+            tool,
+            EffectRecovery::SafeToReplay,
+        )],
+    )
+    .expect("build runtime");
+
+    submit_and_drive(&kernel, session_id, &runtime, "First prompt.").await;
+    submit_and_drive(&kernel, session_id, &runtime, "Second prompt.").await;
+    submit_and_drive(&kernel, session_id, &runtime, "Third prompt.").await;
+
+    let sent = requests.lock().expect("requests");
+    let turn2_final = &sent[4];
+    assert!(
+        turn2_final
+            .messages
+            .iter()
+            .any(|msg| matches!(msg, Message::User { content } if content.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "Second prompt.")))),
+        "mid-turn compaction must preserve active operation's user anchor: {:?}",
+        turn2_final.messages
+    );
+    let turn3 = sent.last().expect("turn 3 request");
+    assert!(
+        turn3
+            .messages
+            .iter()
+            .any(|msg| matches!(msg, Message::User { content } if content.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains("[CONTEXT CHECKPOINT]"))))),
+        "turn 3 must include active checkpoint"
+    );
+    assert_eq!(checkpoint_count(&kernel, session_id), 3);
+}
+
 fn checkpoint_count(kernel: &Kernel, session_id: renoa_kernel::SessionId) -> usize {
     kernel
         .events_after(session_id, EventCursor::START)

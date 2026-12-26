@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::{ops::ControlFlow, time::Duration};
 
 use renoa_agent::{ContentBlock, Message, TokenUsage};
 use renoa_agent_loop::{AgentCommand, COMPACTION_RESULT_EVENT_KIND, MESSAGE_EVENT_KIND};
 use renoa_kernel::{
-    CancellationId, Command, CommandId, DriveResult, EventCursor, KernelError, OperationId,
-    OperationOutcome, Runtime,
+    CancellationId, Command, CommandId, DriveResult, KernelError, OperationId, OperationOutcome,
+    Runtime,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -277,25 +277,18 @@ impl LocalSession {
             }
             return Ok(PromptAdmission::Admitted(command));
         }
-        let commands = self.kernel.session_commands_rev(self.session_id)?;
-        if let Some((operation_id, stored)) = commands
-            .iter()
-            .find(|(_, cmd)| cmd.command_id() == command_id)
-        {
-            let command = decode_command(*operation_id, stored)?;
-            if command.prompt_content() != Some(content) {
-                return Err(command_conflict(command_id, *operation_id));
-            }
-            return Ok(PromptAdmission::Admitted(command));
-        }
-        let previous_observed_at = commands
-            .iter()
-            .map(|(op_id, cmd)| decode_command(*op_id, cmd))
-            .find_map(|command| match command {
-                Ok(command) => command.observed_at_unix_ms().map(Ok),
-                Err(error) => Some(Err(error)),
-            })
-            .transpose()?;
+        let previous_observed_at =
+            self.kernel
+                .visit_session_commands_rev(self.session_id, |operation_id, stored| {
+                    match decode_command(operation_id, &stored) {
+                        Ok(command) => match command.observed_at_unix_ms() {
+                            Some(observed_at) => ControlFlow::Break(Ok(observed_at)),
+                            None => ControlFlow::Continue(()),
+                        },
+                        Err(error) => ControlFlow::Break(Err(error)),
+                    }
+                })?
+                .transpose()?;
         Ok(PromptAdmission::New {
             previous_observed_at,
         })
@@ -307,20 +300,29 @@ impl LocalSession {
         &self,
         mut keep: impl FnMut(CommandId, &AgentCommand) -> Result<bool, E>,
     ) -> Result<Result<Option<i64>, E>, LocalSessionError> {
-        let commands = self.kernel.session_commands_rev(self.session_id)?;
-        for (operation_id, stored) in commands {
-            let command_id = stored.command_id();
-            let command = decode_command(operation_id, &stored)?;
-            let Some(observed_at) = command.observed_at_unix_ms() else {
-                continue;
-            };
-            match keep(command_id, &command) {
-                Ok(true) => return Ok(Ok(Some(observed_at))),
-                Ok(false) => {}
-                Err(error) => return Ok(Err(error)),
-            }
+        let found =
+            self.kernel
+                .visit_session_commands_rev(self.session_id, |operation_id, stored| {
+                    let command_id = stored.command_id();
+                    let command = match decode_command(operation_id, &stored) {
+                        Ok(command) => command,
+                        Err(error) => return ControlFlow::Break(Err(error)),
+                    };
+                    let Some(observed_at) = command.observed_at_unix_ms() else {
+                        return ControlFlow::Continue(());
+                    };
+                    match keep(command_id, &command) {
+                        Ok(true) => ControlFlow::Break(Ok(Ok(observed_at))),
+                        Ok(false) => ControlFlow::Continue(()),
+                        Err(error) => ControlFlow::Break(Ok(Err(error))),
+                    }
+                })?;
+        match found {
+            None => Ok(Ok(None)),
+            Some(Err(error)) => Err(error),
+            Some(Ok(Ok(observed_at))) => Ok(Ok(Some(observed_at))),
+            Some(Ok(Err(error))) => Ok(Err(error)),
         }
-        Ok(Ok(None))
     }
 
     /// Returns the newest durable provider usage or post-compaction estimate.
@@ -329,35 +331,33 @@ impl LocalSession {
     ///
     /// Returns storage, payload decoding, or checked token-arithmetic failures.
     pub fn latest_context_tokens(&self) -> Result<Option<u64>, LocalSessionError> {
-        let mut latest = None;
-        for event in self
-            .kernel
-            .events_after(self.session_id, EventCursor::START)?
-            .events
-        {
-            if event.kind == MESSAGE_EVENT_KIND {
-                let message =
-                    serde_json::from_value::<Message>(event.payload).map_err(|source| {
-                        LocalSessionError::MessageInvalid {
+        let found = self.kernel.visit_events_rev(
+            self.session_id,
+            &[MESSAGE_EVENT_KIND, COMPACTION_RESULT_EVENT_KIND],
+            |event| {
+                if event.kind == MESSAGE_EVENT_KIND {
+                    match serde_json::from_value::<Message>(event.payload) {
+                        Ok(Message::Assistant { usage, .. }) => ControlFlow::Break(match usage {
+                            Some(usage) => context_tokens(usage)
+                                .ok_or(LocalSessionError::TokenUsageOverflow(event.operation_id))
+                                .map(Some),
+                            None => Ok(None),
+                        }),
+                        Ok(_) => ControlFlow::Continue(()),
+                        Err(source) => ControlFlow::Break(Err(LocalSessionError::MessageInvalid {
                             operation_id: event.operation_id,
                             source,
-                        }
-                    })?;
-                if let Message::Assistant { usage, .. } = message {
-                    latest = match usage {
-                        Some(usage) => Some(
-                            context_tokens(usage)
-                                .ok_or(LocalSessionError::TokenUsageOverflow(event.operation_id))?,
-                        ),
-                        None => None,
-                    };
+                        })),
+                    }
+                } else {
+                    ControlFlow::Break(
+                        decode_compaction_result(event.operation_id, event.payload)
+                            .map(|result| Some(result.estimated_input_tokens())),
+                    )
                 }
-            } else if event.kind == COMPACTION_RESULT_EVENT_KIND {
-                let result = decode_compaction_result(event.operation_id, event.payload)?;
-                latest = Some(result.estimated_input_tokens());
-            }
-        }
-        Ok(latest)
+            },
+        )?;
+        found.unwrap_or(Ok(None))
     }
 
     fn admitted_outcome(

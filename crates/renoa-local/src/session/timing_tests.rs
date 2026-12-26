@@ -122,3 +122,101 @@ fn reused_command_id_with_different_prompt_still_conflicts() {
         Err(LocalSessionError::CommandConflict { .. })
     ));
 }
+
+#[test]
+fn command_history_messages_and_has_other_history_respect_receipted_operations() {
+    use renoa_agent::Message;
+    use renoa_agent_loop::{MESSAGE_EVENT_KIND, RECEIPTED_EVENT_KIND};
+    use renoa_kernel::{
+        Checkpoint, LoopBinding, LoopDecision, LoopError, LoopInput, LoopPlugin, NewEvent, Runtime,
+    };
+    use std::sync::Arc;
+
+    struct EmitLoop;
+    impl LoopPlugin for EmitLoop {
+        fn decide(&self, input: LoopInput) -> Result<LoopDecision, LoopError> {
+            let receipted = input
+                .command
+                .content()
+                .get("receipted")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let mut events = vec![NewEvent::new(
+                MESSAGE_EVENT_KIND,
+                serde_json::to_value(Message::user_text("hi")).expect("user"),
+            )];
+            if receipted {
+                events.push(NewEvent::new(RECEIPTED_EVENT_KIND, serde_json::json!({})));
+            }
+            Ok(LoopDecision::Complete {
+                checkpoint: Checkpoint::new(1, serde_json::json!({})),
+                events,
+            })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let directory = tempdir().expect("temporary directory");
+    let session = session(directory.path());
+    let runtime = Runtime::new(
+        LoopBinding::new("emit", "1", Arc::new(EmitLoop)),
+        1,
+        "emit-1",
+        Vec::new(),
+    )
+    .expect("runtime");
+
+    let receipted_cmd = CommandId::new();
+    admit(
+        &session,
+        receipted_cmd,
+        &serde_json::json!({ "receipted": true }),
+    );
+    rt.block_on(session.kernel.drive(session.session_id, &runtime))
+        .expect("drive receipted");
+
+    let normal_cmd = CommandId::new();
+    admit(
+        &session,
+        normal_cmd,
+        &serde_json::json!({ "receipted": false }),
+    );
+    rt.block_on(session.kernel.drive(session.session_id, &runtime))
+        .expect("drive normal");
+
+    // Receipted command is hidden from command_history, visible in command_messages,
+    // and does NOT count as earlier visible conversation history for normal_cmd.
+    assert!(
+        session
+            .command_history(receipted_cmd)
+            .expect("receipted history")
+            .is_empty()
+    );
+    assert_eq!(
+        session
+            .command_messages(receipted_cmd)
+            .expect("receipted messages")
+            .len(),
+        1
+    );
+    assert_eq!(
+        session
+            .command_history(normal_cmd)
+            .expect("normal history")
+            .len(),
+        1
+    );
+    assert!(
+        !session
+            .has_other_history(normal_cmd)
+            .expect("only earlier command is receipted")
+    );
+    assert!(
+        session
+            .has_other_history(CommandId::new())
+            .expect("normal_cmd counts as visible history")
+    );
+}

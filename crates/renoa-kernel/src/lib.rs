@@ -38,8 +38,8 @@ pub use inspection::{AdmittedOperation, CommandOperation, CommandStanding};
 pub use observation::{OperationObservation, SessionObservation, observe_session};
 pub use runtime::{
     Checkpoint, EffectAdapter, EffectBatchFacts, EffectBinding, EffectCompletion, EffectFact,
-    EffectFuture, EffectInvocation, EffectOutcome, EffectRecovery, EffectRequest, LoopBinding,
-    LoopDecision, LoopError, LoopInput, LoopPlugin, NewEvent, Runtime, RuntimeError,
+    EffectFuture, EffectInvocation, EffectOutcome, EffectRecovery, EffectRequest, EventScope,
+    LoopBinding, LoopDecision, LoopError, LoopInput, LoopPlugin, NewEvent, Runtime, RuntimeError,
     RuntimeManifest, SettledEffect, SettledEffectBatch, UnknownEffectAbandonment,
     UnknownEffectInput, UnsettledEffect,
 };

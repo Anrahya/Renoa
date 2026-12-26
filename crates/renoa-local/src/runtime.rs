@@ -7,9 +7,9 @@ use std::{
 use renoa_agent::Message;
 use renoa_agent_loop::{
     AgentLoopBuildError, AgentLoopConfig, AgentToolBinding, CodeModeBinding,
-    CompactingContextStrategy, CompactionLimitsError, ContextBinding, ContextInput, ContextSizer,
-    ContextStrategy, ContextStrategyError, ModelBinding, build_runtime as build_agent_runtime,
-    build_runtime_with_code_mode as build_code_mode_runtime,
+    CompactingContextStrategy, CompactionLimitsError, ContextBinding, ContextEventScope,
+    ContextInput, ContextSizer, ContextStrategy, ContextStrategyError, ModelBinding,
+    build_runtime as build_agent_runtime, build_runtime_with_code_mode as build_code_mode_runtime,
     build_runtime_with_code_mode_and_events as build_observed_code_mode_runtime,
     build_runtime_with_events as build_observed_agent_runtime,
 };
@@ -325,6 +325,10 @@ pub(crate) async fn build_memory_job_runtime(
 struct OwnJobOnly;
 
 impl ContextStrategy for OwnJobOnly {
+    fn event_scope(&self) -> ContextEventScope {
+        ContextEventScope::ActiveOperation
+    }
+
     fn project(&self, input: ContextInput) -> Result<Vec<Message>, ContextStrategyError> {
         let active = input.active_operation_id();
         Ok(input

@@ -239,8 +239,39 @@ impl LoopError {
     }
 }
 
+/// Which slice of a session's semantic event journal a loop decision needs.
+///
+/// The kernel always verifies that the full session journal is gapless before
+/// delivering a scoped slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EventScope {
+    /// Every semantic event in the session from sequence 0.
+    FullSession,
+    /// Only the semantic events recorded by the active operation.
+    ActiveOperation,
+    /// Semantic events starting from the boundary operation of the newest
+    /// checkpoint event of `checkpoint_kind` whose JSON payload carries a
+    /// `u64` sequence in `boundary_field`, always including the full active
+    /// operation. Falls back to [`Self::FullSession`] when no valid advancing
+    /// checkpoint exists or when an earlier checkpoint falls inside the window.
+    FromCheckpoint {
+        checkpoint_kind: &'static str,
+        boundary_field: &'static str,
+    },
+}
+
 /// A pure decision producer. External capabilities are unavailable here.
 pub trait LoopPlugin: Send + Sync {
+    /// Declares which slice of the session's semantic event journal the loop
+    /// needs for the active operation at `checkpoint`.
+    ///
+    /// Defaults to [`EventScope::FullSession`] so every existing plugin sees
+    /// the complete history unchanged.
+    fn event_scope(&self, _checkpoint: Option<&Checkpoint>) -> EventScope {
+        EventScope::FullSession
+    }
+
     /// Produces the next state transition from an owned durable snapshot.
     ///
     /// # Errors

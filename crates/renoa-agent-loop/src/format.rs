@@ -38,6 +38,8 @@ const RECEIPTED_EVENT_PREFIX: &str = "renoa.agent.receipted.";
 /// Versioned semantic-event kind carrying one activated portable summary.
 pub const CONTEXT_CHECKPOINT_EVENT_KIND: &str = "renoa.agent.context-checkpoint.v1";
 const CONTEXT_CHECKPOINT_EVENT_PREFIX: &str = "renoa.agent.context-checkpoint.";
+/// JSON field on [`CONTEXT_CHECKPOINT_EVENT_KIND`] naming the last covered message sequence.
+pub(crate) const CONTEXT_CHECKPOINT_BOUNDARY_FIELD: &str = "covered_through_sequence";
 /// Versioned semantic-event kind carrying the durable result of explicit compaction.
 pub const COMPACTION_RESULT_EVENT_KIND: &str = "renoa.agent.compaction-result.v1";
 const COMPACTION_RESULT_EVENT_PREFIX: &str = "renoa.agent.compaction-result.";

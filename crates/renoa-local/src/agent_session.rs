@@ -139,6 +139,21 @@ impl AgentSession {
         Ok(self.kernel.history()?)
     }
 
+    /// Returns the kernel-backed transcript of one command for surface
+    /// projection, leaving out a receipted operation's exchange.
+    ///
+    /// # Errors
+    ///
+    /// Returns durable history corruption or storage failures.
+    pub fn command_history(
+        &self,
+        request_id: Uuid,
+    ) -> Result<Vec<LocalHistoryEntry>, LocalHostError> {
+        Ok(self
+            .kernel
+            .command_history(renoa_kernel::CommandId::from_uuid(request_id))?)
+    }
+
     /// Returns an owned snapshot of selectable model configuration.
     ///
     /// # Errors

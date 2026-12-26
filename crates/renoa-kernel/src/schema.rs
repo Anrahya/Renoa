@@ -8,8 +8,13 @@ use crate::{
     unknown_effect::{RESOLVED_UNKNOWN_BATCHES, require_resolved_table_installed},
 };
 
-pub(crate) const SCHEMA_VERSION: u32 = 7;
+pub(crate) const SCHEMA_VERSION: u32 = 8;
 pub(crate) const OPERATION_STATE_VERSION: u32 = 1;
+
+const SEMANTIC_EVENT_INDEXES: &str = "CREATE INDEX IF NOT EXISTS semantic_events_operation_sequence
+        ON semantic_events(session_id, operation_id, sequence);
+     CREATE INDEX IF NOT EXISTS semantic_events_kind_sequence
+        ON semantic_events(session_id, kind, sequence);";
 
 const SCHEMA: &str = "CREATE TABLE agents (
         agent_id TEXT PRIMARY KEY NOT NULL
@@ -289,7 +294,10 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), KernelError>
         if version <= 5 {
             request_release::migrate_v5_to_v6(connection)?;
         }
-        migrate_v6_to_v7(connection)?;
+        if version <= 6 {
+            migrate_v6_to_v7(connection)?;
+        }
+        migrate_v7_to_v8(connection)?;
         validate_current(connection)?;
         enable_wal(connection)?;
         return Ok(());
@@ -303,6 +311,9 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), KernelError>
         .map_err(sqlite_error)?;
     transaction
         .execute_batch(RESOLVED_UNKNOWN_BATCHES)
+        .map_err(sqlite_error)?;
+    transaction
+        .execute_batch(SEMANTIC_EVENT_INDEXES)
         .map_err(sqlite_error)?;
     request_release::install(&transaction)?;
     transaction
@@ -337,7 +348,47 @@ fn enable_wal(connection: &Connection) -> Result<(), KernelError> {
 fn validate_current(connection: &Connection) -> Result<(), KernelError> {
     validate_database(connection)?;
     request_release::require_installed(connection)?;
-    require_resolved_table_installed(connection)
+    require_resolved_table_installed(connection)?;
+    require_semantic_event_indexes(connection)
+}
+
+fn require_semantic_event_indexes(connection: &Connection) -> Result<(), KernelError> {
+    for name in [
+        "semantic_events_operation_sequence",
+        "semantic_events_kind_sequence",
+    ] {
+        let present: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'index' AND name = ?1
+                 )",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_error)?;
+        if !present {
+            return Err(KernelError::Corrupt(format!(
+                "kernel database is missing required index `{name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Schema 8 adds covering indexes on `semantic_events` for operation-scoped
+/// and kind-scoped reads; no existing row changes.
+fn migrate_v7_to_v8(connection: &mut Connection) -> Result<(), KernelError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sqlite_error)?;
+    transaction
+        .execute_batch(SEMANTIC_EVENT_INDEXES)
+        .map_err(sqlite_error)?;
+    transaction
+        .pragma_update(None, "user_version", 8_u32)
+        .map_err(sqlite_error)?;
+    transaction.commit().map_err(sqlite_error)
 }
 
 /// Schema 7 adds the table tracking unknown-effect batches resolved by the loop;
@@ -522,7 +573,7 @@ mod tests {
         assert_eq!(pragma_text(&connection, "journal_mode"), "wal");
         assert_eq!(pragma_integer(&connection, "synchronous"), 2);
         assert_eq!(pragma_integer(&connection, "busy_timeout"), 5_000);
-        assert_eq!(pragma_integer(&connection, "user_version"), 7);
+        assert_eq!(pragma_integer(&connection, "user_version"), 8);
     }
 
     #[test]
@@ -678,7 +729,7 @@ mod tests {
         drop(migrated);
 
         let connection = open_connection(&database).expect("inspect migration");
-        assert_eq!(pragma_integer(&connection, "user_version"), 7);
+        assert_eq!(pragma_integer(&connection, "user_version"), 8);
         let cancellation_table: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_schema
@@ -875,7 +926,7 @@ mod tests {
         let migrated = Kernel::open(&database).expect("upgrade schema 6 to 7");
         drop(migrated);
         let connection = open_connection(&database).expect("reopen migrated db");
-        assert_eq!(pragma_integer(&connection, "user_version"), 7);
+        assert_eq!(pragma_integer(&connection, "user_version"), 8);
         let table_exists: i64 = connection
             .query_row(
                 "SELECT count(*) FROM sqlite_master
@@ -885,6 +936,75 @@ mod tests {
             )
             .expect("check table");
         assert_eq!(table_exists, 1);
+    }
+
+    #[test]
+    fn schema_seven_migrates_to_eight_and_uses_semantic_event_indexes() {
+        let directory = tempdir().expect("temporary directory");
+        let database = directory.path().join("kernel.sqlite3");
+        let kernel = Kernel::open(&database).expect("create current database");
+        drop(kernel);
+
+        let connection = open_connection(&database).expect("open raw db");
+        connection
+            .execute_batch(
+                "DROP INDEX semantic_events_operation_sequence;
+                 DROP INDEX semantic_events_kind_sequence;
+                 PRAGMA user_version = 7;",
+            )
+            .expect("represent schema 7");
+        drop(connection);
+
+        let migrated = Kernel::open(&database).expect("upgrade schema 7 to 8");
+        drop(migrated);
+        let connection = open_connection(&database).expect("reopen migrated db");
+        assert_eq!(pragma_integer(&connection, "user_version"), 8);
+        let op_plan: String = connection
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT MIN(sequence) FROM semantic_events
+                 WHERE session_id = 's' AND operation_id = 'o'",
+                [],
+                |row| row.get(3),
+            )
+            .expect("explain op query");
+        assert!(
+            op_plan.contains("semantic_events_operation_sequence"),
+            "expected operation covering index, got: {op_plan}"
+        );
+        let kind_plan: String = connection
+            .query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT sequence, payload_json FROM semantic_events
+                 WHERE session_id = 's' AND kind = 'k'
+                 ORDER BY sequence DESC LIMIT 2",
+                [],
+                |row| row.get(3),
+            )
+            .expect("explain kind query");
+        assert!(
+            kind_plan.contains("semantic_events_kind_sequence"),
+            "expected kind index, got: {kind_plan}"
+        );
+    }
+
+    #[test]
+    fn schema_eight_fails_closed_when_semantic_event_index_is_missing() {
+        let directory = tempdir().expect("temporary directory");
+        let database = directory.path().join("kernel.sqlite3");
+        let kernel = Kernel::open(&database).expect("create current database");
+        drop(kernel);
+
+        let connection = open_connection(&database).expect("open raw db");
+        connection
+            .execute_batch("DROP INDEX semantic_events_kind_sequence;")
+            .expect("drop required index");
+        drop(connection);
+
+        assert!(matches!(
+            Kernel::open(&database),
+            Err(crate::KernelError::Corrupt(_))
+        ));
     }
 
     fn pragma_integer(connection: &rusqlite::Connection, name: &str) -> i64 {
