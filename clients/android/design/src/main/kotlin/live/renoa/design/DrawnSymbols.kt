@@ -62,9 +62,3 @@ internal val CardStack = DrawnSymbol(26f, 27.4f) {
     val stack = union(round(1f, 7.2f, 25f, 26.4f, 4.6f), round(3.7f, 3.9f, 22.3f, 5.8f, 1.7f, 0.3f))
     union(stack, round(6f, 1f, 20f, 2.6f, 1.3f, 0.3f))
 }
-
-/** `hexagon.fill`: Renoa's tab, a pointy-topped hexagon with a round window in its middle. */
-internal val Hexagon = DrawnSymbol(26f, 28f) {
-    val hex = tail(13f, 1f, 24.4f, 7.5f, 24.4f, 20.5f, 13f, 27f, 1.6f, 20.5f, 1.6f, 7.5f)
-    Path().apply { op(hex, Path().apply { addOval(Rect(Offset(13f, 14f), 3.6f)) }, PathOperation.Difference) }
-}

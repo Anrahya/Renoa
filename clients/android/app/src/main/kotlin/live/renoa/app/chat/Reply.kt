@@ -38,6 +38,7 @@ import com.mikepenz.markdown.model.rememberStreamingMarkdownState
 import live.renoa.app.theme.Renoa
 import live.renoa.app.theme.RenoaShapes
 import live.renoa.app.theme.RenoaType
+import live.renoa.design.Palette
 
 /**
  * A finished reply, [text] as [parsed], rendered as markdown in Renoa's type and colours, with its
@@ -126,12 +127,19 @@ private class Look(
 @Composable
 private fun ReplyStyle(links: ReferenceLinkHandler, diagrams: ReplyDiagrams, arriving: Boolean, content: @Composable (Look) -> Unit) {
     val colors = Renoa.colors
+    val codeSurface = Palette.codeBackground
     val body = RenoaType.Body.copy(color = colors.foreground)
     val heading = RenoaType.Heading.copy(color = colors.foreground)
     val code = RenoaType.Code.copy(color = colors.foreground)
     val inlineCode = code.copy(fontSize = 14.sp, lineHeight = body.lineHeight)
     val markdownColors =
-        markdownColor(text = colors.foreground, codeBackground = colors.background, inlineCodeBackground = colors.background, dividerColor = colors.border, tableBackground = colors.background)
+        markdownColor(
+            text = colors.foreground,
+            codeBackground = codeSurface,
+            inlineCodeBackground = codeSurface,
+            dividerColor = colors.border,
+            tableBackground = Palette.surface,
+        )
     val typography =
         markdownTypography(
             h1 = heading.copy(fontSize = 20.sp, lineHeight = 26.sp),
@@ -153,13 +161,20 @@ private fun ReplyStyle(links: ReferenceLinkHandler, diagrams: ReplyDiagrams, arr
             alertTitle = body.copy(color = colors.foreground, fontWeight = FontWeight.SemiBold),
         )
     val shared = LocalSharedFiles.current
+    val library = LocalLibraryLinks.current
     val annotator =
-        remember(links, inlineCode, markdownColors, shared != null) {
+        remember(links, inlineCode, markdownColors, shared != null, library != null) {
             val highlight = SpanStyle(color = markdownColors.highlightText, background = markdownColors.highlightBackground)
-            ReplyAnnotator(inlineCode.copy(background = colors.background).toSpanStyle(), highlight, links, shares = shared != null).annotator
+            ReplyAnnotator(
+                inlineCode.copy(background = codeSurface).toSpanStyle(),
+                highlight,
+                links,
+                shares = shared != null,
+                libraryLinks = library != null,
+            ).annotator
         }
     val platform = LocalUriHandler.current
-    val web = remember(platform, shared) { WebLinks(platform, shared) }
+    val web = remember(platform, shared, library) { WebLinks(platform, shared, library) }
     val padding = markdownPadding(block = 3.dp, list = 2.dp, listItemTop = 2.dp, listItemBottom = 2.dp, listIndent = 12.dp, codeBlock = PaddingValues(horizontal = 12.dp, vertical = 10.dp))
     val dimens = markdownDimens(codeBackgroundCornerSize = RenoaShapes.Control)
     val components = remember(diagrams, arriving) { replyComponents(diagrams, arriving) }

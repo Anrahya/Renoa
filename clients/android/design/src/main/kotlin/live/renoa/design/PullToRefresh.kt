@@ -122,25 +122,30 @@ private const val MinimumRefreshMillis = 600L
     }
     Box(modifier.nestedScroll(connection)) {
         Box(Modifier.fillMaxSize().graphicsLayer { translationY = pull }, content = content)
-        PullIndicator(if (refreshing) 1f else (pull / distance).coerceIn(0f, 1f), refreshing,
-            Modifier.align(Alignment.TopCenter).padding(top = indicatorTop + 8.dp))
+        PullIndicator(
+            progress = { if (refreshing) 1f else (pull / distance).coerceIn(0f, 1f) },
+            refreshing = refreshing,
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = indicatorTop + 8.dp),
+        )
     }
 }
 
 /** The arrow, swept in from its tail as the pull grows, turning while it refreshes. */
-@Composable private fun PullIndicator(progress: Float, refreshing: Boolean, modifier: Modifier) {
+@Composable private fun PullIndicator(progress: () -> Float, refreshing: Boolean, modifier: Modifier) {
     val still = LocalReducedMotion.current || !refreshing
     val turn = if (still) 0f else rememberInfiniteTransition(label = "Refreshing")
         .animateFloat(0f, 360f, infiniteRepeatable(tween(800, easing = LinearEasing), RepeatMode.Restart), label = "Turn").value
-    Box(modifier.padding(8.dp).graphicsLayer { alpha = if (refreshing) 1f else minOf(1f, progress * 2) }
+    Box(modifier.padding(8.dp).graphicsLayer { alpha = if (refreshing) 1f else minOf(1f, progress() * 2) }
         .then(if (refreshing) Modifier.clearAndSetSemantics { contentDescription = "Refreshing" } else Modifier.clearAndSetSemantics {})) {
         Symbol("arrow.clockwise", Modifier.rotate(turn).drawWithContent {
+            val p = progress()
+            if (p <= 0f) return@drawWithContent
             // A full turn is the whole arrow (a 360° arc would come out empty).
-            if (progress >= 1f) { drawContent(); return@drawWithContent }
+            if (p >= 1f) { drawContent(); return@drawWithContent }
             val radius = hypot(size.width, size.height)
             val wedge = Path().apply {
                 moveTo(center.x, center.y)
-                arcTo(Rect(center - Offset(radius, radius), center + Offset(radius, radius)), SweepStart, 360f * progress, false)
+                arcTo(Rect(center - Offset(radius, radius), center + Offset(radius, radius)), SweepStart, 360f * p, false)
                 close()
             }
             clipPath(wedge) { this@drawWithContent.drawContent() }

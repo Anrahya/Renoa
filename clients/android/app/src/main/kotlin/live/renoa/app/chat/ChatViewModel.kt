@@ -24,8 +24,15 @@ import live.renoa.app.agents.OutgoingFile
 import live.renoa.app.agents.Problem
 import live.renoa.app.agents.RepositoryException
 import live.renoa.app.agents.StreamingReply
+import live.renoa.app.agents.WorkStep
 import live.renoa.app.agents.wordsOr
 import live.renoa.app.badge.mainAgent
+import live.renoa.app.dictation.DictationController
+import live.renoa.app.dictation.DictationRunner
+import live.renoa.app.dictation.DictationTokenCache
+import live.renoa.app.dictation.DictationUiState
+import live.renoa.app.dictation.SHARED_DICTATION_CACHE
+import live.renoa.app.dictation.VertexDictationRunner
 import live.renoa.rcp.Attachment
 import kotlin.uuid.Uuid
 
@@ -42,9 +49,14 @@ enum class ComposerAction {
 
 data class ChatUiState(
     val agent: AgentSummary? = null,
+    val roster: List<AgentSummary> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
     /** A reply still arriving. Never stored; its whole message takes the same id. */
     val streaming: StreamingReply? = null,
+    /** Live work steps for the currently running turn. */
+    val liveSteps: List<WorkStep> = emptyList(),
+    /** Stable UI keys mapping promoted command ids back to their initial optimistic local key. */
+    val stableKeys: Map<String, String> = emptyMap(),
     val draft: String = "",
     val notice: String? = null,
     /**
@@ -59,6 +71,8 @@ data class ChatUiState(
     val sending: Boolean = false,
     /** Photos and files waiting in the composer to go with the next message. */
     val files: List<OutgoingFile> = emptyList(),
+    /** Live streaming voice dictation state inside this chat's composer. */
+    val dictation: DictationUiState = DictationUiState(),
 ) {
     val working: Boolean get() = agent?.state == AgentState.Working
 
@@ -83,7 +97,12 @@ data class ChatUiState(
     val steers: Boolean get() = working && action == ComposerAction.Send && (ask == null || files.isNotEmpty())
 }
 
-class ChatViewModel(private val repository: AgentRepository, private val agentId: String) : ViewModel() {
+class ChatViewModel(
+    private val repository: AgentRepository,
+    private val agentId: String,
+    dictationRunner: DictationRunner = VertexDictationRunner(),
+    dictationCache: DictationTokenCache = SHARED_DICTATION_CACHE,
+) : ViewModel() {
     private val draft = MutableStateFlow("")
     private val files = MutableStateFlow<List<OutgoingFile>>(emptyList())
     private val notice = MutableStateFlow<String?>(null)
@@ -91,25 +110,90 @@ class ChatViewModel(private val repository: AgentRepository, private val agentId
     /** Sends the repository has not finished with yet. */
     private val inFlight = MutableStateFlow(0)
 
-    val state: StateFlow<ChatUiState> =
-        combine(repository.agents, conversation(), draft.combine(files, ::Pair), notice.combine(inFlight, ::Pair), repository.link) {
-            agents, conversation, (draft, files), (notice, inFlight), link ->
+    private val dictationController =
+        DictationController(
+            scope = viewModelScope,
+            repository = repository,
+            runner = dictationRunner,
+            cache = dictationCache,
+            currentDraft = { draft.value },
+            setDraft = { draft.value = it },
+        )
+
+    init {
+        viewModelScope.launch {
+            repository.link.collect { link ->
+                if (link == Link.Connected) dictationController.prewarmIfConnected()
+            }
+        }
+    }
+
+    private val rawConversation: Flow<Conversation>? =
+        try {
+            repository.conversation(agentId)
+        } catch (_: RepositoryException) {
+            null
+        }
+
+    private val initialConversation: Conversation? = (rawConversation as? StateFlow<Conversation>)?.value
+
+    private val initialState: ChatUiState =
+        run {
+            val agents = repository.agents.value
+            val activeAgent = agents.firstOrNull { it.id == agentId }
+            val conv = initialConversation
+            val live = conv?.liveSteps?.takeIf { it.isNotEmpty() } ?: activeAgent?.glance?.steps.orEmpty()
             ChatUiState(
-                agents.firstOrNull { it.id == agentId }, conversation?.messages.orEmpty(), conversation?.streaming, draft, notice, loaded = conversation != null,
-                main = mainAgent(agents)?.id == agentId, link = link, sending = inFlight > 0, files = files,
+                agent = activeAgent,
+                roster = agents,
+                messages = conv?.messages.orEmpty(),
+                streaming = conv?.streaming,
+                liveSteps = live,
+                stableKeys = conv?.stableKeys.orEmpty(),
+                loaded = conv != null,
+                main = mainAgent(agents)?.id == agentId,
+                link = repository.link.value,
             )
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ChatUiState(link = repository.link.value))
+        }
+
+    val state: StateFlow<ChatUiState> =
+        combine(
+            repository.agents,
+            conversation(),
+            combine(draft, files, dictationController.state, ::Triple),
+            notice.combine(inFlight, ::Pair),
+            repository.link,
+        ) { agents, conversation, (draft, files, dictation), (notice, inFlight), link ->
+            val activeAgent = agents.firstOrNull { it.id == agentId }
+            val live = conversation?.liveSteps?.takeIf { it.isNotEmpty() } ?: activeAgent?.glance?.steps.orEmpty()
+            ChatUiState(
+                agent = activeAgent,
+                roster = agents,
+                messages = conversation?.messages.orEmpty(),
+                streaming = conversation?.streaming,
+                liveSteps = live,
+                stableKeys = conversation?.stableKeys.orEmpty(),
+                draft = draft,
+                notice = notice ?: dictation.notice,
+                loaded = conversation != null,
+                main = mainAgent(agents)?.id == agentId,
+                link = link,
+                sending = inFlight > 0,
+                files = files,
+                dictation = dictation,
+            )
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initialState)
 
     /**
      * The chat, or null until it is read, so the screen shows the agent and the composer at once.
-     * An agent that is gone has an empty chat rather than a crash.
+     * An agent that is gone has an empty chat rather than a crash. When the repository already
+     * holds a [StateFlow] for this room, it seeds Frame 0 synchronously with zero loading flash.
      */
-    private fun conversation(): Flow<Conversation?> =
-        try {
-            repository.conversation(agentId).catch<Conversation?> { if (it is RepositoryException) emit(Conversation()) else throw it }.onStart { emit(null) }
-        } catch (gone: RepositoryException) {
-            flowOf(Conversation())
-        }
+    private fun conversation(): Flow<Conversation?> {
+        val raw = rawConversation ?: return flowOf(Conversation())
+        if (raw is StateFlow<Conversation>) return raw
+        return raw.catch<Conversation?> { if (it is RepositoryException) emit(Conversation()) else throw it }.onStart { emit(null) }
+    }
 
     /** The owner is looking at the chat, so whatever the agent said has been read. */
     fun seen() {
@@ -135,8 +219,39 @@ class ChatViewModel(private val repository: AgentRepository, private val agentId
     }
 
     fun onDraft(text: String) {
+        dictationController.onManualDraftChange(text)
         draft.value = text
         notice.value = null
+    }
+
+    /** Toggles live streaming voice dictation inside this chat's composer. */
+    fun toggleDictation() {
+        notice.value = null
+        dictationController.toggle()
+    }
+
+    fun onMicPermissionDenied() = dictationController.onPermissionDenied()
+
+    override fun onCleared() {
+        dictationController.clear()
+        super.onCleared()
+    }
+
+    /** Sends an inline A2UI `controls` action prompt without touching the composer's draft. */
+    fun sendAction(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        notice.value = null
+        inFlight.update { it + 1 }
+        viewModelScope.launch {
+            try {
+                repository.send(agentId, trimmed, steer = true)
+            } catch (refused: RepositoryException) {
+                notice.value = refused.wordsOr("That message could not be sent.")
+            } finally {
+                inFlight.update { it - 1 }
+            }
+        }
     }
 
     /** Adds photos or files to go with the next message, up to [Attachment.MAX_PER_COMMAND]. */
@@ -160,6 +275,7 @@ class ChatViewModel(private val repository: AgentRepository, private val agentId
      * ask to join the turn the agent is running; without, they wait for a turn of their own.
      */
     fun send(steer: Boolean = true) {
+        dictationController.cancel()
         val text = draft.value.trim()
         val sent = files.value
         if (text.isEmpty() && sent.isEmpty()) return

@@ -48,12 +48,4 @@ class BadgeMotionTest {
         assertTrue(asleep.retiring && asleep.bubble == null && asleep.alpha < 1f)
         assertEquals(BadgeFrame(), BadgeMotion.frame(AgentState.Resting, 3f, false), "resting sits still on its socket")
     }
-
-    @Test
-    fun theHaloLightIsBrightestAtItsHeadAndFadesBehindIt() {
-        assertEquals(1f, haloLight(0.5f, 0.5f), 1e-4f)
-        assertTrue(haloLight(0.45f, 0.5f) in 0.5f..0.9f)
-        assertEquals(0f, haloLight(0.55f, 0.5f), "nothing ahead of the head")
-        assertTrue(haloLight(0.95f, 0.02f) > 0.5f, "the tail wraps past the top")
-    }
 }

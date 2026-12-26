@@ -12,9 +12,11 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
@@ -107,9 +109,9 @@ class RenoaAppTest : ScreenTest() {
         compose.onNodeWithText("Settings").performClick()
         compose.waitForIdle()
         fun signOut() {
-            compose.onNodeWithText("Sign out").performClick()
+            compose.onNodeWithText("Sign out").performScrollTo().performClick()
             compose.waitForIdle()
-            compose.onNodeWithText("Sign out").performClick()
+            compose.onAllNodesWithText("Sign out").onLast().performClick()
             compose.waitForIdle()
         }
 
@@ -150,8 +152,6 @@ class RenoaAppTest : ScreenTest() {
 
         assertEquals(listOf("Renoa"), fresh.agents.value.map { it.name })
         compose.onNode(hasContentDescription("your main agent", substring = true)).assertIsDisplayed()
-        // The owner's capsule wears the initial of the name they gave.
-        compose.onNodeWithContentDescription("Account").assert(hasText("Y"))
         assertEquals(1, ViewModelProvider(compose.activity)[EntryStores::class.java].held, "only Home is on the stack, so back leaves the app, not sign-up")
 
         // Her chat is empty, so it offers a start; a starter fills the composer and does not send.

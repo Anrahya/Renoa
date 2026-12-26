@@ -61,7 +61,6 @@ import kotlinx.coroutines.delay
 import live.renoa.app.agents.AgentState
 import live.renoa.app.agents.DEMO_LOOKS
 import live.renoa.app.badge.Badge
-import live.renoa.app.theme.LocalMotionClock
 import live.renoa.app.theme.LocalReducedMotion
 import live.renoa.design.BackButton
 import live.renoa.design.Motion
@@ -72,6 +71,8 @@ import live.renoa.design.Symbol
 import live.renoa.design.Type
 import live.renoa.design.WideButton
 import live.renoa.design.monospaced
+import live.renoa.design.rememberFrameSeconds
+import live.renoa.design.tonalSurface
 import kotlin.math.sin
 
 private enum class SignInStep { Welcome, Code }
@@ -159,11 +160,11 @@ private val CLUSTER = listOf(
     ClusterAgent("Mira", false, 52, 84f, 58f, AgentState.Wants),
 )
 
-/** Five Renoa hex badges bobbing out of step on the welcome stage, driven by [LocalMotionClock]. */
+/** Five Renoa hex badges bobbing out of step on the welcome stage, driven only while shown. */
 @Composable
 private fun AgentCluster(shown: Boolean, modifier: Modifier = Modifier) {
     val still = LocalReducedMotion.current
-    val clock = LocalMotionClock.current
+    val clock = rememberFrameSeconds(active = shown)
     val density = LocalDensity.current
     Box(modifier.fillMaxWidth().height(170.dp), contentAlignment = Alignment.Center) {
         for ((index, member) in CLUSTER.withIndex()) {
@@ -256,8 +257,7 @@ private fun CodePage(state: SignInState, code: String, onCodeChange: (String) ->
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedRectangle(12.dp))
-                    .background(Palette.surface)
+                    .tonalSurface(RoundedRectangle(12.dp), fill = Palette.surface, border = Palette.border)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
                 PlainTextField(

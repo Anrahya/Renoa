@@ -4,22 +4,27 @@
 package live.renoa.app.badge
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.kyant.shapes.RoundedRectangle
+import live.renoa.app.agents.AgentState
 import live.renoa.app.agents.AgentSummary
 import live.renoa.design.Palette
 import live.renoa.design.Symbol
 
-/** The roster's hexagonal badge, with Codync's ringed status indicator or partner badge on its corner. */
+/** The roster's liquid-glass companion avatar with a ringed status pip or partner mini-tile on its corner. */
 @Composable
 fun AvatarWithStatus(
     agent: AgentSummary,
@@ -31,29 +36,35 @@ fun AvatarWithStatus(
     Box(Modifier.size(size)) {
         Badge(agent, roster, size, arriveAfterMillis = arriveAfterMillis)
         when {
-            partner != null ->
-                Box(Modifier.align(Alignment.BottomEnd)) {
-                    Badge(partner, roster, size * .48f, label = "")
-                }
-            agent.state.needsOwner ->
+            partner != null -> {
+                val miniSize = size * 0.44f
+                val shape = RoundedRectangle(miniSize * 0.28f)
                 Box(
                     Modifier
-                        .size(size * .36f)
                         .align(Alignment.BottomEnd)
+                        .offset(x = 3.dp, y = 3.dp)
+                        .size(miniSize)
+                        .clip(shape)
+                        .border(2.dp, Palette.background, shape),
+                ) {
+                    Badge(partner, roster, miniSize, label = "")
+                }
+            }
+            agent.state.needsOwner -> {
+                val pipSize = size * 0.34f
+                val fill = if (agent.state == AgentState.Stuck) Palette.danger else Palette.attention
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 2.dp, y = 2.dp)
+                        .size(pipSize)
                         .statusRing()
-                        .background(Palette.warning, CircleShape),
+                        .background(fill, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Symbol("exclamationmark", size = size * .24f, tint = Color.White)
+                    Symbol("exclamationmark", size = pipSize * 0.62f, tint = Color.White)
                 }
-            agent.glance.unread ->
-                Box(
-                    Modifier
-                        .size(size * .28f)
-                        .align(Alignment.BottomEnd)
-                        .statusRing()
-                        .background(Palette.accentFill, CircleShape),
-                )
+            }
         }
     }
 }

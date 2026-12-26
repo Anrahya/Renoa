@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -57,9 +56,7 @@ import live.renoa.design.CardForm
 import live.renoa.design.CardSection
 import live.renoa.design.ChoicePicker
 import live.renoa.design.DesignDialog
-import live.renoa.design.DesignSheet
 import live.renoa.design.DialogAction
-import live.renoa.design.ModalHeader
 import live.renoa.design.Palette
 import live.renoa.design.Symbol
 import live.renoa.design.Type
@@ -72,11 +69,13 @@ private const val PUSH_PREFS = "push"
 private const val ASKED_TO_NOTIFY = "asked-to-notify"
 
 /**
- * The Settings tab: appearance on this phone, notification permission, signing in a computer, app version, and
- * signing out. [approveComputer] signs in the computer showing a code and returns its name.
+ * The Settings tab: account overview, appearance on this phone, notification permission, signing
+ * in a computer, app version, and signing out. [approveComputer] signs in the computer showing a
+ * code and returns its name.
  */
 @Composable
 internal fun SettingsPage(
+    state: HomeUiState,
     appearance: Appearance,
     onAppearance: (Appearance) -> Unit,
     onSignOut: () -> Unit,
@@ -91,6 +90,7 @@ internal fun SettingsPage(
         PaddingValues(start = 20.dp, top = 12.dp, end = 20.dp, bottom = bottomInset),
     ) {
         Text("Settings", Modifier.semantics { heading() }, style = Type.largeTitle.bold, color = Palette.text)
+        AccountSection(state)
         CardSection(title = "Appearance", footer = "Only changes appearance on this device.") {
             row {
                 ValueRow("Theme") {
@@ -113,30 +113,28 @@ internal fun SettingsPage(
     ComputerSheet(computerOpen, { computerOpen = false }, approveComputer)
 }
 
-/** The Account sheet opened from the roster's top-left capsule. */
+/** Owner identity, live connection state, and quick studio totals inside Settings. */
 @Composable
-internal fun AccountSheet(open: Boolean, onDismiss: () -> Unit, state: HomeUiState, onSignOut: () -> Unit) {
-    var confirmSignOut by remember { mutableStateOf(false) }
-    DesignSheet(open, onDismiss) {
-        Column(Modifier.fillMaxSize().background(Palette.background)) {
-            ModalHeader("Account")
-            CardForm(Modifier.weight(1f)) {
-                Column(
-                    Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+private fun AccountSection(state: HomeUiState) {
+    CardSection(title = "Account") {
+        row {
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    Modifier.size(44.dp).clip(Capsule()).background(Palette.bubbleUser).clearAndSetSemantics {},
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        Modifier.size(76.dp).clip(Capsule()).background(Palette.bubbleUser).clearAndSetSemantics {},
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        val initial = state.ownerName?.trim()?.take(1)?.uppercase()
-                        if (initial.isNullOrEmpty()) Symbol("person.fill", size = 36.dp, tint = Palette.tertiary)
-                        else Text(initial, style = Type.system(32f, FontWeight.SemiBold), color = Palette.text)
-                    }
+                    val initial = state.ownerName?.trim()?.take(1)?.uppercase()
+                    if (initial.isNullOrEmpty()) Symbol("person.fill", size = 22.dp, tint = Palette.tertiary)
+                    else Text(initial, style = Type.system(18f, FontWeight.SemiBold), color = Palette.text)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         state.ownerName ?: "Signed in",
-                        style = Type.title3.semibold,
+                        style = Type.body.semibold,
                         color = Palette.text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -148,25 +146,16 @@ internal fun AccountSheet(open: Boolean, onDismiss: () -> Unit, state: HomeUiSta
                             Link.Lost -> "Reconnecting to Renoa…"
                             Link.SignedOut -> "Signed out"
                         },
-                        style = Type.subheadline,
+                        style = Type.footnote,
                         color = Palette.secondary,
                     )
                 }
-                if (state.known) {
-                    CardSection {
-                        row { ValueRow("Agents", "${state.roster.size}") }
-                        row { ValueRow("Routines", "${state.routines.count { it.on }} on") }
-                    }
-                }
-                CardSection {
-                    row { SignOutRow { confirmSignOut = true } }
-                }
             }
         }
-    }
-    SignOutDialog(confirmSignOut, { confirmSignOut = false }) {
-        onDismiss()
-        onSignOut()
+        if (state.known) {
+            row { ValueRow("Agents", "${state.roster.size}") }
+            row { ValueRow("Routines", "${state.routines.count { it.on }} on") }
+        }
     }
 }
 

@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Clay (part-model): the launcher icon's ground in either theme. -->
-    <color name="ic_launcher_background">#C4553F</color>
-    <!-- Paper's background, shown before the first frame; values-night has Graphite's. -->
-    <color name="window_background">#FFFFFF</color>
+    <!-- Paper's warm mineral background, shown before the first frame; values-night has Graphite's. -->
+    <color name="window_background">#F8F6F1</color>
 </resources>

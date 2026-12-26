@@ -70,6 +70,7 @@ import live.renoa.design.ThinkingOrb
 import live.renoa.design.ThinkingOrbState
 import live.renoa.design.Type
 import live.renoa.design.WideButton
+import live.renoa.design.tonalSurface
 
 /** Sign-up's three screens, after which [onDone] opens Home on Renoa. */
 @Composable
@@ -158,8 +159,7 @@ private fun NameStep(state: SignUpUiState, viewModel: SignUpViewModel) {
         Box(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedRectangle(12.dp))
-                .background(Palette.surface)
+                .tonalSurface(RoundedRectangle(12.dp), fill = Palette.surface, border = Palette.border)
                 .padding(horizontal = 14.dp, vertical = 12.dp),
         ) {
             PlainTextField(

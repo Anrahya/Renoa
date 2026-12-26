@@ -5,7 +5,6 @@ package live.renoa.design
 
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,7 +17,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,11 +24,13 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,11 +43,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.kyant.shapes.Capsule
 import kotlinx.coroutines.CancellationException
-import kotlin.math.roundToInt
 
 // Screen chrome: headers, back buttons, the tab bar
 // and the push navigation of a `NavigationStack`.
@@ -105,29 +103,58 @@ import kotlin.math.roundToInt
     else ModalHeader({ heading() }, trailing)
 }
 
-/** One tab of the system tab bar. */
-class TabItem<T>(val value: T, val title: String, val systemImage: String, val iconSize: Dp = 28.dp)
+/** One tab of the system tab bar, with distinct outline and active icons. */
+class TabItem<T>(
+    val value: T,
+    val title: String,
+    val systemImage: String,
+    val iconSize: Dp = 21.dp,
+    val activeImage: String = systemImage,
+)
 
-/** The iOS 26 tab bar: a floating glass capsule whose selection pill slides between tabs. */
-@Composable fun <T> GlassTabBar(selection: T, tabs: List<TabItem<T>>, select: (T) -> Unit, modifier: Modifier = Modifier) {
-    val index = tabs.indexOfFirst { it.value == selection }.coerceAtLeast(0)
-    val pill by animateDpAsState(TAB_WIDTH * index, Motion.layout(), label = "Tab selection")
-    Box(modifier.glass(Capsule()).padding(4.dp)) {
-        Box(Modifier.offset { IntOffset(pill.roundToPx(), 0) }.size(TAB_WIDTH, 54.dp).clip(Capsule()).background(Palette.text.copy(alpha = 0.07f)))
-        Row {
+/** The docked bottom rail: crisp 1px top hairline, 2-state precision icons, and subtle active capsule. */
+@Composable fun <T> DockedTabBar(selection: T, tabs: List<TabItem<T>>, select: (T) -> Unit, modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxWidth().background(Palette.background)) {
+        Hairline()
+        Row(
+            Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             for (tab in tabs) {
                 val on = tab.value == selection
-                Column(Modifier.size(TAB_WIDTH, 54.dp).clip(Capsule()).selectable(on, role = Role.Tab) { select(tab.value) },
-                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                    Symbol(tab.systemImage, size = tab.iconSize, height = 28.dp, tint = Palette.text)
-                    Text(tab.title, style = Type.system(10f).medium, color = Palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val iconTint = if (on) Palette.text else Palette.tertiary
+                val labelTint = if (on) Palette.text else Palette.secondary
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .height(54.dp)
+                        .clip(Capsule())
+                        .selectable(on, role = Role.Tab) { select(tab.value) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+                ) {
+                    Box(
+                        Modifier
+                            .size(width = 48.dp, height = 28.dp)
+                            .clip(Capsule())
+                            .background(if (on) Palette.text.copy(alpha = 0.08f) else Color.Transparent),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Symbol(if (on) tab.activeImage else tab.systemImage, size = tab.iconSize, tint = iconTint)
+                    }
+                    Text(
+                        tab.title,
+                        style = if (on) Type.caption2.semibold else Type.caption2.medium,
+                        color = labelTint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
     }
 }
-
-private val TAB_WIDTH = 90.dp
 
 /**
  * `NavigationStack`: the top screen slides in from the right over the one below, which drifts
@@ -140,10 +167,17 @@ private val TAB_WIDTH = 90.dp
     val away = remember { Animatable(0f) }
     LaunchedEffect(stack) {
         when {
-            stack.size > shown.size -> { shown = stack; away.snapTo(1f); away.animateTo(0f, Motion.present()) }
+            stack.size > shown.size -> {
+                away.snapTo(1f)
+                shown = stack
+                // Let the pushed screen compose and lay out offscreen before frame 1 of the slide.
+                withFrameNanos {}
+                away.animateTo(0f, Motion.presentFloat)
+            }
             stack.size < shown.size -> {
-                if (away.value < 1f) away.animateTo(1f, Motion.present())
-                shown = stack; away.snapTo(0f)
+                if (away.value < 1f) away.animateTo(1f, Motion.presentFloat)
+                shown = stack
+                away.snapTo(0f)
             }
             else -> shown = stack
         }
@@ -158,17 +192,24 @@ private val TAB_WIDTH = 90.dp
             throw cancelled
         }
     }
+    val animating by remember { derivedStateOf { away.value > 0f } }
     BoxWithConstraints(modifier.fillMaxSize()) {
         val width = with(LocalDensity.current) { maxWidth.toPx() }
         val below = shown.getOrNull(shown.size - 2)
-        if (below != null && away.value > 0f) Box(Modifier.fillMaxSize()
-            .offset { IntOffset((-0.3f * width * (1f - away.value)).roundToInt(), 0) }) {
-            holder.SaveableStateProvider(key(below)) { content(below) }
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.12f * (1f - away.value))))
+        if (below != null && animating) {
+            Box(Modifier.fillMaxSize().graphicsLayer { translationX = -0.3f * width * (1f - away.value) }) {
+                holder.SaveableStateProvider(key(below)) { content(below) }
+                Box(Modifier.fillMaxSize().graphicsLayer { alpha = 0.12f * (1f - away.value) }.background(Color.Black))
+            }
         }
         val top = shown.lastOrNull() ?: return@BoxWithConstraints
-        Box(Modifier.fillMaxSize().offset { IntOffset((width * away.value).roundToInt(), 0) }
-            .graphicsLayer { shadowElevation = if (away.value > 0f) 16f else 0f }) {
+        Box(
+            Modifier.fillMaxSize().graphicsLayer {
+                val p = away.value
+                translationX = width * p
+                shadowElevation = if (p > 0f) 16f else 0f
+            },
+        ) {
             holder.SaveableStateProvider(key(top)) { content(top) }
         }
     }

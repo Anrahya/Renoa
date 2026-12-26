@@ -26,6 +26,13 @@ class VocabularyTest {
         "FakeWorld.kt" to "https://api.github.com/mcp",
         "FakeWorld.kt" to "https://mcp.exa.ai/mcp",
         "AppsPage.kt" to "mcp",
+        // Dictation wire-protocol keys, route, and headers — never shown to the owner.
+        "HostDictation.kt" to "/v1/host/dictation/token",
+        "DictationProtocol.kt" to "model",
+        "DictationProtocol.kt" to "projects/\${token.projectId}/locations/\${token.location}/publishers/google/models/\${token.modelName}",
+        "DictationSession.kt" to "wss://",
+        "DictationSession.kt" to "ws://127.0.0.1:",
+        "DictationSession.kt" to "Bearer \${token.accessToken}",
     )
 
     private fun sources(): List<File> =

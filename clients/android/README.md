@@ -13,13 +13,20 @@ The Kotlin app shell. Three modules:
   is not offered yet. It has no Android dependency and is tested
   against a fake coordinator that speaks the raw wire. Tests cross-check the pinned version and
   every frame shape against the worked examples in that document.
-- `:design` is the look, adapted from Codync (`licenses/README.md`): the palette, Inter type,
-  motion springs, thinking orbs, glass bars drawn with kyant's `backdrop`, sheets, menus, dialogs,
-  screen chrome and controls. Glass refracts on Android 13 and later, blurs on 12, and falls back
-  to a tinted surface below.
+- `:design` is the look, adapted from Codync (`licenses/README.md`): the Tactile Studio Paper and
+  Graphite palette, Inter type, critically damped 120 Hz motion springs, unified 24×24 vector UI
+  icons (`RenoaIcons`), draw-phase shimmer and thinking orbs, single-pass hairline surfaces and
+  2-state docked bottom rail (zero offscreen blur shaders), sheets, menus, dialogs, screen chrome
+  and controls.
 - `:app` is the screens: theme (`System`, `Paper` and `Graphite`, on the design module's palette),
-  the hexagonal agent badge and its five state motions, Home with its Agents, Renoa and Settings
-  tabs plus the Account sheet, Chat, modal create/edit agent sheets, and onboarding/sign-in.
+  bioluminescent liquid-glass squircle companion avatars (`CompanionPalette`, `Face`, `Badge`) and
+  their state motions, Home with its Agents command board (starred primary hero + Up next routines),
+  Library tab and boards (all 6 structured block types), Renoa tab (Feed, Routines, Apps with
+  official service brand marks, Memory), and Settings tab (with Account), Agent Space (full-bleed
+  editorial replies, native Compose inline visual cards and clickable Library cards, borderless live
+  work marks with shimmer status, adaptive scroll island, on-demand Activity sheet, and live
+  streaming Vertex dictation over `/v1/host/dictation/token`), modal create/edit agent sheets, and
+  onboarding/sign-in.
   Settings checks `https://renoa.live/app/android.json` for a newer app, downloads it, checks its
   size and SHA-256, and hands it to the phone's installer; tagged releases build and attach the
   release-signed APK automatically in `.github/workflows/release.yml` (with `scripts/publish-android-app`

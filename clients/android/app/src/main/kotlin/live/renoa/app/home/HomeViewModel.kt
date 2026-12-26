@@ -3,6 +3,9 @@ package live.renoa.app.home
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -49,7 +52,9 @@ private data class Local(
     val signUp: Boolean = false,
     val memory: Remembered? = null,
     val apps: List<AgentApp>? = null,
+    val agentApps: Map<String, List<AgentApp>>? = null,
     val appSwitching: Map<String, Boolean> = emptyMap(),
+    val agentAppSwitching: Map<Pair<String, String>, Boolean> = emptyMap(),
     val unread: Set<HomePage> = emptySet(),
     val started: Set<String> = emptySet(),
 )
@@ -78,8 +83,12 @@ data class HomeUiState(
     val memory: Remembered? = null,
     /** The main agent's apps, as read when the Apps page last opened; null until then. */
     val apps: List<AgentApp>? = null,
-    /** Apps being switched, with the state asked for, shown until Renoa answers. */
+    /** Every agent's apps by agent id, matching desktop's per-agent Apps sheet; null until read. */
+    val agentApps: Map<String, List<AgentApp>>? = null,
+    /** Apps being switched for the main agent, shown until Renoa answers. */
     val appSwitching: Map<String, Boolean> = emptyMap(),
+    /** Per-agent app switches in flight (`agentId to connection`), shown until Renoa answers. */
+    val agentAppSwitching: Map<Pair<String, String>, Boolean> = emptyMap(),
     /** Pages whose last read failed, which offer to read again. */
     val unread: Set<HomePage> = emptySet(),
     /** Routines just asked to run now, shown as started for a moment. */
@@ -94,16 +103,22 @@ data class HomeUiState(
     /** Whether the routine shows as on: what the owner just asked for, else what Renoa last said. */
     fun isOn(routine: Routine): Boolean = switching[routine.id] ?: routine.on
 
-    /** Whether the app shows as on: what the owner just asked for, else what Renoa last said. */
+    /** Whether the app shows as on for the main agent: what the owner just asked for, else what Renoa last said. */
     fun isOn(app: AgentApp): Boolean = appSwitching[app.connection] ?: app.on
+
+    /** Whether [connection] shows as on for [agentId]: pending toggle, else what Renoa last said. */
+    fun isOn(agentId: String, connection: String): Boolean =
+        agentAppSwitching[agentId to connection]
+            ?: agentApps?.get(agentId)?.firstOrNull { it.connection == connection }?.on
+            ?: false
 }
 
-class HomeViewModel(private val repository: AgentRepository) : ViewModel() {
+class HomeViewModel(internal val repository: AgentRepository) : ViewModel() {
     private val local = MutableStateFlow(Local())
 
     val state: StateFlow<HomeUiState> =
         combine(repository.agents, repository.feed, repository.routines, local, repository.link.combine(repository.rosterKnown, ::Pair)) { agents, feed, routines, mine, (link, known) ->
-            HomeUiState(agents, feed, routines, mine.notice, mine.switching, mine.page, mine.ownerName, mine.signUp, link, known, mine.memory, mine.apps, mine.appSwitching, mine.unread, mine.started)
+            HomeUiState(agents, feed, routines, mine.notice, mine.switching, mine.page, mine.ownerName, mine.signUp, link, known, mine.memory, mine.apps, mine.agentApps, mine.appSwitching, mine.agentAppSwitching, mine.unread, mine.started)
         }.stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5_000),
@@ -167,11 +182,26 @@ class HomeViewModel(private val repository: AgentRepository) : ViewModel() {
                         HomePage.Routines -> Unit
                         HomePage.Memory -> Remembered(repository.ownerProfile().content, repository.memory()).let { memory -> local.update { it.copy(memory = memory) } }
                         HomePage.Apps -> {
-                            // The tab shows only once Renoa said who is here, so a main agent is known by now.
-                            val main = mainAgent(repository.agents.value) ?: throw RepositoryException(Problem.NotFound, "no main agent yet")
-                            val apps = repository.apps(main.id)
+                            val roster = repository.agents.value
+                            val main = mainAgent(roster) ?: throw RepositoryException(Problem.NotFound, "no main agent yet")
+                            val fetched =
+                                coroutineScope {
+                                    roster.map { member ->
+                                        async {
+                                            try {
+                                                member.id to repository.apps(member.id)
+                                            } catch (refused: RepositoryException) {
+                                                if (member.id == main.id) throw refused
+                                                if (refused.problem == Problem.NotFound) null else throw refused
+                                            }
+                                        }
+                                    }.awaitAll().filterNotNull().toMap()
+                                }
+                            val mainApps = fetched[main.id] ?: emptyList()
                             // A switch's own answer is newer than this read.
-                            local.update { if (it.appSwitching.isEmpty()) it.copy(apps = apps) else it }
+                            local.update {
+                                if (it.agentAppSwitching.isEmpty()) it.copy(apps = mainApps, agentApps = fetched) else it
+                            }
                         }
                     }
                 } catch (refused: RepositoryException) {
@@ -250,23 +280,49 @@ class HomeViewModel(private val repository: AgentRepository) : ViewModel() {
     /** Gives the main agent an app or takes it away. Its sign-in stays either way. */
     fun switchApp(connection: String, on: Boolean) {
         val main = mainAgent(repository.agents.value) ?: return
-        local.update { it.copy(notice = null, appSwitching = it.appSwitching + (connection to on)) }
+        switchAgentApp(main.id, connection, on)
+    }
+
+    /** Gives [agentId] an app or takes it away, matching desktop's per-agent Apps sheet. */
+    fun switchAgentApp(agentId: String, connection: String, on: Boolean) {
+        val main = mainAgent(repository.agents.value)
+        val agentName = repository.agents.value.firstOrNull { it.id == agentId }?.name ?: main?.name ?: "Renoa"
+        val key = agentId to connection
+        val isMain = main?.id == agentId
+        local.update {
+            it.copy(
+                notice = null,
+                appSwitching = if (isMain) it.appSwitching + (connection to on) else it.appSwitching,
+                agentAppSwitching = it.agentAppSwitching + (key to on),
+            )
+        }
         viewModelScope.launch {
             var gone = false
             try {
-                val apps = repository.setApp(main.id, connection, on)
-                local.update { it.copy(apps = apps) }
+                val updated = repository.setApp(agentId, connection, on)
+                local.update { current ->
+                    val nextMap = (current.agentApps ?: emptyMap()) + (agentId to updated)
+                    current.copy(
+                        apps = if (isMain) updated else current.apps,
+                        agentApps = nextMap,
+                    )
+                }
             } catch (refused: RepositoryException) {
                 gone = refused.problem == Problem.NotFound
                 val words =
                     when (refused.problem) {
-                        Problem.NotFound -> "That app is not connected any more. Ask ${main.name} to connect it again."
-                        Problem.Conflict -> "That app can't be turned on from here. Ask ${main.name} to set it up again."
+                        Problem.NotFound -> "That app is not connected any more. Ask $agentName to connect it again."
+                        Problem.Conflict -> "That app can't be turned on from here. Ask $agentName to set it up again."
                         else -> refused.wordsOr("That app could not be changed. Try again.")
                     }
                 local.update { it.copy(notice = words) }
             } finally {
-                local.update { it.copy(appSwitching = it.appSwitching - connection) }
+                local.update {
+                    it.copy(
+                        appSwitching = if (isMain) it.appSwitching - connection else it.appSwitching,
+                        agentAppSwitching = it.agentAppSwitching - key,
+                    )
+                }
             }
             // A vanished app goes from the list rather than snap back.
             if (gone) read(HomePage.Apps)

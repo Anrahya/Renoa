@@ -14,6 +14,7 @@ import com.mikepenz.markdown.model.ReferenceLinkHandler
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.utils.getUnescapedTextInNode
 import com.mikepenz.markdown.utils.resolveImageAlt
+import live.renoa.app.library.librarySlug
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
@@ -35,12 +36,21 @@ private val SHARED_FILE = Regex("/s/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 /** Opens a file an agent shared, where a screen can show one; elsewhere a link to one is drawn as its words. */
 internal val LocalSharedFiles = staticCompositionLocalOf<((Uuid) -> Unit)?> { null }
 
+/** Opens a Library board when the owner taps a `renoa-library:<slug>` link. */
+internal val LocalLibraryLinks = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
 /**
- * Opens a reply's links: a file an agent shared through [shared], and a web address in the phone's
- * browser through [platform]. Anything else does nothing, and so does a phone with no browser.
+ * Opens a reply's links: a Library board through [library], a file an agent shared through [shared],
+ * and a web address in the phone's browser through [platform]. Anything else does nothing.
  */
-internal class WebLinks(private val platform: UriHandler, private val shared: ((Uuid) -> Unit)? = null) : UriHandler {
+internal class WebLinks(
+    private val platform: UriHandler,
+    private val shared: ((Uuid) -> Unit)? = null,
+    private val library: ((String) -> Unit)? = null,
+) : UriHandler {
     override fun openUri(uri: String) {
+        val boardSlug = librarySlug(uri)
+        if (boardSlug != null) return library?.invoke(boardSlug) ?: Unit
         val file = sharedFile(uri)
         if (file != null) return shared?.invoke(file) ?: Unit
         if (!isWebLink(uri)) return
@@ -51,12 +61,18 @@ internal class WebLinks(private val platform: UriHandler, private val shared: ((
 }
 
 /**
- * How a reply's links and images become text. A link that is not a web address, or a file an agent
- * shared where [shares] is false, is drawn as its words alone, so nothing looks tappable that is
- * not; an image is drawn as its description, as a reply loads nothing from the network. [links]
- * resolves `[text][label]` references.
+ * How a reply's links and images become text. A link that is not a web address, a Library link
+ * where [libraryLinks] is true, or a shared file where [shares] is true is drawn as its words
+ * alone, so nothing looks tappable that is not; an image is drawn as its description, as a reply
+ * loads nothing from the network. [links] resolves `[text][label]` references.
  */
-internal class ReplyAnnotator(codeSpan: SpanStyle, highlight: SpanStyle, private val links: ReferenceLinkHandler, private val shares: Boolean = false) {
+internal class ReplyAnnotator(
+    codeSpan: SpanStyle,
+    highlight: SpanStyle,
+    private val links: ReferenceLinkHandler,
+    private val shares: Boolean = false,
+    private val libraryLinks: Boolean = false,
+) {
     val annotator: MarkdownAnnotator = markdownAnnotator { content, child -> annotate(content, child) }
 
     /** For a link's words drawn without the link: formatting kept, nothing tappable. */
@@ -96,7 +112,7 @@ internal class ReplyAnnotator(codeSpan: SpanStyle, highlight: SpanStyle, private
             else -> return false
         }
         // No destination: the library draws the words alone already.
-        if (destination == null || isWebLink(destination) || (shares && sharedFile(destination) != null)) return false
+        if (destination == null || isWebLink(destination) || (shares && sharedFile(destination) != null) || (libraryLinks && librarySlug(destination) != null)) return false
         buildMarkdownAnnotatedString(content, words, plain)
         return true
     }

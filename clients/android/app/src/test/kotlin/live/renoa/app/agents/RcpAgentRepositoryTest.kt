@@ -1977,6 +1977,35 @@ class RcpAgentRepositoryTest {
         assertEquals(HostMethod.Post to "/v1/host/feed/items/ask/dismissal", surface.feedCalls.last(), "and the question is put away")
         assertNull(repo.agents.value.first { it.id == rosterId }.glance.ask)
     }
+
+    @Test
+    fun textDeltasUpdateOnlyTheRoomAndOptimisticSendEchoesAtZeroMsAndRollsBackOnFailure() = runTest {
+        val repo = started()
+        val command = Uuid.random()
+        surface.record(chat.submitted(command, "Write a brief"))
+        val baseline = repo.publishCount
+
+        surface.live(chat.taskId, command, LiveActivity.TextDelta(0, "One "))
+        surface.live(chat.taskId, command, LiveActivity.TextDelta(1, "two "))
+        surface.live(chat.taskId, command, LiveActivity.TextDelta(2, "three"))
+        runCurrent()
+        assertEquals("One two three", repo.chat(nagisa).streaming?.text)
+        assertEquals(baseline, repo.publishCount, "token deltas must not trigger full Home publishes")
+
+        // Optimistic send shows immediately while submitText is still suspended, then promotes seamlessly.
+        val held = CompletableDeferred<Unit>()
+        surface.submitHeld = held
+        val sending = backgroundScope.async { repo.send(nagisa, "Instant echo") }
+        runCurrent()
+        val optimistic = repo.chat(nagisa).messages.last()
+        assertEquals("Instant echo", optimistic.text)
+        assertEquals(Speaker.Owner, optimistic.speaker)
+        held.complete(Unit)
+        sending.await()
+        val promoted = repo.chat(nagisa).messages.last()
+        assertEquals(surface.admitted.last().commandId.toString(), promoted.id)
+        assertEquals(optimistic.id, repo.chat(nagisa).stableKeys[promoted.id], "key stays stable across promotion")
+    }
 }
 
 private const val NEXT = 1_793_293_200_000L

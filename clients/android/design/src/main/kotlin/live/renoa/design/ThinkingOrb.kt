@@ -16,7 +16,10 @@ import androidx.compose.ui.unit.dp
 
 enum class ThinkingOrbState { Working, Searching, Listening, Connecting, Shaping }
 
-/** thinking-orbs' states with their tuned dot geometry and depth shading; decorative only. */
+/**
+ * thinking-orbs' states with their tuned dot geometry and depth shading; decorative only.
+ * Reads the demand-driven animation clock strictly inside [Canvas] so nothing recomposes per frame.
+ */
 @Composable
 fun ThinkingOrb(
     modifier: Modifier = Modifier,
@@ -27,11 +30,11 @@ fun ThinkingOrb(
 ) {
     val points = with(LocalDensity.current) { size.toPx() }.toDouble()
     val reduced = LocalReducedMotion.current
-    val clock = LocalMotionClock.current
+    val clock = rememberFrameSeconds(active = animated)
     val speed = ThinkingOrbGeometry.speed(state, size.value.toDouble())
-    val time = if (animated && !reduced) 0.6 + clock.value * speed else 0.6
     val scale = points / size.value
     Canvas(modifier.size(size).clearAndSetSemantics {}) {
+        val time = if (animated && !reduced) 0.6 + clock.value * speed else 0.6
         val frame = ThinkingOrbGeometry.frame(state, size.value.toDouble(), time)
         fun ink(white: Double, alpha: Double) = ((1 - white.coerceIn(0.0, 1.0)) * alpha).toFloat()
         for (line in frame.lines) {
