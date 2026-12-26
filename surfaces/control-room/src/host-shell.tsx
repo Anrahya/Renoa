@@ -1,6 +1,6 @@
 import { useSavedPreviewConfiguration } from "./agent-work-preview/configuration-state";
-import { useEffect, type ReactNode } from "react";
-import { ArrowClockwise, ArrowSquareOut, CirclesThree, Cube, House, Plugs, SignOut, Stack } from "@phosphor-icons/react";
+import { useEffect, useState, type ReactNode } from "react";
+import { ArrowClockwise, ArrowSquareOut, CirclesThree, Cube, House, Plugs, QrCode, SignOut, Stack } from "@phosphor-icons/react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -9,6 +9,7 @@ import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel
   SidebarInset, SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem,
   SidebarProvider, SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
 import { portraitForAgent } from "./host-identity";
+import { PairPhoneSheet } from "./host-pair-phone";
 import type { HostRoute } from "./host-navigation";
 import type { HostSnapshot } from "./host-contract";
 import { agentHref, displayName, isEarlier, timestamp } from "./host-presentation";
@@ -64,6 +65,7 @@ function HostSidebar({ route, snapshot, status, preview, designPreview, received
   const savedConfiguration = useSavedPreviewConfiguration();
   const nameFor = (id: string, name: string) => designPreview ? savedConfiguration(id, displayName(name)).name : displayName(name);
   const { setOpenMobile } = useSidebar();
+  const [pairOpen, setPairOpen] = useState(false);
   const agents = snapshot.agents.filter(agent => !isEarlier(agent));
   useEffect(() => { setOpenMobile(false); }, [route.view, route.agent, setOpenMobile]);
   return <Sidebar collapsible="icon">
@@ -96,8 +98,10 @@ function HostSidebar({ route, snapshot, status, preview, designPreview, received
     <SidebarFooter className="p-3">
       <SidebarMenu>
         <SidebarMenuItem><SidebarMenuButton asChild tooltip="Renoa home"><a href="/"><House /><span>Renoa home</span><ArrowSquareOut className="ml-auto" /></a></SidebarMenuButton></SidebarMenuItem>
+        {!preview && <SidebarMenuItem><SidebarMenuButton onClick={() => setPairOpen(true)} tooltip="Pair phone"><QrCode /><span>Pair phone</span></SidebarMenuButton></SidebarMenuItem>}
         {!preview && <SidebarMenuItem><SidebarMenuButton onClick={logout} tooltip="Sign out"><SignOut /><span>Sign out</span></SidebarMenuButton></SidebarMenuItem>}
       </SidebarMenu>
+      <PairPhoneSheet open={pairOpen} onOpenChange={setPairOpen} />
       <Separator />
       <div className="flex flex-col gap-1 px-2 py-2 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">
         <span>{designPreview ? "Example activity · 17 September" : preview ? "Saved observation" : status === "connected" ? "Connected to your Host" : "Showing saved records"}</span>

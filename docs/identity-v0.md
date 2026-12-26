@@ -104,10 +104,12 @@ passkey-registration authority; no unauthenticated remote endpoint can create
 one.
 
 "Same-origin" below is one rule: the request names exactly one `Origin` header
-and it equals the configured origin. Pairing, logout, transport tickets and
-every Host write (`/v1/host` reads need only the cookie) refuse a request
-without it. The four passkey endpoints also accept a request with no `Origin`,
-for native clients, but refuse one that names another origin or repeats it.
+and it equals the configured origin. Pairing, logout, transport tickets,
+browser-initiated QR device pairings and every Host write (`/v1/host` reads need
+only the cookie) refuse a request without it. The four passkey endpoints, device
+requests, and QR pairing redemption (`/v1/identity/pair-device`) also accept a
+request with no `Origin`, for native clients, but refuse one that names another
+origin or repeats it.
 
 The same-origin browser then uses four JSON `POST` endpoints:
 
@@ -340,6 +342,42 @@ What this does not stop:
 - Anyone may hold the 64 waiting slots, which delays computer sign-in until the
   requests expire. Passkey sign-in and connected devices are unaffected.
 
+### Pairing an app by QR code
+
+An owner with local access to the coordinator (`renoa-coordinator pair-device`)
+or a signed-in Control Room browser session (`POST /v1/identity/device-pairings`,
+same-origin with a valid session cookie re-checked inside the write transaction)
+may mint a short-lived, single-use 256-bit pairing token. Only its
+domain-separated SHA-256 digest is stored, for five minutes, bounded to at most
+64 active pairings.
+
+The pairing link has the form `renoa://pair?origin=<url>&code=<64-hex>` and is
+rendered as a QR code so any self-hosted origin works without relying-party
+passkey domain verification (`assetlinks.json`). To redeem it, the app generates
+its hardware P-256 device key and sends
+
+```json
+{ "pairingToken": "<64-hex>", "surface": "android",
+  "device": { "publicKey": "<point>", "label": "Pixel 9" },
+  "deviceProof": "<signature>" }
+```
+
+to `POST /v1/identity/pair-device`, where `deviceProof` is the key's ECDSA
+P-256 SHA-256 signature over
+
+```text
+renoa device pair v1\n<origin>\n<pairingToken>
+```
+
+Every check (surface, key, label, proof, token format) runs before SQLite is
+opened. Redemption runs inside one transaction using the same sign-in checks as
+a passkey ceremony (device limit, foreign key refusal, revoked key refusal) and
+creates or adopts the key-bound device, recording its public key on the pairing
+row. Retrying with the same token and same proven key before expiry converges on
+that device and rotates its credential (terminating prior connections); any
+other key is rejected with `authentication_failed`, and revoking the device
+prevents retry from resurrecting it.
+
 ### Connecting
 
 `authenticate` for a key-bound device is answered with `device_challenge`
@@ -465,6 +503,10 @@ or SQLite details.
     at collection; only the holder of the request's key collects its
     credential, and revoking the approving app withdraws approvals no
     computer has collected.
+17. A QR device pairing token expires after five minutes, is bound to one
+    proven device key on first redemption (with idempotent retry only for that
+    same unrevoked key), and binds its proof to both the coordinator's origin
+    and the pairing token.
 
 ## Remaining work
 

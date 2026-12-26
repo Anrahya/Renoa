@@ -1,6 +1,9 @@
 package live.renoa.app
 
 import android.provider.Settings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -41,6 +44,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import live.renoa.app.nav.EntryStores
 import live.renoa.app.ui.ScreenTest
 import live.renoa.app.signin.SignInCode
+import live.renoa.rcp.PairingLink
 import live.renoa.rcp.SignInRefused
 import org.junit.After
 import org.junit.Test
@@ -252,6 +256,8 @@ class RenoaAppTest : ScreenTest() {
         compose.waitForIdle()
         compose.onNodeWithText("Get started").performClick()
         compose.waitForIdle()
+        compose.onNodeWithText("Paste pairing link or passkey code").performClick()
+        compose.waitForIdle()
         compose.onNodeWithText("Continue with passkey").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Sign-in code").performTextInput("ab12cd")
         compose.onNodeWithText("Continue with passkey").performClick()
@@ -262,6 +268,61 @@ class RenoaAppTest : ScreenTest() {
         compose.onNodeWithText("Continue with passkey").performClick()
         compose.waitForIdle()
         assertEquals(listOf<SignInCode>(SignInCode.Setup("ab12cd"), SignInCode.Setup("ab12cd")), codes)
+        compose.onNodeWithContentDescription("Meet someone new").assertIsDisplayed()
+    }
+
+    @Test
+    fun confirmingAnExternalQrLinkPairsAndOpensHome() {
+        Settings.Global.putFloat(compose.activity.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+        val link = PairingLink("https://my.renoa.box", "ab".repeat(32))
+        val received = mutableListOf<SignInCode>()
+        var pending by mutableStateOf<PairingLink?>(link)
+        var changed = 0
+        compose.setContent {
+            RenoaApp(
+                repository = { repository },
+                signedIn = false,
+                signingIn = { code, _ -> received += code },
+                pendingPair = pending,
+                onPendingPairHandled = { pending = null },
+                onSignInChanged = { changed++ },
+            )
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Connect to my.renoa.box?").assertIsDisplayed()
+        compose.onNodeWithText("Connect").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf<SignInCode>(SignInCode.Pair(link)), received)
+        assertEquals(1, changed)
+        compose.onNodeWithContentDescription("Meet someone new").assertIsDisplayed()
+    }
+
+    @Test
+    fun confirmingAnExternalQrLinkWhileSignedInSignsOutAndPairsNewServer() {
+        Settings.Global.putFloat(compose.activity.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+        val link = PairingLink("https://other.renoa.box", "cd".repeat(32))
+        val events = mutableListOf<String>()
+        var pending by mutableStateOf<PairingLink?>(link)
+        compose.setContent {
+            RenoaApp(
+                repository = { repository },
+                signedIn = true,
+                signingIn = { code, _ -> events += "pair:${(code as SignInCode.Pair).link.origin}" },
+                signedOut = { events += "signedOut" },
+                revoke = { events += "revoke" },
+                pendingPair = pending,
+                onPendingPairHandled = { pending = null },
+                onSignInChanged = { events += "originChanged" },
+            )
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Connect to other.renoa.box?").assertIsDisplayed()
+        compose.onNodeWithText("Connect").performClick()
+        compose.waitForIdle()
+        assertEquals(
+            listOf("revoke", "signedOut", "originChanged", "pair:https://other.renoa.box", "originChanged"),
+            events,
+        )
         compose.onNodeWithContentDescription("Meet someone new").assertIsDisplayed()
     }
 

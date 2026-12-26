@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import live.renoa.app.agents.AgentRepository
 import live.renoa.app.agents.Link
 import live.renoa.app.chat.ChatScreen
@@ -52,11 +53,14 @@ import live.renoa.app.nav.EntryStores
 import live.renoa.app.nav.Route
 import live.renoa.app.nav.rememberNavigator
 import live.renoa.app.push.AskToNotify
+import live.renoa.app.signin.LocalServerOrigin
 import live.renoa.app.signin.Passkeys
+import live.renoa.app.signin.QrScanOutcome
 import live.renoa.app.signin.SignInCode
 import live.renoa.app.signin.SignInScreen
 import live.renoa.app.signin.SignInState
 import live.renoa.app.signin.SignInViewModel
+import live.renoa.app.signin.scanQrCode
 import live.renoa.app.signup.SavedSignUp
 import live.renoa.app.signup.SignUpScreen
 import live.renoa.app.signup.SignUpViewModel
@@ -64,8 +68,12 @@ import live.renoa.app.theme.Renoa
 import live.renoa.app.theme.RenoaTheme
 import live.renoa.app.theme.SystemBars
 import live.renoa.app.theme.rememberAppearance
+import live.renoa.design.DesignDialog
 import live.renoa.design.DesignSheet
+import live.renoa.design.DialogAction
 import live.renoa.design.NavStack
+import live.renoa.rcp.PairingLink
+import live.renoa.rcp.parsePairingUri
 
 /** What sign-in says after Renoa stopped accepting this phone. */
 internal const val SIGNED_OUT = "This phone was signed out. Sign in again to carry on."
@@ -87,7 +95,7 @@ internal val MAX_CONTENT_WIDTH = 600.dp
 internal fun RenoaApp(
     repository: () -> AgentRepository,
     signedIn: Boolean,
-    signingIn: suspend (SignInCode, Passkeys) -> Unit,
+    signingIn: suspend (SignInCode, Passkeys?) -> Unit,
     signedOut: suspend () -> Unit = {},
     revoke: suspend () -> Unit = {},
     chatShown: (agentId: String, shown: Boolean) -> Unit = { _, _ -> },
@@ -96,14 +104,25 @@ internal fun RenoaApp(
     chatOpened: () -> Unit = {},
     setupLinks: (() -> HeldSetupLinks)? = null,
     retryNow: () -> Unit = {},
+    pendingPair: PairingLink? = null,
+    onPendingPairHandled: () -> Unit = {},
+    queuedPair: PairingLink? = null,
+    onQueuePair: ((PairingLink?) -> Unit)? = null,
+    onSignInChanged: () -> Unit = {},
 ) {
     val (appearance, setAppearance) = rememberAppearance()
     val theme = appearance.resolve(isSystemInDarkTheme())
     val navigator = rememberNavigator(if (signedIn) Route.Home else Route.SignIn)
     val stores: EntryStores = viewModel()
     val scope = rememberCoroutineScope()
-    // One sign-out at a time: the Settings row and the account sheet both offer it.
+    // One sign-out at a time: Settings, server-switch, and Link.SignedOut share this guard.
     var signingOut by remember { mutableStateOf(false) }
+    // Local fallback when tests invoke RenoaApp directly without MainActivity's PairingIntentStore.
+    var localQueuedPair by remember { mutableStateOf<PairingLink?>(null) }
+    val activeQueuedPair = if (onQueuePair != null) queuedPair else localQueuedPair
+    val setQueuedPair: (PairingLink?) -> Unit = { link ->
+        if (onQueuePair != null) onQueuePair(link) else localQueuedPair = link
+    }
     // Starting over drops every screen below the top at once; the top one lets go of its own as it leaves.
     val startOver = { route: Route ->
         val below = navigator.entries.dropLast(1)
@@ -119,9 +138,17 @@ internal fun RenoaApp(
     if (navigator.top != Route.SignIn) {
         LaunchedEffect(Unit) {
             repository().link.first { it == Link.SignedOut }
-            signedOut()
-            wasSignedOut = true
-            startOver(Route.SignIn)
+            // Do not race an explicit sign-out or server switch already clearing state.
+            if (signingOut) return@LaunchedEffect
+            signingOut = true
+            try {
+                signedOut()
+                onSignInChanged()
+                wasSignedOut = true
+                startOver(Route.SignIn)
+            } finally {
+                signingOut = false
+            }
         }
     }
 
@@ -144,13 +171,47 @@ internal fun RenoaApp(
                     Route.SignIn -> {
                         val model: SignInViewModel = viewModel(viewModelStoreOwner = owner, factory = viewModelFactory { initializer { SignInViewModel(signingIn, if (wasSignedOut) SignInState.Failed(SIGNED_OUT) else SignInState.Ready) } })
                         val activity = checkNotNull(LocalActivity.current) { "sign-in needs its activity" }
+                        var scanningQr by remember { mutableStateOf(false) }
+                        LaunchedEffect(activeQueuedPair) {
+                            val link = activeQueuedPair ?: return@LaunchedEffect
+                            setQueuedPair(null)
+                            model.pair(link)
+                        }
+                        var handledSignedIn by remember(entry.id) { mutableStateOf(false) }
                         LaunchedEffect(model.state) {
-                            if (model.state == SignInState.SignedIn) {
+                            if (model.state == SignInState.SignedIn && !handledSignedIn) {
+                                handledSignedIn = true
+                                onSignInChanged()
                                 wasSignedOut = false
                                 startOver(Route.Home)
                             }
                         }
-                        SignInScreen(model.state, model.code, { model.code = it }) { model.submit(Passkeys.of(activity)) }
+                        SignInScreen(
+                            state = model.state,
+                            code = model.code,
+                            onCodeChange = { model.code = it },
+                            onScanQr = {
+                                if (!scanningQr) {
+                                    scanningQr = true
+                                    scope.launch {
+                                        try {
+                                            when (val outcome = scanQrCode(activity)) {
+                                                is QrScanOutcome.Scanned -> {
+                                                    val link = parsePairingUri(outcome.rawValue)
+                                                    if (link != null) model.pair(link)
+                                                    else model.scanFailed("That QR code isn't a Renoa pairing code.")
+                                                }
+                                                QrScanOutcome.Cancelled -> Unit
+                                                is QrScanOutcome.Unavailable -> model.scanFailed(outcome.message)
+                                            }
+                                        } finally {
+                                            scanningQr = false
+                                        }
+                                    }
+                                }
+                            },
+                            onSubmit = { model.submit(Passkeys.of(activity)) },
+                        )
                     }
                     Route.SignUp -> {
                         val memory = SavedSignUp(LocalContext.current.applicationContext)
@@ -184,6 +245,7 @@ internal fun RenoaApp(
                                             signingOut = false
                                         }
                                         signedOut()
+                                        onSignInChanged()
                                         wasSignedOut = false
                                         startOver(Route.SignIn)
                                     }
@@ -242,6 +304,52 @@ internal fun RenoaApp(
             }
             if (setupLinks != null && navigator.top != Route.SignIn && navigator.top != Route.SignUp) {
                 SetupLinkCards(remember { setupLinks() }, Modifier.align(Alignment.TopCenter))
+            }
+            val currentHost = PairingLink(LocalServerOrigin.current, "").displayHost
+            val alreadyConnected = navigator.top != Route.SignIn
+            DesignDialog(
+                title = pendingPair?.let { "Connect to ${it.displayHost}?" }.orEmpty(),
+                isPresented = pendingPair != null,
+                onDismiss = onPendingPairHandled,
+                message =
+                    pendingPair?.let { link ->
+                        if (alreadyConnected) {
+                            "You're connected to $currentHost. Connecting to ${link.displayHost} signs out of your current Renoa first."
+                        } else {
+                            "Pair this phone with ${link.origin}."
+                        }
+                    },
+            ) {
+                val link = pendingPair ?: return@DesignDialog emptyList()
+                listOf(
+                    DialogAction("Connect", destructive = alreadyConnected) {
+                        onPendingPairHandled()
+                        if (!alreadyConnected) {
+                            setQueuedPair(link)
+                        } else if (!signingOut) {
+                            signingOut = true
+                            scope.launch {
+                                try {
+                                    // Best-effort bounded revoke so switching away from an offline
+                                    // server never hangs; cancellation always propagates.
+                                    try {
+                                        withTimeoutOrNull(3_000) { revoke() }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                    }
+                                    signedOut()
+                                    onSignInChanged()
+                                    wasSignedOut = false
+                                    setQueuedPair(link)
+                                    startOver(Route.SignIn)
+                                } finally {
+                                    signingOut = false
+                                }
+                            }
+                        }
+                    },
+                )
             }
         }
     }

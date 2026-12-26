@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 pub(crate) fn initialize(connection: &mut Connection) -> Result<(), ControlError> {
     let version = connection
@@ -51,6 +51,7 @@ pub(crate) fn initialize(connection: &mut Connection) -> Result<(), ControlError
     crate::setup_notices::create_schema(connection)?;
     crate::share_links::create_schema(connection)?;
     crate::device_requests::create_schema(connection)?;
+    crate::device_pairings::create_schema(connection)?;
     connection
         .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(sqlite_error)
@@ -374,7 +375,7 @@ fn legacy_tasks_lack_owner(connection: &Connection) -> Result<bool, ControlError
 /// status on `execution_event_streams`, backfills existing settled streams once
 /// from `task_events`, and exposes `terminal_status` through `command_states`.
 fn migrate_v19_continuity(connection: &mut Connection, version: i64) -> Result<(), ControlError> {
-    if version == SCHEMA_VERSION {
+    if version >= 19 {
         return Ok(());
     }
     let transaction = connection

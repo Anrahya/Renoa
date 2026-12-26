@@ -14,8 +14,9 @@ mod records;
 mod secrets;
 
 pub use device_sign_in::{
-    ApprovedCredentials, AwaitingApproval, CollectDeviceRequest, DEVICE_REQUEST_COLLECT_PATH,
-    DEVICE_REQUESTS_PATH, DeviceRequest, DeviceRequestCode, IdentityRefusal, RequestingDevice,
+    ApprovedCredentials, AwaitingApproval, CollectDeviceRequest, DEVICE_PAIR_PATH,
+    DEVICE_PAIRINGS_PATH, DEVICE_REQUEST_COLLECT_PATH, DEVICE_REQUESTS_PATH, DeviceRequest,
+    DeviceRequestCode, IdentityRefusal, PairDeviceRequest, RequestingDevice, device_pair_message,
     device_proof_message, device_request_message,
 };
 pub use ids::{DeviceId, NodeId, TaskEventId, TaskId, app_chat_task_id};
@@ -26,6 +27,6 @@ pub use records::{
     TaskStatus, TaskSummary, WakeUrgency,
 };
 pub use secrets::{
-    ConnectionTicket, DeviceCode, DeviceCredential, DeviceCredentials, DeviceRequestProof,
-    EnrollmentToken, PushToken, ShareLink,
+    ConnectionTicket, DeviceCode, DeviceCredential, DeviceCredentials, DevicePairingToken,
+    DeviceRequestProof, EnrollmentToken, PushToken, ShareLink,
 };

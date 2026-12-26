@@ -24,6 +24,9 @@ mod db_pool;
 mod device_admin;
 mod device_handshake;
 mod device_key;
+mod device_pairing_qr;
+mod device_pairings;
+mod device_pairings_http;
 mod device_requests;
 mod device_requests_http;
 mod device_store;
@@ -63,9 +66,12 @@ mod wire;
 pub use android_apps::AndroidApps;
 pub use browser_sessions::{BrowserSession, BrowserSessions};
 pub use coordinator::{ControlError, Coordinator, TaskSpec};
+pub use device_pairing_qr::{QrMatrix, pairing_uri, parse_pairing_origin};
+pub use device_pairings::DEVICE_PAIRING_LIFETIME;
 pub use fcm::PushSettings;
 pub use identity::{BrowserPairingToken, PasskeyBootstrapToken};
 pub use operations::PeerIdentity;
+pub use renoa_rcp_wire::DevicePairingToken;
 pub use setup_notices::{MAX_LISTED_NOTICES, MAX_SEALED_NOTICE_BYTES};
 
 // The binding's frames and records belong to `renoa-rcp-wire`; the crate root
