@@ -3,8 +3,8 @@ use std::sync::Arc;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 
 use crate::{
-    DriveResult, EffectCompletion, EffectRecovery, EventCursor, Kernel, KernelError, LoopDecision,
-    LoopInput, Runtime, SemanticEvent, SessionId, StoreError, StoreErrorKind,
+    DriveResult, EffectCompletion, EffectRecovery, Kernel, KernelError, LoopDecision, LoopInput,
+    Runtime, SemanticEvent, SessionId, StoreError, StoreErrorKind,
     decision_store::CommittedDecision,
     effect_store::{
         EffectBatchFinish, EffectBatchStart, EffectIntentCommit, NewEffectBatchIntent,
@@ -28,11 +28,6 @@ use crate::{
 /// after process loss has already consumed this budget: an effect that replayed
 /// after a crash records its next unknown outcome without another live replay.
 const MAX_LIVE_DISPATCHES_BEFORE_UNKNOWN: u64 = 2;
-
-enum PreStep {
-    Cancelled(crate::OperationOutcome),
-    Events(Vec<SemanticEvent>),
-}
 
 /// Runs synchronous SQLite or loop-plugin work off Tokio worker threads while
 /// holding `lease` until `op` returns or unwinds and preserving exact panic
@@ -114,28 +109,25 @@ impl Kernel {
             let plugin = Arc::clone(&runtime.plugin);
             let manifest = runtime.manifest().clone();
             let op_id = active.operation_id;
-            let pre_step = run_blocking(&lease, move || {
+            let cancelled = run_blocking(&lease, move || {
                 if let Some(outcome) = kernel.close_requested_cancellation(
                     session_id,
                     op_id,
                     plugin.as_ref(),
                     &manifest,
                 )? {
-                    return Ok(PreStep::Cancelled(outcome));
+                    return Ok(Some(outcome));
                 }
-                let events = kernel.events_after(session_id, EventCursor::START)?.events;
-                Ok(PreStep::Events(events))
+                kernel.verify_events_gapless(session_id)?;
+                Ok(None)
             })
             .await?;
-            let events = match pre_step {
-                PreStep::Cancelled(outcome) => {
-                    return Ok(DriveResult::Finished {
-                        operation_id: active.operation_id,
-                        outcome,
-                    });
-                }
-                PreStep::Events(events) => events,
-            };
+            if let Some(outcome) = cancelled {
+                return Ok(DriveResult::Finished {
+                    operation_id: active.operation_id,
+                    outcome,
+                });
+            }
             if matches!(
                 active.phase,
                 OperationPhase::EffectIntent | OperationPhase::EffectDispatched
@@ -149,7 +141,7 @@ impl Kernel {
             }
             if active.phase == OperationPhase::OutcomeUnknown {
                 if let Some(result) = self
-                    .drive_unknown_effect_phase(session_id, active, runtime, events, &lease)
+                    .drive_unknown_effect_phase(session_id, active, runtime, &lease)
                     .await?
                 {
                     return Ok(result);
@@ -168,6 +160,8 @@ impl Kernel {
             let kernel = self.clone_handle();
             let plugin = Arc::clone(&runtime.plugin);
             let (active_back, decision) = run_blocking(&lease, move || {
+                let scope = plugin.event_scope(active.checkpoint.as_ref());
+                let events = kernel.scoped_events(session_id, op_id, scope)?;
                 let input = kernel.load_loop_input(session_id, &active, events)?;
                 let decision = plugin.decide(input).map_err(KernelError::Loop)?;
                 Ok((active, decision))
@@ -195,12 +189,14 @@ impl Kernel {
         session_id: SessionId,
         active: ActiveOperation,
         runtime: &Runtime,
-        events: Vec<SemanticEvent>,
         lease: &SessionDriveLease,
     ) -> Result<Option<DriveResult>, KernelError> {
         let kernel = self.clone_handle();
         let plugin = Arc::clone(&runtime.plugin);
+        let op_id = active.operation_id;
         let (active, resolved) = run_blocking(lease, move || {
+            let scope = plugin.event_scope(active.checkpoint.as_ref());
+            let events = kernel.scoped_events(session_id, op_id, scope)?;
             let input = kernel.load_unknown_effect_input_for_drive(session_id, &active, events)?;
             let resolved = plugin
                 .resolve_unknown_effect(input)

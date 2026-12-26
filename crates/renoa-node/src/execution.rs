@@ -439,14 +439,10 @@ fn session_events(
     synthetic_activity_tools: &HashSet<String>,
 ) -> Result<Vec<ExecutionEventKind>, NodeError> {
     let history = session
-        .history()
+        .command_history(command_id.as_uuid())
         .map_err(|error| NodeError::Task(format!("Host history projection failed: {error}")))?;
-    let kernel_command = renoa_kernel::CommandId::from_uuid(command_id.as_uuid());
     project_history(
-        history
-            .into_iter()
-            .filter(|entry| entry.command_id == kernel_command)
-            .map(|entry| entry.message),
+        history.into_iter().map(|entry| entry.message),
         synthetic_activity_tools,
     )
 }

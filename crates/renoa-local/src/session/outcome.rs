@@ -7,7 +7,7 @@ use renoa_agent_loop::{
     COMPACTION_RESULT_EVENT_KIND, CONTEXT_CHECKPOINT_EVENT_KIND, CompactionResult,
     MESSAGE_EVENT_KIND,
 };
-use renoa_kernel::{EventCursor, OperationId, OperationOutcome, SemanticEvent};
+use renoa_kernel::{OperationId, OperationOutcome, SemanticEvent};
 
 use super::{LocalSession, LocalSessionError, LocalTurnOutcome};
 
@@ -68,14 +68,9 @@ impl LocalSession {
         &self,
         operation_id: OperationId,
     ) -> Result<Vec<SemanticEvent>, LocalSessionError> {
-        let page = self
+        Ok(self
             .kernel
-            .events_after(self.session_id, EventCursor::START)?;
-        Ok(page
-            .events
-            .into_iter()
-            .filter(|event| event.operation_id == operation_id)
-            .collect())
+            .operation_events(self.session_id, operation_id)?)
     }
 }
 

@@ -8,14 +8,14 @@ pub(crate) use self::batch_state::{
     require_unknown_batch_unchanged,
 };
 use crate::{
-    AgentId, EventCursor, Kernel, KernelError, OperationId, OperationOutcome, Runtime,
-    RuntimeManifest, SemanticEvent, SessionId, UnknownEffectAbandonment, UnknownEffectInput,
+    AgentId, Kernel, KernelError, OperationId, OperationOutcome, Runtime, RuntimeManifest,
+    SemanticEvent, SessionId, UnknownEffectAbandonment, UnknownEffectInput,
     admission::{from_sql_integer, parse_agent_id, parse_operation_id},
     cancellation::cancellation_requested,
     decision_store::append_events,
     effect_store::{load_effect_batch_facts, parse_effect_batch_id},
     effect_supervision::SessionDriveLease,
-    events::{load_event_page, validate_new_events},
+    events::{load_scoped_event_page, validate_new_events, verify_session_events_gapless},
     operation_phase::OperationPhase,
     operation_store::{ActiveOperation, StoredOperation, load_operation},
     runtime::require_compatible_checkpoint,
@@ -33,10 +33,7 @@ struct PendingAbandonment {
 
 enum UnknownEffectState {
     Pending(Box<PendingAbandonment>),
-    AlreadyAbandoned {
-        manifest: RuntimeManifest,
-        outcome: OperationOutcome,
-    },
+    AlreadyAbandoned { outcome: OperationOutcome },
 }
 
 impl Kernel {
@@ -64,11 +61,8 @@ impl Kernel {
     ) -> Result<OperationOutcome, KernelError> {
         let _lease =
             SessionDriveLease::acquire(&self.running_sessions, &self.database, session_id)?;
-        match self.load_unknown_effect_state(session_id, operation_id)? {
-            UnknownEffectState::AlreadyAbandoned { manifest, outcome } => {
-                require_runtime(&manifest, runtime)?;
-                Ok(outcome)
-            }
+        match self.load_unknown_effect_state(session_id, operation_id, runtime)? {
+            UnknownEffectState::AlreadyAbandoned { outcome } => Ok(outcome),
             UnknownEffectState::Pending(pending) => {
                 let PendingAbandonment {
                     input,
@@ -76,7 +70,6 @@ impl Kernel {
                     transition_version,
                     event_high_water,
                 } = *pending;
-                require_runtime(&manifest, runtime)?;
                 let abandonment = runtime
                     .plugin
                     .abandon_unknown_effect(input)
@@ -152,6 +145,7 @@ impl Kernel {
         &self,
         session_id: SessionId,
         operation_id: OperationId,
+        runtime: &Runtime,
     ) -> Result<UnknownEffectState, KernelError> {
         self.database.with_connection(|connection| {
             let transaction = connection
@@ -177,6 +171,7 @@ impl Kernel {
                     operation_id,
                     active_operation_id.as_deref(),
                     stored,
+                    runtime,
                 )?,
                 OperationPhase::Failed => load_prior_abandonment(
                     &transaction,
@@ -184,6 +179,7 @@ impl Kernel {
                     operation_id,
                     active_operation_id.as_deref(),
                     stored,
+                    runtime,
                 )?,
                 OperationPhase::Queued
                 | OperationPhase::NeedDecision
@@ -291,6 +287,7 @@ fn load_pending_abandonment(
     operation_id: OperationId,
     active_operation_id: Option<&str>,
     stored: StoredOperation,
+    runtime: &Runtime,
 ) -> Result<UnknownEffectState, KernelError> {
     if active_operation_id.map(parse_operation_id).transpose()? != Some(operation_id) {
         return Err(KernelError::Corrupt(
@@ -305,6 +302,7 @@ fn load_pending_abandonment(
     let manifest = stored.manifest.ok_or_else(|| {
         KernelError::Corrupt("unknown-effect operation has no manifest".to_owned())
     })?;
+    require_runtime(&manifest, runtime)?;
     let checkpoint = stored.checkpoint.ok_or_else(|| {
         KernelError::Corrupt("unknown-effect operation has no checkpoint".to_owned())
     })?;
@@ -317,7 +315,8 @@ fn load_pending_abandonment(
         &effect_batch,
         "unknown operation and effect batch states disagree",
     )?;
-    let page = load_event_page(transaction, session_id, EventCursor::START)?;
+    let scope = runtime.plugin.event_scope(Some(&checkpoint));
+    let page = load_scoped_event_page(transaction, session_id, operation_id, scope)?;
     Ok(UnknownEffectState::Pending(Box::new(PendingAbandonment {
         input: UnknownEffectInput {
             agent_id,
@@ -340,6 +339,7 @@ fn load_prior_abandonment(
     operation_id: OperationId,
     active_operation_id: Option<&str>,
     stored: StoredOperation,
+    runtime: &Runtime,
 ) -> Result<UnknownEffectState, KernelError> {
     let mut statement = transaction
         .prepare(
@@ -402,8 +402,9 @@ fn load_prior_abandonment(
             "unknown effect was released without the abandonment outcome".to_owned(),
         ));
     }
-    load_event_page(transaction, session_id, EventCursor::START)?;
-    Ok(UnknownEffectState::AlreadyAbandoned { manifest, outcome })
+    require_runtime(&manifest, runtime)?;
+    verify_session_events_gapless(transaction, session_id)?;
+    Ok(UnknownEffectState::AlreadyAbandoned { outcome })
 }
 
 fn require_runtime(manifest: &RuntimeManifest, runtime: &Runtime) -> Result<(), KernelError> {

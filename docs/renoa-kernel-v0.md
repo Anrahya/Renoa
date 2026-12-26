@@ -26,11 +26,12 @@ local workspace edit without moving those concerns into the kernel.
 
 `observe_session(path, session_id)` is a non-owning, read-only projection for Host
 inventory. It opens only existing compatible storage, takes no writer lease and
-performs no migration; schemas 3 through 7 are compatible because schema 4 changed
+performs no migration; schemas 3 through 8 are compatible because schema 4 changed
 only effects and added a view and trigger over them, schema 5 added only the
 table of steers, schema 6 added partial indexes on operations and released
-finished effect outcomes, and schema 7 added only the `resolved_unknown_batches`
-table, none of which change the session/operation columns it reads. A single read transaction reports the session's agent,
+finished effect outcomes, schema 7 added only the `resolved_unknown_batches`
+table, and schema 8 added only covering indexes on `semantic_events`, none of
+which change the session/operation columns it reads. A single read transaction reports the session's agent,
 event count, queued count, active operation and latest operation, without reading
 command, checkpoint or effect payloads. The projection describes committed state,
 not worker liveness: a running operation can remain after its owner disappears.

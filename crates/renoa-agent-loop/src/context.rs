@@ -219,6 +219,23 @@ pub enum ExplicitCompactionPreparation {
     },
 }
 
+/// Which slice of a session's durable event journal a [`ContextStrategy`] reads.
+///
+/// The kernel verifies that the full session journal is gapless, then loads
+/// only this slice before calling [`ContextStrategy::project`] or
+/// [`ContextStrategy::prepare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContextEventScope {
+    /// Every semantic event in the session from sequence 0.
+    FullSession,
+    /// Only semantic events emitted by the active operation.
+    ActiveOperation,
+    /// Events from the boundary operation of the newest activated context
+    /// checkpoint, always including the full active operation.
+    FromLatestCheckpoint,
+}
+
 /// Pure policy for selecting the messages visible to the next model call.
 ///
 /// A strategy must be deterministic for the same input and binding revision.
@@ -226,6 +243,12 @@ pub enum ExplicitCompactionPreparation {
 /// kernel-dispatched effect. Projection changes only the model-facing view and
 /// never deletes or rewrites the durable semantic event journal.
 pub trait ContextStrategy: Send + Sync {
+    /// Declares which slice of the durable session event journal this strategy
+    /// reads. Defaults to [`ContextEventScope::FullSession`].
+    fn event_scope(&self) -> ContextEventScope {
+        ContextEventScope::FullSession
+    }
+
     /// Produces the ordered messages for the next model request.
     ///
     /// # Errors

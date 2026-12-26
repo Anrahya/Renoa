@@ -69,19 +69,40 @@ fn usage() -> ServiceError {
     ServiceError::Configuration(USAGE.to_owned())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match Box::pin(run()).await {
-        Ok(()) => ExitCode::SUCCESS,
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn main() -> ExitCode {
+    // Return freed heap pages promptly to the OS so an idle node stays small
+    // after bursts such as full history loads or large tool outputs.
+    mimalloc::option_set(mimalloc::sys::mi_option_purge_delay, 0);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
         Err(error) => {
             log::event(
                 "error",
-                "command_failed",
+                "runtime_start_failed",
                 &serde_json::json!({"error": error.to_string()}),
             );
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
-    }
+    };
+    runtime.block_on(async {
+        match Box::pin(run()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                log::event(
+                    "error",
+                    "command_failed",
+                    &serde_json::json!({"error": error.to_string()}),
+                );
+                ExitCode::FAILURE
+            }
+        }
+    })
 }
 
 async fn run() -> Result<(), ServiceError> {

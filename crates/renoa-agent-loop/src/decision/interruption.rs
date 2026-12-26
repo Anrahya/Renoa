@@ -1,7 +1,8 @@
 use renoa_agent::{Message, ModelRequest};
 use renoa_kernel::{
-    CancellationInput, CancellationTransition, EffectBatchFacts, EffectFact, LoopDecision,
-    LoopError, LoopInput, LoopPlugin, UnknownEffectAbandonment, UnknownEffectInput,
+    CancellationInput, CancellationTransition, Checkpoint, EffectBatchFacts, EffectFact,
+    EventScope, LoopDecision, LoopError, LoopInput, LoopPlugin, UnknownEffectAbandonment,
+    UnknownEffectInput,
 };
 
 use super::effect_input::require_effect_request_digest_identity;
@@ -10,10 +11,42 @@ use super::{
     unavailable_result,
 };
 use crate::CompactionPlan;
-use crate::format::{decode_checkpoint, message_events};
+use crate::context::ContextEventScope;
+use crate::format::{
+    CONTEXT_CHECKPOINT_BOUNDARY_FIELD, CONTEXT_CHECKPOINT_EVENT_KIND, decode_checkpoint,
+    message_events,
+};
 use crate::pending_tools::PendingToolCalls;
 
 impl LoopPlugin for AgentLoop {
+    fn event_scope(&self, checkpoint: Option<&Checkpoint>) -> EventScope {
+        let context_scope = match self.context.event_scope() {
+            ContextEventScope::FullSession => EventScope::FullSession,
+            ContextEventScope::ActiveOperation => EventScope::ActiveOperation,
+            ContextEventScope::FromLatestCheckpoint => EventScope::FromCheckpoint {
+                checkpoint_kind: CONTEXT_CHECKPOINT_EVENT_KIND,
+                boundary_field: CONTEXT_CHECKPOINT_BOUNDARY_FIELD,
+            },
+        };
+        let Some(saved) = checkpoint else {
+            return context_scope;
+        };
+        let Ok(phase) = decode_checkpoint(saved) else {
+            return EventScope::ActiveOperation;
+        };
+        match phase {
+            LoopPhase::NeedModel { .. }
+            | LoopPhase::AwaitingModel { .. }
+            | LoopPhase::AwaitingCompaction { .. }
+            | LoopPhase::AwaitingExplicitCompaction { .. } => context_scope,
+            LoopPhase::NeedTool { .. }
+            | LoopPhase::AwaitingTool { .. }
+            | LoopPhase::AwaitingCodeStep { .. }
+            | LoopPhase::AwaitingCodeCalls { .. }
+            | LoopPhase::Terminal => EventScope::ActiveOperation,
+        }
+    }
+
     fn decide(&self, input: LoopInput) -> Result<LoopDecision, LoopError> {
         let Some(saved) = input.checkpoint.as_ref() else {
             return self.decide_initial(&input);

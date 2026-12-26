@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::{ops::ControlFlow, path::Path};
 
 use renoa_agent::{Message, StopReason};
 use renoa_agent_loop::{MESSAGE_EVENT_KIND, RECEIPTED_EVENT_KIND};
 use renoa_kernel::{
-    AgentId, CommandId, CommandStanding, EventCursor, Kernel, KernelError, OperationId, SessionId,
+    AgentId, CommandId, CommandStanding, EventCursor, Kernel, KernelError, OperationId,
+    SemanticEvent, SessionId,
 };
 use thiserror::Error;
 
@@ -159,10 +160,10 @@ impl LocalSession {
         session_id: SessionId,
     ) -> Result<Self, LocalSessionError> {
         let kernel = Kernel::open(database)?;
-        let snapshot = kernel.inspect(session_id)?;
+        let agent_id = kernel.session_agent(session_id)?;
         Ok(Self {
             kernel,
-            agent_id: snapshot.agent_id,
+            agent_id,
             session_id,
         })
     }
@@ -198,54 +199,146 @@ impl LocalSession {
     ///
     /// Returns kernel corruption or an invalid persisted message payload.
     pub fn history(&self) -> Result<Vec<LocalHistoryEntry>, LocalSessionError> {
-        self.messages(false)
-    }
-
-    /// Every message, a receipted operation's included: what a note pass
-    /// reads back of its own exchange.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::history`].
-    pub(crate) fn all_messages(&self) -> Result<Vec<LocalHistoryEntry>, LocalSessionError> {
-        self.messages(true)
-    }
-
-    /// The message events, leaving out a receipted operation's exchange, which
-    /// no surface shows, unless `receipted`.
-    fn messages(&self, receipted: bool) -> Result<Vec<LocalHistoryEntry>, LocalSessionError> {
         let events = self
             .kernel
             .events_after(self.session_id, EventCursor::START)?
             .events;
-        let hidden: std::collections::HashSet<OperationId> = if receipted {
-            std::collections::HashSet::new()
-        } else {
-            events
-                .iter()
-                .filter(|event| event.kind == RECEIPTED_EVENT_KIND)
-                .map(|event| event.operation_id)
-                .collect()
-        };
-        events
-            .into_iter()
-            .filter(|event| {
-                event.kind == MESSAGE_EVENT_KIND && !hidden.contains(&event.operation_id)
-            })
-            .map(|event| {
-                let message =
-                    serde_json::from_value::<Message>(event.payload).map_err(|source| {
-                        LocalSessionError::MessageInvalid {
-                            operation_id: event.operation_id,
-                            source,
-                        }
-                    })?;
-                Ok(LocalHistoryEntry {
-                    event_id: event.event_id.to_string(),
-                    command_id: event.command_id,
-                    message,
-                })
-            })
-            .collect()
+        decode_messages(events, false)
     }
+
+    /// Projects the durable messages of one command for surface replay,
+    /// leaving out a receipted operation's exchange.
+    ///
+    /// # Errors
+    ///
+    /// Returns kernel corruption or an invalid persisted message payload.
+    pub fn command_history(
+        &self,
+        command_id: CommandId,
+    ) -> Result<Vec<LocalHistoryEntry>, LocalSessionError> {
+        let events = self.kernel.command_events(self.session_id, command_id)?;
+        decode_messages(events, false)
+    }
+
+    /// Projects every durable message of one command, a receipted operation's
+    /// included: what a note pass or heartbeat reads back of its own exchange.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::history`].
+    pub(crate) fn command_messages(
+        &self,
+        command_id: CommandId,
+    ) -> Result<Vec<LocalHistoryEntry>, LocalSessionError> {
+        let events = self.kernel.command_events(self.session_id, command_id)?;
+        decode_messages(events, true)
+    }
+
+    /// Whether the session holds any non-receipted conversation message
+    /// belonging to a command other than `excluded`.
+    ///
+    /// # Errors
+    ///
+    /// Returns kernel corruption or an invalid persisted message payload.
+    pub(crate) fn has_other_history(&self, excluded: CommandId) -> Result<bool, LocalSessionError> {
+        struct SeenOperation {
+            id: OperationId,
+            has_message: bool,
+            is_receipted: bool,
+            invalid_message: Option<LocalSessionError>,
+        }
+
+        impl SeenOperation {
+            fn finish(self) -> Result<bool, LocalSessionError> {
+                if self.is_receipted {
+                    return Ok(false);
+                }
+                if let Some(error) = self.invalid_message {
+                    return Err(error);
+                }
+                Ok(self.has_message)
+            }
+        }
+
+        let mut current: Option<SeenOperation> = None;
+        let outcome = self.kernel.visit_events_rev(
+            self.session_id,
+            &[MESSAGE_EVENT_KIND, RECEIPTED_EVENT_KIND],
+            |event| {
+                if event.command_id == excluded {
+                    return ControlFlow::Continue(());
+                }
+                if current
+                    .as_ref()
+                    .is_some_and(|seen| seen.id != event.operation_id)
+                    && let Some(finished) = current.take()
+                {
+                    match finished.finish() {
+                        Ok(true) => return ControlFlow::Break(Ok(true)),
+                        Ok(false) => {}
+                        Err(error) => return ControlFlow::Break(Err(error)),
+                    }
+                }
+                let seen = current.get_or_insert(SeenOperation {
+                    id: event.operation_id,
+                    has_message: false,
+                    is_receipted: false,
+                    invalid_message: None,
+                });
+                if event.kind == RECEIPTED_EVENT_KIND {
+                    seen.is_receipted = true;
+                } else if event.kind == MESSAGE_EVENT_KIND {
+                    match serde_json::from_value::<Message>(event.payload) {
+                        Ok(_) => seen.has_message = true,
+                        Err(source) if seen.invalid_message.is_none() => {
+                            seen.invalid_message = Some(LocalSessionError::MessageInvalid {
+                                operation_id: event.operation_id,
+                                source,
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        )?;
+        match outcome {
+            Some(result) => result,
+            None => current.map_or(Ok(false), SeenOperation::finish),
+        }
+    }
+}
+
+/// Decodes message events, leaving out any receipted operation unless
+/// `receipted` is true.
+fn decode_messages(
+    events: Vec<SemanticEvent>,
+    receipted: bool,
+) -> Result<Vec<LocalHistoryEntry>, LocalSessionError> {
+    let hidden: std::collections::HashSet<OperationId> = if receipted {
+        std::collections::HashSet::new()
+    } else {
+        events
+            .iter()
+            .filter(|event| event.kind == RECEIPTED_EVENT_KIND)
+            .map(|event| event.operation_id)
+            .collect()
+    };
+    events
+        .into_iter()
+        .filter(|event| event.kind == MESSAGE_EVENT_KIND && !hidden.contains(&event.operation_id))
+        .map(|event| {
+            let message = serde_json::from_value::<Message>(event.payload).map_err(|source| {
+                LocalSessionError::MessageInvalid {
+                    operation_id: event.operation_id,
+                    source,
+                }
+            })?;
+            Ok(LocalHistoryEntry {
+                event_id: event.event_id.to_string(),
+                command_id: event.command_id,
+                message,
+            })
+        })
+        .collect()
 }

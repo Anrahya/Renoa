@@ -1,8 +1,10 @@
+use std::ops::ControlFlow;
+
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    Command, CommandId, Kernel, KernelError, OperationId, OperationOutcome, OperationSnapshot,
-    SessionId, SessionSnapshot,
+    AgentId, Command, CommandId, Kernel, KernelError, OperationId, OperationOutcome,
+    OperationSnapshot, SessionId, SessionSnapshot,
     admission::{
         UNFINISHED_OPERATION, from_sql_integer, parse_agent_id, parse_command_id,
         parse_operation_id,
@@ -13,6 +15,28 @@ use crate::{
 };
 
 impl Kernel {
+    /// Reads the Agent bound to `session_id` without hydrating operations,
+    /// commands, or effect batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::SessionNotFound`] for an unknown session, or a
+    /// corruption or storage failure.
+    pub fn session_agent(&self, session_id: SessionId) -> Result<AgentId, KernelError> {
+        self.database.with_connection(|connection| {
+            let agent_id = connection
+                .query_row(
+                    "SELECT agent_id FROM sessions WHERE session_id = ?1",
+                    [session_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sqlite_error)?
+                .ok_or(KernelError::SessionNotFound(session_id))?;
+            parse_agent_id(&agent_id)
+        })
+    }
+
     /// Reads one transactionally consistent session snapshot in 3 flat
     /// session-scoped queries.
     ///
@@ -215,17 +239,21 @@ impl Kernel {
         })
     }
 
-    /// Reads admitted commands of `session_id` newest-first without hydrating
-    /// effect batches, checkpoints, or manifests.
+    /// Visits admitted commands of `session_id` newest-first, stopping as soon
+    /// as `visit` returns [`ControlFlow::Break`].
+    ///
+    /// `visit` runs while this call holds the kernel's connection lock and read
+    /// transaction; callbacks must not invoke methods on the same [`Kernel`].
     ///
     /// # Errors
     ///
     /// Returns [`KernelError::SessionNotFound`] for an unknown session, or a
     /// compatibility, corruption, or storage failure.
-    pub fn session_commands_rev(
+    pub fn visit_session_commands_rev<B>(
         &self,
         session_id: SessionId,
-    ) -> Result<Vec<(OperationId, Command)>, KernelError> {
+        mut visit: impl FnMut(OperationId, Command) -> ControlFlow<B>,
+    ) -> Result<Option<B>, KernelError> {
         self.database.with_connection(|connection| {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Deferred)
@@ -251,7 +279,7 @@ impl Kernel {
                     ))
                 })
                 .map_err(sqlite_error)?;
-            let mut commands = Vec::new();
+            let mut found = None;
             for row in rows {
                 let (op_id, cmd_id, state_version, content_json) = row.map_err(sqlite_error)?;
                 require_state_version(state_version)?;
@@ -263,12 +291,34 @@ impl Kernel {
                         "stored command identity does not match command key".to_owned(),
                     ));
                 }
-                commands.push((operation_id, command));
+                if let ControlFlow::Break(value) = visit(operation_id, command) {
+                    found = Some(value);
+                    break;
+                }
             }
             drop(statement);
             transaction.commit().map_err(sqlite_error)?;
-            Ok(commands)
+            Ok(found)
         })
+    }
+
+    /// Reads admitted commands of `session_id` newest-first without hydrating
+    /// effect batches, checkpoints, or manifests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::SessionNotFound`] for an unknown session, or a
+    /// compatibility, corruption, or storage failure.
+    pub fn session_commands_rev(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<(OperationId, Command)>, KernelError> {
+        let mut commands = Vec::new();
+        self.visit_session_commands_rev(session_id, |operation_id, command| {
+            commands.push((operation_id, command));
+            ControlFlow::<()>::Continue(())
+        })?;
+        Ok(commands)
     }
 
     /// Where `command_id` stands in `session_id`, from one read instead of a

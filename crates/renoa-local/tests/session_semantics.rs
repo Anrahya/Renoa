@@ -276,6 +276,104 @@ async fn explicit_compaction_is_projected_and_restored_as_the_latest_context_siz
     assert_eq!(*calls.lock().expect("model call counter"), 3);
 }
 
+#[tokio::test]
+async fn compacting_session_drives_and_projects_command_history_after_checkpoint() {
+    let directory = tempdir().expect("temporary directory");
+    let database = directory.path().join("kernel.sqlite3");
+    let agent_id = AgentId::new();
+    let session_id = SessionId::new();
+    let calls = Arc::new(Mutex::new(0_u32));
+    let runtime = compacting_runtime(Arc::new(SequenceModel::new(
+        [
+            Ok(text_response_with_usage("First answer.", usage(15, 5))),
+            Ok(text_response(COMPACTION_SUMMARY)),
+            Ok(text_response_with_usage(
+                "Post-checkpoint answer.",
+                usage(12, 6),
+            )),
+        ],
+        Arc::clone(&calls),
+    )));
+    let session = LocalSession::create(&database, agent_id, session_id).expect("create");
+    let first_cmd = CommandId::new();
+    session
+        .execute_turn(
+            first_cmd,
+            vec![ContentBlock::text("First question.")],
+            &runtime,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn 1");
+    session
+        .execute_compaction(CommandId::new(), &runtime, CancellationToken::new())
+        .await
+        .expect("compact");
+    let second_cmd = CommandId::new();
+    let outcome = session
+        .execute_turn(
+            second_cmd,
+            vec![ContentBlock::text("Second question.")],
+            &runtime,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn 2");
+    assert_eq!(
+        outcome,
+        LocalTurnOutcome::Completed {
+            output: "Post-checkpoint answer.".to_owned(),
+            stop_reason: StopReason::Stop,
+        }
+    );
+    let second_history = session
+        .command_history(second_cmd)
+        .expect("command history");
+    assert_eq!(second_history.len(), 2);
+    assert!(
+        second_history
+            .iter()
+            .all(|entry| entry.command_id == second_cmd)
+    );
+    assert_eq!(session.latest_context_tokens().expect("tokens"), Some(18));
+    drop(session);
+
+    let reopened = LocalSession::load(&database, session_id).expect("reopen via session_agent");
+    assert_eq!(reopened.agent_id(), agent_id);
+    assert_eq!(reopened.latest_context_tokens().expect("tokens"), Some(18));
+    drop(reopened);
+
+    // Corrupt Turn 1's message payload (superseded before the checkpoint) and
+    // verify load, command_history(second_cmd), and latest_context_tokens all
+    // succeed without decoding Turn 1's row.
+    let conn = rusqlite::Connection::open(&database).expect("open raw sqlite");
+    conn.execute(
+        "UPDATE semantic_events SET payload_json = '{corrupt' WHERE sequence = 0",
+        [],
+    )
+    .expect("corrupt superseded seq 0");
+    drop(conn);
+
+    let scoped = LocalSession::load(&database, session_id).expect("load skips effects/events");
+    assert_eq!(
+        scoped
+            .command_history(second_cmd)
+            .expect("command_history skips seq 0")
+            .len(),
+        2
+    );
+    assert_eq!(
+        scoped
+            .latest_context_tokens()
+            .expect("latest_context_tokens stops early"),
+        Some(18)
+    );
+    assert!(
+        scoped.history().is_err(),
+        "full history() still decodes seq 0 and fails closed"
+    );
+}
+
 fn runtime(model: Arc<dyn Model>) -> renoa_kernel::Runtime {
     build_runtime(
         AgentLoopConfig::new(
@@ -394,6 +492,15 @@ fn text_response_with_usage(text: &str, usage: TokenUsage) -> ModelResponse {
     let mut response = text_response(text);
     response.usage = Some(usage);
     response
+}
+
+fn usage(input: u64, output: u64) -> TokenUsage {
+    TokenUsage {
+        input,
+        output,
+        cache_read: 0,
+        cache_write: 0,
+    }
 }
 
 const COMPACTION_SUMMARY: &str = "## Goal and user intent\nContinue the task.\n\
