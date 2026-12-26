@@ -1,9 +1,9 @@
-# Builds one release archive in a Debian 13 container, the VPS's own glibc,
-# and the desktop app's .deb on Ubuntu 24.04, the base Zorin OS 18 shares.
-# A pushed v* tag publishes the archive as a GitHub Release with build
-# provenance and then attaches the .deb. A pull request that changes the
-# release machinery, or a manual run, only uploads both as workflow
-# artifacts, to prove the builds.
+# Builds the server archive in a Debian 13 container (the VPS's own glibc), the
+# Linux desktop .deb on Ubuntu 24.04 (the base Zorin OS 18 shares), and the
+# release-signed Android APK in parallel. A pushed v* tag publishes all three in
+# one atomic GitHub Release with a unified SHA256SUMS and build provenance. A
+# pull request that changes release machinery, or a manual run, uploads workflow
+# artifacts only, to prove all three builds.
 name: Release
 
 on:
@@ -15,6 +15,10 @@ on:
       - "deploy/package-release"
       - "deploy/release.json"
       - "clients/mac/scripts/build-deb.sh"
+      - "clients/android/app/build.gradle.kts"
+      - "clients/android/app/proguard-rules.pro"
+      - "clients/android/app/src/main/res/raw/keep.xml"
+      - "scripts/publish-android-app"
   workflow_dispatch:
 
 permissions:
@@ -23,7 +27,8 @@ permissions:
   attestations: write
 
 jobs:
-  release:
+  server:
+    name: Server release archive
     runs-on: ubuntu-24.04
     container: debian:trixie
     timeout-minutes: 60
@@ -35,7 +40,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev ca-certificates curl git python3 gh
+            build-essential pkg-config libssl-dev ca-certificates curl git python3
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -49,27 +54,17 @@ jobs:
             | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build the release archive
-        run: deploy/package-release "$TAG" dist
-      - uses: actions/attest-build-provenance@v2
-        if: github.ref_type == 'tag'
-        with:
-          subject-path: dist/*.tar.gz
-      - name: Publish the GitHub Release
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
+          deploy/package-release "$TAG" dist
+          rm -f dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
-        if: github.ref_type != 'tag'
         with:
-          name: renoa-${{ env.TAG }}
+          name: server-${{ env.TAG }}
           path: dist/
           retention-days: 7
 
   linux-app:
-    needs: release
+    name: Linux desktop .deb
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -89,18 +84,143 @@ jobs:
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then export RENOA_VERSION=${TAG#v}; fi
           clients/mac/scripts/build-deb.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-app-${{ env.TAG }}
+          path: dist/
+          retention-days: 7
+
+  android-app:
+    name: Android release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.run_number) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            clients/android/**/*.gradle.kts
+            clients/android/gradle/libs.versions.toml
+            clients/android/gradle/wrapper/gradle-wrapper.properties
+      - name: Install Android SDK platform 37
+        run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --sdk_root=$ANDROID_HOME --install "platforms;android-37.0"
+      - name: Decode signing keystore and Firebase config
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          GOOGLE_SERVICES_B64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -n "$GOOGLE_SERVICES_B64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_B64" | base64 -d > "$RUNNER_TEMP/google-services.json"
+            echo "RENOA_GOOGLE_SERVICES=$RUNNER_TEMP/google-services.json" >> "$GITHUB_ENV"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "ANDROID_GOOGLE_SERVICES_JSON_BASE64 secret is required for tagged releases" >&2
+            exit 1
+          fi
+
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "RENOA_RELEASE_STORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "ANDROID_SIGNED=1" >> "$GITHUB_ENV"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "Android release signing secrets are required for tagged releases" >&2
+            exit 1
+          else
+            echo "ANDROID_SIGNED=0" >> "$GITHUB_ENV"
+          fi
+      - name: Build and verify the release APK
+        env:
+          RENOA_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          RENOA_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          RENOA_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            VERSION="${TAG#v}"
+          else
+            VERSION="0.0.1"
+          fi
+          (cd clients/android && ./gradlew -q "-Prenoa.version=$VERSION" :app:assembleRelease --console=plain)
+          mkdir -p dist
+          built="clients/android/app/build/outputs/apk/release"
+          if [ "$ANDROID_SIGNED" = "1" ]; then
+            apk_src="$built/app-release.apk"
+          else
+            apk_src="$built/app-release-unsigned.apk"
+          fi
+          apk="dist/renoa-${TAG}-android.apk"
+          described="dist/renoa-${TAG}-android.json"
+          cp "$apk_src" "$apk"
+          if [ "$ANDROID_SIGNED" = "1" ]; then
+            apksigner=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+            "$apksigner" verify --print-certs "$apk"
+          fi
+          python3 - "$built/output-metadata.json" "$apk" "$described" "$VERSION" <<'PY'
+          import hashlib, json, os, sys
+          metadata, apk, described, version = sys.argv[1:]
+          element = json.load(open(metadata))["elements"][0]
+          if element["versionName"] != version:
+              sys.exit(f"built version {element['versionName']}, expected {version}")
+          digest = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+          info = {
+              "version_code": element["versionCode"],
+              "version_name": version,
+              "sha256": digest,
+              "size": os.path.getsize(apk),
+          }
+          open(described, "w").write(json.dumps(info, indent=2) + "\n")
+          PY
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/google-services.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-app-${{ env.TAG }}
+          path: dist/
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: [server, linux-app, android-app]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.run_number) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate unified SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum renoa-*.tar.gz renoa-*.apk renoa-*.json renoa_*.deb > SHA256SUMS
+          cat SHA256SUMS
       - uses: actions/attest-build-provenance@v2
         if: github.ref_type == 'tag'
         with:
-          subject-path: dist/*.deb
-      - name: Attach it to the GitHub Release
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.apk
+      - name: Publish the GitHub Release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/*.deb --clobber
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
       - uses: actions/upload-artifact@v4
         if: github.ref_type != 'tag'
         with:
-          name: renoa-${{ env.TAG }}-linux
+          name: renoa-${{ env.TAG }}-bundle
           path: dist/
           retention-days: 7
