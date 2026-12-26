@@ -21,8 +21,9 @@ The Kotlin app shell. Three modules:
   the hexagonal agent badge and its five state motions, Home with its Agents, Renoa and Settings
   tabs plus the Account sheet, Chat, modal create/edit agent sheets, and onboarding/sign-in.
   Settings checks `https://renoa.live/app/android.json` for a newer app, downloads it, checks its
-  size and SHA-256, and hands it to the phone's installer; a release ships the app with
-  `scripts/publish-android-app` (`deploy/README.md`).
+  size and SHA-256, and hands it to the phone's installer; tagged releases build and attach the
+  release-signed APK automatically in `.github/workflows/release.yml` (with `scripts/publish-android-app`
+  for manual republishing; see `deploy/README.md`).
   Settings also signs in a computer: the owner types the code it shows and the app sends
   `approve_device` (`docs/identity-v0.md`).
   Sign-in is real: a setup code (or the ID of a passkey the person already

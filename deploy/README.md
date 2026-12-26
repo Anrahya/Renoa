@@ -25,32 +25,19 @@ Telegram Bot API and opens no listener, so it does not use Tailscale Serve.
 
 ## Releases and deployment
 
-CI builds every release. The one exception is the Android app: until it has a
-release key, it ships as the debug build signed with the debug key of the
-owner's development computer, the key the owner's phone already trusts, so it is
-built there and attached to the release afterwards (below). A build signed with any other key is refused
-by every phone that has the app.
+CI builds every release in parallel: the server archive (Debian 13 container, matching the VPS's glibc), the Linux desktop `.deb` (Ubuntu 24.04), and the release-signed Android APK (with Firebase push config and R8 minification), then publishes all artifacts in one atomic GitHub Release with a unified `SHA256SUMS` and build provenance.
 `.github/workflows/ci.yml` runs the `AGENTS.md` gates on every pull request.
-Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds one
-archive in a Debian 13 container (the VPS's own glibc) and publishes it as a
-GitHub Release with `SHA256SUMS` and build provenance:
+Pushing a `v*` tag runs `.github/workflows/release.yml`:
 
 ```sh
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.56.0 && git push origin v0.56.0
 ```
 
-To ship the Android app with a release, check out the tag on that computer after the
-release workflow has published it, and before deploying (an install of the
-release already running places an app published later):
+GitHub Actions reads the Android signing keystore and Firebase client config from repository secrets (`ANDROID_RELEASE_KEYSTORE_BASE64`, `ANDROID_RELEASE_STORE_PASSWORD`, `ANDROID_RELEASE_KEY_ALIAS`, `ANDROID_RELEASE_KEY_PASSWORD`, `ANDROID_GOOGLE_SERVICES_JSON_BASE64`), computes `versionCode = MAJOR * 1,000,000 + MINOR * 1,000 + PATCH`, verifies the APK signature with `apksigner`, and includes `renoa-<tag>-android.apk` and `renoa-<tag>-android.json` in `SHA256SUMS` automatically. To republish the Android APK manually from a local machine holding `~/.config/renoa/release-keystore.env`, run:
 
 ```sh
-scripts/publish-android-app v0.2.0
+scripts/publish-android-app v0.56.0
 ```
-
-It builds the app with its version taken from the tag (`0.2.0` is version code
-2000: MAJOR * 1,000,000 + MINOR * 1,000 + PATCH), then adds
-`renoa-<tag>-android.apk` and `renoa-<tag>-android.json` (version, digest and
-size) to the release and to its `SHA256SUMS`.
 
 The Mac app ships the same way, from the Mac holding the owner's `Renoa Dev`
 signing identity, which an installed app requires of its updates:
