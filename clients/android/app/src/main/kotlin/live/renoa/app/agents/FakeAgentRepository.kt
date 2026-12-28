@@ -100,6 +100,21 @@ class FakeAgentRepository(
             it.summary.id to Room(MutableStateFlow(Conversation(it.messages, liveSteps = it.summary.glance.steps)), it.doing)
         }.toMutableMap()
     private val receipts = mutableMapOf<String, Pair<CreateAgent, String>>()
+    private val heartbeats = HeartbeatBook()
+
+    override suspend fun modelOptions(): ModelCatalog = FakeWorld.modelCatalog()
+
+    override suspend fun heartbeat(agentId: String): Int =
+        synchronized(lock) {
+            summaryLocked(agentId)
+            heartbeats.stored(agentId) ?: if (agentId == FakeWorld.LEAD) 3 else 0
+        }
+
+    override suspend fun setHeartbeat(agentId: String, hours: Int, operationId: String): Int =
+        synchronized(lock) {
+            summaryLocked(agentId)
+            heartbeats.set(agentId, hours, operationId)
+        }
 
     override val agents: StateFlow<List<AgentSummary>> = roster.asStateFlow()
 
@@ -450,7 +465,8 @@ class FakeAgentRepository(
 
     private fun profileLocked(agentId: String): AgentProfile {
         val summary = summaryLocked(agentId)
-        return AgentProfile(summary.id, summary.name, summary.purpose, abilities.getValue(agentId))
+        val model = FakeWorld.modelCatalog().defaultChoice()?.let { it.copy(reasoning = if (summary.id == FakeWorld.LEAD) "medium" else "low") }
+        return AgentProfile(summary.id, summary.name, summary.purpose, abilities.getValue(agentId), model)
     }
 
     private fun checkName(name: String) {

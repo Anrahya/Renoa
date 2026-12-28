@@ -9,7 +9,20 @@ import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 private val WEEKDAY = DateTimeFormatter.ofPattern("EEE", Locale.ENGLISH)
+private val WEEKDAY_LONG = DateTimeFormatter.ofPattern("EEEE", Locale.ENGLISH)
 private val DATE = DateTimeFormatter.ofPattern("d MMM", Locale.ENGLISH)
+
+/** The edition line under Home's heading, read from the existing minute clock. */
+fun livingPaperEdition(now: ZonedDateTime): String {
+    val part =
+        when (now.hour) {
+            in 5..11 -> "morning"
+            in 12..16 -> "afternoon"
+            in 17..20 -> "evening"
+            else -> "night"
+        }
+    return "Living Paper · ${now.format(WEEKDAY_LONG)} $part"
+}
 
 /**
  * When [routine] runs next, if that is still to come. Renoa updates a routine's next run on its own

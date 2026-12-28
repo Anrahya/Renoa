@@ -20,6 +20,7 @@ import live.renoa.app.agents.RepositoryException
 import org.junit.Rule
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -60,6 +61,14 @@ class AgentEditorViewModelTest {
 
         var refuseApp: Problem? = null
         val appCalls = mutableListOf<Triple<String, String, Boolean>>()
+        var refuseHeartbeat: Problem? = null
+        val heartbeatCalls = mutableListOf<Triple<String, Int, String>>()
+
+        override suspend fun setHeartbeat(agentId: String, hours: Int, operationId: String): Int {
+            heartbeatCalls += Triple(agentId, hours, operationId)
+            refuseHeartbeat?.let { throw RepositoryException(it, "refused") }
+            return inner.setHeartbeat(agentId, hours, operationId)
+        }
 
         override suspend fun setApp(agentId: String, connection: String, on: Boolean): List<AgentApp> {
             appCalls += Triple(agentId, connection, on)
@@ -237,6 +246,50 @@ class AgentEditorViewModelTest {
         assertFalse(vm.state.value.isOn(vm.state.value.apps!!.first { it.connection == "exa" }))
         assertEquals("That app can't be turned on from here. Ask Renoa to set it up again.", vm.state.value.notice)
         assertNull(creating(repo).also { runCurrent() }.state.value.apps, "a new agent has no apps to switch yet")
+    }
+
+    @Test
+    fun editingSetsHeartbeatAndRetriesAnUncertainChangeUnderOneOperation() = runTest {
+        val repo = repo()
+        val vm = editing(repo)
+        runCurrent()
+        assertEquals(0, vm.state.value.shownHeartbeat)
+
+        repo.refuseHeartbeat = Problem.Unavailable
+        vm.setHeartbeat(6)
+        runCurrent()
+        assertEquals(0, vm.state.value.shownHeartbeat, "back to what Renoa last said")
+        assertEquals("Could not reach Renoa. Check your connection and try again.", vm.state.value.notice)
+        assertFalse(vm.state.value.heartbeatUpdating)
+
+        repo.refuseHeartbeat = null
+        vm.setHeartbeat(6)
+        runCurrent()
+        assertEquals(6, vm.state.value.heartbeatHours)
+        assertEquals(6, vm.state.value.shownHeartbeat)
+        assertNull(vm.state.value.notice)
+        assertEquals(2, repo.heartbeatCalls.size)
+        assertEquals(repo.heartbeatCalls[0].third, repo.heartbeatCalls[1].third, "an uncertain retry keeps its operation id")
+        assertEquals(6, repo.heartbeat("tifa"))
+        assertEquals(Problem.Conflict, assertFailsWith<RepositoryException> { repo.setHeartbeat("tifa", 4, repo.heartbeatCalls[0].third) }.problem)
+    }
+
+    @Test
+    fun aRefusedHeartbeatChangeGoesBackSaysWhyAndOutOfRangeIsIgnored() = runTest {
+        val repo = repo()
+        val vm = editing(repo)
+        runCurrent()
+        vm.setHeartbeat(25)
+        vm.setHeartbeat(-1)
+        runCurrent()
+        assertTrue(repo.heartbeatCalls.isEmpty())
+
+        repo.refuseHeartbeat = Problem.Conflict
+        vm.setHeartbeat(4)
+        runCurrent()
+        assertEquals(0, vm.state.value.shownHeartbeat)
+        assertEquals("This was changed somewhere else. Close it and open it again.", vm.state.value.notice)
+        assertFalse(vm.state.value.heartbeatUpdating)
     }
 
     @Test

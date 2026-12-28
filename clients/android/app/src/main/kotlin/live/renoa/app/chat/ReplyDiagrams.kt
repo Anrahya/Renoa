@@ -54,7 +54,7 @@ class ReplyDiagrams {
 
 /**
  * The markdown components for a reply: renders native `renoa-visual` / `visual` cards (metrics,
- * charts, controls) and Pele/Mermaid `diagram` / `mermaid` / `pele` fences cleanly inline,
+ * charts, controls, tables, checklists) and Pele/Mermaid `diagram` / `mermaid` / `pele` fences cleanly inline,
  * falling back to ordinary code blocks on malformed input and showing calm placeholders while streaming.
  */
 internal fun replyComponents(diagrams: ReplyDiagrams, arriving: Boolean): MarkdownComponents =

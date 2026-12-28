@@ -22,6 +22,14 @@ class TodayTest {
         Routine(id, null, id, "Every day", on, next?.let { at(nextDays, it) }, ran?.let { LastRun(at(ranDays, it), outcome) })
 
     @Test
+    fun livingPaperEditionReadsTheDayAndPartOfDayFromTheMinuteClock() {
+        assertEquals("Living Paper · Thursday evening", livingPaperEdition(now))
+        assertEquals("Living Paper · Thursday morning", livingPaperEdition(now.withHour(7)))
+        assertEquals("Living Paper · Thursday afternoon", livingPaperEdition(now.withHour(14)))
+        assertEquals("Living Paper · Thursday night", livingPaperEdition(now.withHour(23)))
+    }
+
+    @Test
     fun nextRunKeepsOnlyASwitchedOnRunStillToCome() {
         assertNull(nextRun(routine("off", next = 21, on = false), now))
         assertNull(nextRun(routine("past", next = 18), now))

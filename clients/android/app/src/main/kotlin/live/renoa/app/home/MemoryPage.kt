@@ -21,7 +21,7 @@ internal fun MemoryPage(state: HomeUiState, onRetry: () -> Unit) {
     val memory = state.memory ?: return LoadingPage("Reading what your agents remember…")
     val about = memory.profile.lines().map { it.trim() }.filter { it.isNotEmpty() }
     val notes = memory.notes.notes
-    if (about.isEmpty() && notes.isEmpty()) return Empty("Nothing yet. Tell an agent about yourself, and what it keeps shows here.")
+    if (about.isEmpty() && notes.isEmpty()) return Empty("Nothing kept yet", "Tell an agent about yourself, and what it remembers shows here.")
     Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
         if (about.isNotEmpty()) {
             CardSection(title = "About you") {

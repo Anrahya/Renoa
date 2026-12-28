@@ -71,7 +71,7 @@ class RenoaAppTest : ScreenTest() {
         Settings.Global.putFloat(compose.activity.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
         compose.setContent { RenoaApp({ repository }, signedIn = true, signingIn = { _, _ -> }, signedOut = { forgotten++ }) }
         compose.waitForIdle()
-        onHome("Tifa, wants you").assertIsDisplayed()
+        onHome("Tifa, needs you").assertIsDisplayed()
 
         repository.setLink(Link.Lost)
         compose.waitForIdle()
@@ -81,7 +81,7 @@ class RenoaAppTest : ScreenTest() {
         compose.mainClock.advanceTimeBy(LOST_AFTER_MILLIS)
         compose.waitForIdle()
         compose.onNodeWithText(LOST_WORDS).assertIsDisplayed()
-        onHome("Tifa, wants you").performClick()
+        onHome("Tifa, needs you").performClick()
         compose.waitForIdle()
         compose.mainClock.advanceTimeBy(LOST_AFTER_MILLIS + 500)
         compose.waitForIdle()
@@ -149,7 +149,7 @@ class RenoaAppTest : ScreenTest() {
         compose.waitForIdle()
 
         compose.onNodeWithText("I'm Renoa.").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Renoa, resting, your main agent").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Renoa, quiet, your main agent").assertIsDisplayed()
         snapshot("sign-up-3")
         compose.onNodeWithText("Go to Home").assertIsEnabled().performClick()
         compose.waitForIdle()
@@ -205,7 +205,7 @@ class RenoaAppTest : ScreenTest() {
         start()
         makeAnAgent("Mira")
         back()
-        inChats("Mira, resting").assertIsDisplayed()
+        inChats("Mira, quiet").assertIsDisplayed()
 
         meetSomeoneNew()
         compose.waitForIdle()
@@ -216,14 +216,14 @@ class RenoaAppTest : ScreenTest() {
 
         compose.onNodeWithContentDescription("Message Kira").assertIsDisplayed()
         back()
-        inChats("Mira, resting").assertIsDisplayed()
-        inChats("Kira, resting").assertIsDisplayed()
+        inChats("Mira, quiet").assertIsDisplayed()
+        inChats("Kira, quiet").assertIsDisplayed()
     }
 
     @Test
     fun aProfileCanBeOpenedAndKeptMoreThanOnce() {
         start()
-        onHome("Tifa, wants you").performClick()
+        onHome("Tifa, needs you").performClick()
         compose.waitForIdle()
 
         compose.onNodeWithText("Tifa").performClick()

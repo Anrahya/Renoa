@@ -23,7 +23,7 @@ import live.renoa.app.RenoaApplication
 import kotlin.uuid.Uuid
 
 /** The words a notice shows when the agent's run failed. */
-internal const val STUCK_WORDS = "It got stuck. Open the chat to try again."
+internal const val STUCK_WORDS = "A run failed. Open the chat to try again."
 
 /** What a ring says. A ring carries nothing, so it says only that something waits. */
 internal const val RING_TITLE = "Renoa needs you"
@@ -78,7 +78,7 @@ internal object Notices {
         manager.createNotificationChannel(
             NotificationChannelCompat.Builder(REPLIES, NotificationManagerCompat.IMPORTANCE_HIGH)
                 .setName("Replies")
-                .setDescription("When an agent answers you or gets stuck")
+                .setDescription("When an agent answers you or a run fails")
                 .build(),
         )
         manager.createNotificationChannel(

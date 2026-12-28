@@ -89,6 +89,7 @@ class RcpAgentRepository(
         )
     private val hostClient = HostClient(surface)
     private val host = HostAgents(hostClient)
+    private val modelCatalog = ModelCatalogCache(host::options)
     private val profiles = HostProfiles(host)
     private val owner = HostOwner(hostClient)
     private val uploads = HostUploads(hostClient)
@@ -441,9 +442,15 @@ class RcpAgentRepository(
 
     override suspend fun approveComputer(code: String): String = reaching { surface.approveDevice(code) }.label
 
-    override suspend fun profile(agentId: String): AgentProfile = host.definition(onHost(agentId)).profile(agentId)
+    override suspend fun profile(agentId: String): AgentProfile = host.definition(onHost(agentId)).toProfile(agentId)
 
     override suspend fun starterAbilities(): List<AbilitySwitch> = emptyList()
+
+    override suspend fun modelOptions(): ModelCatalog = modelCatalog.get()
+
+    override suspend fun heartbeat(agentId: String): Int = host.heartbeat(onHost(agentId))
+
+    override suspend fun setHeartbeat(agentId: String, hours: Int, operationId: String): Int = host.setHeartbeat(onHost(agentId), hours, operationId)
 
     override suspend fun create(request: CreateAgent): AgentProfile {
         if (request.litAbilities.isNotEmpty()) throw RepositoryException(Problem.Invalid, "the Host cannot switch abilities yet")
@@ -451,7 +458,7 @@ class RcpAgentRepository(
         readObservation()
         val target = "$AGENT_TARGET${record.id}"
         val joined =
-            reaching { withTimeoutOrNull(JOIN_WITHIN) { advertised(target) }?.also { follow(listOf(it)) } }
+            reaching { withTimeoutOrNull(AGENT_JOIN_WITHIN) { advertised(target) }?.also { follow(listOf(it)) } }
                 ?: throw RepositoryException(Problem.Unavailable, "agent ${record.id} was made, but no node has offered it yet")
         if (synchronized(lock) { rooms[agentId(joined)]?.attached } != true) {
             throw RepositoryException(Problem.Unavailable, "agent ${record.id} was made, but its chat could not be opened")
@@ -460,13 +467,13 @@ class RcpAgentRepository(
         profiles.learned(made, record.operational.purpose.orEmpty())
         publish()
         profiles.read(listOf(made), ::publish)
-        return record.profile(agentId(joined))
+        return record.toProfile(agentId(joined))
     }
 
     private suspend fun advertised(target: String): TargetSummary {
         while (true) {
             surface.listTargets().firstOrNull { it.target == target }?.let { return it }
-            delay(JOIN_EVERY)
+            delay(AGENT_JOIN_EVERY)
         }
     }
 
@@ -474,16 +481,7 @@ class RcpAgentRepository(
 
     override suspend fun setAbility(agentId: String, abilityId: String, lit: Boolean): AbilitySwitch = notYet()
 
-    private fun notYet(): Nothing = throw RepositoryException(Problem.NotYet, "the Host cannot change this from the app yet")
-
     private fun agentId(target: TargetSummary) = agentId(target.nodeId, target.target)
-
-    private companion object {
-        val JOIN_WITHIN = 30.seconds
-        val JOIN_EVERY = 1.seconds
-
-        fun AgentRecord.profile(agentId: String) = AgentProfile(agentId, name, operational.purpose.orEmpty(), abilities = emptyList())
-    }
 }
 
 /** Refused sign-ins in a row after which the phone counts as signed out. */

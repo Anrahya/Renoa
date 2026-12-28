@@ -17,7 +17,7 @@ internal const val APP_PRESET = "renoa.app.v8"
 @Serializable
 internal data class AgentRecord(val id: String, val name: String, val operational: Operational) {
     @Serializable
-    data class Operational(val purpose: String? = null)
+    data class Operational(val purpose: String? = null, val model: AgentModelChoice? = null)
 }
 
 /**
@@ -56,6 +56,15 @@ internal class HostAgents(private val host: HostClient) {
     suspend fun appearance(agentId: Uuid): Appearance = host.call(HostMethod.Get, "/v1/host/agents/$agentId/appearance", null, Appearance.serializer())
 
     suspend fun apps(agentId: Uuid): List<AgentApp> = host.call(HostMethod.Get, "/v1/host/agents/$agentId/apps", null, Apps.serializer()).apps
+
+    /** The models and reasoning levels this Host currently offers. */
+    suspend fun options(): ModelCatalog = host.call(HostMethod.Get, "/v1/host/agents/options", null, ModelCatalog.serializer())
+
+    suspend fun heartbeat(agentId: Uuid): Int =
+        host.call(HostMethod.Get, "/v1/host/agents/$agentId/heartbeat", null, HeartbeatState.serializer()).hours
+
+    suspend fun setHeartbeat(agentId: Uuid, hours: Int, operationId: String): Int =
+        host.call(HostMethod.Put, "/v1/host/agents/$agentId/heartbeat", heartbeatBody(operationId, hours), HeartbeatState.serializer()).hours
 
     /** Gives the agent [connection] or takes it away; asking twice is asking once. Returns the agent's apps after. */
     suspend fun setApp(agentId: Uuid, connection: String, on: Boolean): List<AgentApp> {

@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -223,7 +222,7 @@ private fun AgentsBoard(
     onAllRoutines: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize().background(Palette.background).statusBarsPadding()) {
-        AgentsTopBar(state, onNewAgent)
+        AgentsTopBar(state, now, onNewAgent)
         PullToRefresh({ onRefresh() }, Modifier.weight(1f).fillMaxWidth(), indicatorTop = 8.dp) {
             val talks = state.talks
             val ordered = remember(talks) { listOfNotNull(talks.main) + talks.talking + talks.quiet }
@@ -328,18 +327,26 @@ private fun UpNextSection(
 }
 
 @Composable
-private fun AgentsTopBar(state: HomeUiState, onNewAgent: () -> Unit) {
+private fun AgentsTopBar(state: HomeUiState, now: ZonedDateTime, onNewAgent: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp).padding(horizontal = 16.dp).height(44.dp),
+        Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            "Agents",
-            Modifier.semantics { heading() },
-            style = Type.title2.bold,
-            color = Palette.text,
-            maxLines = 1,
-        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Agents",
+                Modifier.semantics { heading() },
+                style = Type.title2.bold,
+                color = Palette.text,
+                maxLines = 1,
+            )
+            Text(
+                livingPaperEdition(now),
+                style = Type.caption,
+                color = Palette.secondary,
+                maxLines = 1,
+            )
+        }
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
             LinkLine(state.link)
         }

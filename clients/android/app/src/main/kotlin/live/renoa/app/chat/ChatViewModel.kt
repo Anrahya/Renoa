@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import live.renoa.app.agents.AgentModelChoice
 import live.renoa.app.agents.AgentRepository
 import live.renoa.app.agents.AgentState
 import live.renoa.app.agents.AgentSummary
@@ -20,11 +21,15 @@ import live.renoa.app.agents.Ask
 import live.renoa.app.agents.ChatMessage
 import live.renoa.app.agents.Conversation
 import live.renoa.app.agents.Link
+import live.renoa.app.agents.ModelCatalog
+import live.renoa.app.agents.ModelOption
 import live.renoa.app.agents.OutgoingFile
 import live.renoa.app.agents.Problem
 import live.renoa.app.agents.RepositoryException
 import live.renoa.app.agents.StreamingReply
 import live.renoa.app.agents.WorkStep
+import live.renoa.app.agents.modelSwitchCommand
+import live.renoa.app.agents.reasoningSwitchCommand
 import live.renoa.app.agents.wordsOr
 import live.renoa.app.badge.mainAgent
 import live.renoa.app.dictation.DictationController
@@ -35,6 +40,12 @@ import live.renoa.app.dictation.SHARED_DICTATION_CACHE
 import live.renoa.app.dictation.VertexDictationRunner
 import live.renoa.rcp.Attachment
 import kotlin.uuid.Uuid
+
+/** Whether a message sent while the agent works joins this turn or waits for the next one. */
+enum class SendMode {
+    Steer,
+    Queue,
+}
 
 /** What the composer's round button does right now. */
 enum class ComposerAction {
@@ -73,6 +84,13 @@ data class ChatUiState(
     val files: List<OutgoingFile> = emptyList(),
     /** Live streaming voice dictation state inside this chat's composer. */
     val dictation: DictationUiState = DictationUiState(),
+    /** The explicit steer/queue choice while the agent works. */
+    val sendMode: SendMode = SendMode.Steer,
+    /** The Host's selectable models and reasoning levels, once read. */
+    val modelCatalog: ModelCatalog = ModelCatalog(),
+    /** The model and effort the picker shows as active. */
+    val activeModel: AgentModelChoice? = null,
+    val modelUpdating: Boolean = false,
 ) {
     val working: Boolean get() = agent?.state == AgentState.Working
 
@@ -90,11 +108,17 @@ data class ChatUiState(
                 else -> ComposerAction.Idle
             }
 
+    /** Whether the composer offers Steer and Queue right now: the agent is working and words would go to it. */
+    val canChooseSendMode: Boolean get() = working && (ask == null || files.isNotEmpty())
+
     /**
      * Sending now asks to join the agent's running turn, so the composer also offers to wait for it to
      * end. Words alone answer an open question instead, which never steers.
      */
-    val steers: Boolean get() = working && action == ComposerAction.Send && (ask == null || files.isNotEmpty())
+    val steers: Boolean get() = working && action == ComposerAction.Send && (ask == null || files.isNotEmpty()) && sendMode == SendMode.Steer
+
+    /** What the Send button asks of the running turn right now. */
+    val sendSteers: Boolean get() = if (canChooseSendMode) sendMode == SendMode.Steer else true
 }
 
 class ChatViewModel(
@@ -106,6 +130,8 @@ class ChatViewModel(
     private val draft = MutableStateFlow("")
     private val files = MutableStateFlow<List<OutgoingFile>>(emptyList())
     private val notice = MutableStateFlow<String?>(null)
+    private val sendMode = MutableStateFlow(SendMode.Steer)
+    private val modelState = MutableStateFlow(ModelUiState())
 
     /** Sends the repository has not finished with yet. */
     private val inFlight = MutableStateFlow(0)
@@ -126,7 +152,10 @@ class ChatViewModel(
                 if (link == Link.Connected) dictationController.prewarmIfConnected()
             }
         }
+        viewModelScope.launch { readModelChoices() }
     }
+
+    private data class ChatStatus(val notice: String?, val inFlight: Int, val model: ModelUiState, val sendMode: SendMode)
 
     private val rawConversation: Flow<Conversation>? =
         try {
@@ -161,9 +190,9 @@ class ChatViewModel(
             repository.agents,
             conversation(),
             combine(draft, files, dictationController.state, ::Triple),
-            notice.combine(inFlight, ::Pair),
+            combine(notice, inFlight, modelState, sendMode) { notice, inFlight, model, mode -> ChatStatus(notice, inFlight, model, mode) },
             repository.link,
-        ) { agents, conversation, (draft, files, dictation), (notice, inFlight), link ->
+        ) { agents, conversation, (draft, files, dictation), status, link ->
             val activeAgent = agents.firstOrNull { it.id == agentId }
             val live = conversation?.liveSteps?.takeIf { it.isNotEmpty() } ?: activeAgent?.glance?.steps.orEmpty()
             ChatUiState(
@@ -174,13 +203,17 @@ class ChatViewModel(
                 liveSteps = live,
                 stableKeys = conversation?.stableKeys.orEmpty(),
                 draft = draft,
-                notice = notice ?: dictation.notice,
+                notice = status.notice ?: dictation.notice,
                 loaded = conversation != null,
                 main = mainAgent(agents)?.id == agentId,
                 link = link,
-                sending = inFlight > 0,
+                sending = status.inFlight > 0,
                 files = files,
                 dictation = dictation,
+                sendMode = status.sendMode,
+                modelCatalog = status.model.catalog,
+                activeModel = status.model.active,
+                modelUpdating = status.model.updating,
             )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initialState)
 
@@ -254,6 +287,69 @@ class ChatViewModel(
         }
     }
 
+    /** Stages an inline visual action in the composer so the owner can inspect or edit it before sending. */
+    fun composeAction(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        notice.value = null
+        draft.value = trimmed
+    }
+
+    fun chooseSendMode(mode: SendMode) {
+        sendMode.value = mode
+    }
+
+    fun chooseModel(option: ModelOption) {
+        val current = modelState.value
+        val reasoning = current.active?.reasoning?.takeIf { it in option.reasoningLevels } ?: option.defaultReasoning ?: option.reasoningLevels.firstOrNull()
+        val choice = AgentModelChoice(option.provider, option.model, reasoning)
+        if (choice == current.active) return
+        sendModelChoice(modelSwitchCommand(option.selectionId, reasoning), choice)
+    }
+
+    fun chooseReasoning(level: String) {
+        val active = modelState.value.active ?: return
+        val clean = level.trim().lowercase()
+        if (clean == active.reasoning) return
+        sendModelChoice(reasoningSwitchCommand(clean), active.copy(reasoning = clean))
+    }
+
+    private fun sendModelChoice(command: String, choice: AgentModelChoice) {
+        if (modelState.value.updating) return
+        notice.value = null
+        modelState.update { it.copy(updating = true) }
+        viewModelScope.launch {
+            try {
+                repository.send(agentId, command, steer = true)
+                modelState.update { it.copy(active = choice) }
+            } catch (refused: RepositoryException) {
+                notice.value = refused.wordsOr("That could not be changed. Try again.")
+            } finally {
+                modelState.update { it.copy(updating = false) }
+            }
+        }
+    }
+
+    private suspend fun readModelChoices() {
+        val catalog =
+            try {
+                repository.modelOptions()
+            } catch (missing: RepositoryException) {
+                null
+            }
+        val profile =
+            try {
+                repository.profile(agentId)
+            } catch (missing: RepositoryException) {
+                null
+            }
+        if (catalog == null && profile?.model == null) return
+        modelState.update { current ->
+            val options = catalog ?: current.catalog
+            current.copy(catalog = options, active = profile?.model ?: options.defaultChoice() ?: current.active)
+        }
+    }
+
     /** Adds photos or files to go with the next message, up to [Attachment.MAX_PER_COMMAND]. */
     fun attach(picked: List<OutgoingFile>) {
         notice.value = null
@@ -282,6 +378,7 @@ class ChatViewModel(
         draft.value = ""
         files.value = emptyList()
         notice.value = null
+        sendMode.value = SendMode.Steer
         inFlight.update { it + 1 }
         viewModelScope.launch {
             try {

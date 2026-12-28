@@ -75,6 +75,7 @@ import live.renoa.app.theme.LocalReducedMotion
 import live.renoa.app.ui.AskCard
 import live.renoa.app.ui.LinkLine
 import live.renoa.app.visuals.LocalVisualActions
+import live.renoa.app.visuals.VisualActions
 import live.renoa.design.Hairline
 import live.renoa.design.IconButton
 import live.renoa.design.Motion
@@ -132,13 +133,16 @@ fun ChatScreen(
     val openFile = remember { { share: Uuid -> opened = share.toString() } }
     var activityView by remember { mutableStateOf<ActivityView?>(null) }
 
-    val sendVisualAction = remember(viewModel) { { prompt: String -> viewModel.sendAction(prompt) } }
+    val visualActions =
+        remember(viewModel) {
+            VisualActions(send = viewModel::sendAction, edit = viewModel::composeAction)
+        }
 
     Box(Modifier.fillMaxSize().background(Palette.background)) {
         CompositionLocalProvider(
             LocalSharedFiles provides openFile,
             LocalLibraryLinks provides onOpenBoard,
-            LocalVisualActions provides sendVisualAction,
+            LocalVisualActions provides visualActions,
         ) {
             Column(
                 Modifier
@@ -191,14 +195,6 @@ fun ChatScreen(
                     LinkLine(state.link, Modifier.padding(start = 20.dp, top = 6.dp, bottom = 4.dp))
                     state.notice?.let {
                         Text(it, Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 4.dp), style = Type.footnote, color = Palette.danger)
-                    }
-                    if (state.steers && state.notice == null && !state.dictation.active) {
-                        Text(
-                            STEER_HINT,
-                            Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 4.dp),
-                            style = Type.footnote,
-                            color = Palette.secondary,
-                        )
                     }
                     state.ask?.let { AskCard(it, onAnswer = viewModel::answer, Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
                     if (state.dictation.active && state.notice == null) {
