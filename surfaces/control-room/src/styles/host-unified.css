@@ -1,0 +1,93 @@
+/* Shared shell controls, command palette, presence and part pigments. */
+.host-command-trigger, .host-theme-toggle {
+  display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px;
+  border: 1px solid var(--input); border-radius: var(--radius-md, 6px);
+  background: var(--card); color: var(--muted-foreground); font-size: 13px; white-space: nowrap;
+}
+.host-command-trigger:hover, .host-theme-toggle:hover { background: var(--accent); color: var(--foreground); }
+.host-command-trigger kbd, .command-palette kbd {
+  padding: 2px 5px; border: 1px solid var(--border); border-radius: 3px;
+  font: 500 11px/1 var(--font-mono); color: var(--muted-foreground);
+  background: var(--muted);
+}
+.command-palette-backdrop {
+  position: fixed; inset: 0; z-index: 80; display: grid; place-items: start center;
+  padding: min(14vh, 110px) 16px 16px; background: rgba(10, 12, 11, 0.42);
+}
+.command-palette {
+  width: min(660px, 100%); max-height: min(70vh, 620px); display: flex; flex-direction: column;
+  overflow: hidden; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--popover); color: var(--popover-foreground); box-shadow: var(--shadow-pop);
+}
+.command-palette-search {
+  display: flex; align-items: center; gap: 10px; padding: 12px 14px;
+  border-bottom: 1px solid var(--border); color: var(--muted-foreground);
+}
+.command-palette-search input {
+  flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
+  color: var(--foreground); font: 400 15px/1.4 var(--font-sans);
+}
+.command-palette-list { margin: 0; padding: 6px; overflow-y: auto; list-style: none; }
+.command-palette-list > li {
+  display: flex; align-items: center; gap: 12px; padding: 9px 10px;
+  border-radius: 6px; cursor: pointer;
+}
+.command-palette-list > li[data-selected] { background: var(--accent); }
+.command-palette-category {
+  flex: none; min-width: 78px; font: 500 10.5px/1.3 var(--font-mono);
+  letter-spacing: .06em; text-transform: uppercase; color: var(--muted-foreground);
+}
+.command-palette-copy { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+.command-palette-copy strong { font-size: 14px; font-weight: 550; overflow-wrap: anywhere; }
+.command-palette-copy small { font-size: 12px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.command-palette-empty { color: var(--muted-foreground); font-size: 13px; cursor: default; }
+.command-palette-help {
+  display: flex; flex-wrap: wrap; gap: 14px; padding: 9px 14px;
+  border-top: 1px solid var(--border); background: var(--muted);
+  font-size: 11.5px; color: var(--muted-foreground);
+}
+.command-palette-help span { display: inline-flex; align-items: center; gap: 4px; }
+
+/* Presence: circles mean live state. */
+.agent-presence { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex: none; color: var(--muted-foreground); }
+.agent-presence-pip {
+  width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid currentColor;
+  background: transparent; flex: none;
+}
+.agent-presence-needs-you { color: var(--state-needs-you); }
+.agent-presence-needs-you .agent-presence-pip { background: currentColor; }
+.agent-presence-failed { color: var(--state-failed); }
+.agent-presence-failed .agent-presence-pip { background: currentColor; }
+.agent-presence-working { color: var(--state-running); }
+.agent-presence-working .agent-presence-pip { background: currentColor; }
+.agent-presence-scheduled { color: var(--state-idle); }
+.agent-presence-quiet { color: var(--state-idle); }
+.agent-presence-label { font-size: 11.5px; }
+
+/* Part pigments: the pigment marks the edge/dot, ink carries the words. */
+.host-part-pill {
+  display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px;
+  border: 1px solid color-mix(in oklab, var(--pig, var(--border)) 45%, var(--border));
+  border-radius: 4px; background: var(--tint, var(--muted));
+  color: var(--foreground); font: 500 12px/1 var(--font-sans); white-space: nowrap;
+}
+.host-part-dot {
+  width: 7px; height: 6px; flex: none; background: var(--pig, var(--muted-foreground));
+  clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%);
+}
+.host-part-palette { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+
+/* Safe Markdown transcript rendering. */
+.host-markdown { display: flex; flex-direction: column; gap: 8px; color: var(--foreground-soft); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.host-markdown > :first-child { margin-top: 0; }
+.host-markdown > :last-child { margin-bottom: 0; }
+.host-markdown h1, .host-markdown h2, .host-markdown h3, .host-markdown h4, .host-markdown h5, .host-markdown h6 { color: var(--foreground); font-weight: 600; line-height: 1.3; margin: 4px 0 0; }
+.host-markdown h1 { font-size: 20px; } .host-markdown h2 { font-size: 18px; } .host-markdown h3 { font-size: 16px; }
+.host-markdown h4, .host-markdown h5, .host-markdown h6 { font-size: 14px; }
+.host-markdown p { margin: 0; }
+.host-markdown ul, .host-markdown ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+.host-markdown code { padding: 1px 4px; border-radius: 3px; background: var(--muted); color: var(--foreground); font: 400 12.5px/1.5 var(--font-mono); }
+.host-markdown pre { margin: 0; padding: 10px 12px; overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--muted); }
+.host-markdown pre code { padding: 0; background: transparent; white-space: pre; }
+.host-markdown blockquote { margin: 0; padding-left: 12px; border-left: 2px solid var(--border); color: var(--muted-foreground); }
+.host-markdown a { color: var(--foreground); text-decoration: underline; text-underline-offset: 3px; }

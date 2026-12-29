@@ -9,6 +9,7 @@ import {
   type RcpAuthentication,
   type RcpSurfaceClientCoreOptions,
   type RcpSurfaceState,
+  type SubmitTextOptions,
 } from "./contract.js";
 import {
   RCP_VERSION,
@@ -19,6 +20,7 @@ import {
   type TaskEvent,
   type TaskSummary,
 } from "./protocol.js";
+import { pendingTextCommand, textCommandInput } from "./submit.js";
 
 interface PendingRequest {
   complete(message: ServerMessage): void;
@@ -221,17 +223,14 @@ export class RcpSurfaceClientCore {
     );
   }
 
-  async submitText(taskId: string, text: string): Promise<CommandSubmission> {
+  async submitText(
+    taskId: string,
+    text: string,
+    options: SubmitTextOptions = {},
+  ): Promise<CommandSubmission> {
     uuid(taskId, "taskId");
-    if (typeof text !== "string") {
-      throw new Error("text must be a string");
-    }
+    const command = pendingTextCommand(taskId, text, options);
     this.#connectedSocket();
-    const command: PendingTextCommand = {
-      commandId: globalThis.crypto.randomUUID(),
-      taskId,
-      text,
-    };
     await this.#state.enqueueCommand(command);
     const accepted = this.#sendPendingCommand(command);
     return { commandId: command.commandId, accepted };
@@ -254,7 +253,7 @@ export class RcpSurfaceClientCore {
         request_id: requestId,
         task_id: command.taskId,
         command_id: command.commandId,
-        input: { type: "text", text: command.text },
+        input: textCommandInput(command),
       }),
       (message) => {
         if (message.type !== "command_accepted") {
@@ -478,4 +477,3 @@ function opened(socket: WebSocket): Promise<void> {
 function asError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
 }
-

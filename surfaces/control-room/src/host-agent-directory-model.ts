@@ -20,10 +20,10 @@ export function directorySummary(host: HostSnapshot, agent: Agent, example?: Age
   if (example) return exampleSummary(agent.id, example);
   const data = agentOverview(host, agent);
   const next = data.scheduled[0];
-  const failed = data.sessions.some(session => session.observation === "available" && (session.active_operation ?? session.latest_operation)?.state === "failed");
+  const failed = data.sessions.some(session => session.observation === "available" && ["failed", "outcome_unknown"].includes((session.active_operation ?? session.latest_operation)?.state ?? ""));
   const tone = data.activity.tone === "attention" ? failed ? "interrupted" : "waiting" : data.activity.tone === "pending" ? "pending" : "quiet";
   return {
-    tone, status: tone === "interrupted" || tone === "waiting" ? "Needs attention" : tone === "pending" ? "Unfinished work" : "No unfinished work",
+    tone, status: tone === "interrupted" ? "Failed" : tone === "waiting" ? "Needs you" : tone === "pending" ? "Working" : "Quiet",
     title: data.activity.label,
     detail: tone !== "quiet" ? "Open activity to inspect the retained work and diagnostics." : "Based on the Host’s retained records.",
     workHref: agentHref(agent.id, "activity"),

@@ -40,7 +40,7 @@ export function AgentMap({ host, live = false, receivedAt = null }: { host: Host
         {!agents.length && <p className="system-empty" role="status">{query.trim() ? "No matching agents." : "No persistent agents recorded."}</p>}
       </div>
     </div>
-    <div className="system-key"><span><span className="system-key-dot" /> No pending work</span><span><Hourglass size={14} aria-hidden="true" /> Unfinished</span><span><WarningCircle size={15} aria-hidden="true" /> Attention</span><span><Clock size={15} aria-hidden="true" /> Schedule</span>
+    <div className="system-key"><span><span className="system-key-dot" /> Quiet</span><span><Hourglass size={14} aria-hidden="true" /> Working</span><span><WarningCircle size={15} aria-hidden="true" /> Needs you</span><span><Clock size={15} aria-hidden="true" /> Scheduled</span>
       <details><summary>About this view</summary><p>Persistent agents belong directly to the Host. Schedules attach to their target agent. Creator history is available inside each agent.</p><p>Light sweeps mark newly received execution records, not worker heartbeats. Timers use the recorded due time; reaching zero does not confirm execution. Saved snapshots stay still.</p></details>
     </div>
   </section>;

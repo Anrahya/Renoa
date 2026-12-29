@@ -1,9 +1,9 @@
 /* Original Renoa data views, composed inside the existing shadcn Nova shell. */
 .agent-work-preview {
-  --work-success: oklch(.74 .10 163);
-  --work-model: oklch(.72 .085 260);
-  --work-tool: oklch(.69 .015 260);
-  --work-wait: oklch(.80 .10 85);
+  --work-success: var(--state-running);
+  --work-model: var(--part-model);
+  --work-tool: var(--state-idle);
+  --work-wait: var(--state-needs-you);
   font-size: 16px;
 }
 .work-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }

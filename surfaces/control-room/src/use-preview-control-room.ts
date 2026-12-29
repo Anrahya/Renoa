@@ -42,6 +42,7 @@ export function usePreviewControlRoom(): ControlRoomController {
     selectedTaskId,
     // The preview's journals are the whole truth, so every task counts as attached.
     attachedTaskIds: ATTACHED,
+    live: {},
     pendingCount: 0,
     busy: false,
     savedPrincipalId: "00000000-0000-0000-0000-000000000001",

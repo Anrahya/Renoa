@@ -16,8 +16,11 @@ describe("Host observation presentation", () => {
     const session: Session = { id: "s", agent_id: "reviewer", observation: "available", event_count: 8,
       queued_operations: 0, latest_operation: null,
       active_operation: { id: "op", command_id: "command", position: 1, state: "unfinished" } };
-    expect(agentActivity({ ...host, sessions: [session] }, host.agents[0]!)).toEqual({ tone: "pending", label: "1 unfinished record" });
+    expect(agentActivity({ ...host, sessions: [session] }, host.agents[0]!)).toEqual({ tone: "pending", label: "Working" });
     expect(sessionNeedsAttention({ ...session, active_operation: { ...session.active_operation!, state: "outcome_unknown" } })).toBe(true);
+    expect(sessionNeedsAttention({ ...session, active_operation: { ...session.active_operation!, state: "waiting" } })).toBe(true);
+    expect(sessionNeedsAttention({ ...session, active_operation: { ...session.active_operation!, state: "failed" } })).toBe(true);
+    expect(sessionNeedsAttention(session)).toBe(false);
     expect(sessionNeedsAttention({ id: "s", agent_id: "reviewer", observation: "unavailable", reason: "Storage unavailable" })).toBe(true);
   });
   it("maps only unambiguous generated connection IDs to their package names", () => {
@@ -120,7 +123,7 @@ describe("Host navigation and rendered controls", () => {
     const html = render("#agent/reviewer/configure", snapshot);
     expect(html).toContain('aria-label="selected-mail: selected"');
     expect(html).toContain('aria-label="other-drive: not selected"');
-    expect(html).toContain("Selection editing is not available yet");
+    expect(html).toContain("Changes apply to this agent’s next turn");
     expect(html).not.toContain("private-host-skill");
   });
   it("preserves live schedule controls while making saved previews read-only", () => {

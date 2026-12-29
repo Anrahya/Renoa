@@ -61,7 +61,7 @@ function LockScreen({ control }: { readonly control: ReturnType<typeof useContro
   }
 
   return (
-    <main className="lock-screen">
+    <main className="lock-screen renoa-ui">
       <section className="lock-visual" aria-label="Renoa Control Room">
         <div className="lock-brand">renoa<span /></div>
         <img src="/assets/task-console.png" alt="Renoa task console" />

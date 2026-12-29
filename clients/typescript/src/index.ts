@@ -3,6 +3,7 @@ export type {
   ApplyLiveActivity,
   ApplyTaskEvent,
   CommandSubmission,
+  SubmitTextOptions,
 } from "./client.js";
 export type {
   CommandEnvelope,
@@ -18,5 +19,6 @@ export type {
   TaskEventKind,
   TaskStatus,
   TaskSummary,
+  TextAttachment,
   TextCommandInput,
 } from "./protocol.js";

@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   RcpSurfaceClient,
+  type LiveActivity,
+  type SubmitTextOptions,
   type TaskEvent,
   type TaskSummary,
 } from "@renoa/rcp-client/browser";
 
 import { authenticatePasskey, rememberedConnectionTicket, rcpEndpoint, registerPasskey } from "./passkeys";
 import { ControlRoomStore } from "./rcp-store";
+import {
+  clearLiveForDurableEvent,
+  reduceLiveJournal,
+  type LiveJournal,
+} from "./live-activity";
 
 const PRINCIPAL_KEY = "renoa.control-room.principal-id";
 
@@ -27,6 +34,8 @@ export interface ControlRoomController {
   readonly selectedTaskId: string | null;
   /** Tasks attached in this connection, whose journals are current. */
   readonly attachedTaskIds: ReadonlySet<string>;
+  /** Ephemeral live draft and activity per task; durable events stay in `events`. */
+  readonly live: LiveJournal;
   readonly pendingCount: number;
   readonly busy: boolean;
   readonly savedPrincipalId: string;
@@ -36,7 +45,7 @@ export interface ControlRoomController {
   readonly leave: () => Promise<void>;
   readonly refresh: () => Promise<void>;
   readonly selectTask: (taskId: string) => Promise<void>;
-  readonly submit: (text: string) => Promise<void>;
+  readonly submit: (text: string, options?: SubmitTextOptions) => Promise<void>;
   readonly retryPending: () => Promise<void>;
 }
 
@@ -48,6 +57,7 @@ export function useControlRoom(): ControlRoomController {
   const [events, setEvents] = useState<EventJournal>({});
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [attachedTaskIds, setAttachedTaskIds] = useState<ReadonlySet<string>>(new Set());
+  const [live, setLive] = useState<LiveJournal>({});
   const [pendingCount, setPendingCount] = useState(0);
   const [busy, setBusy] = useState(false);
   const [savedPrincipalId, setSavedPrincipalId] = useState(readPrincipal);
@@ -76,6 +86,7 @@ export function useControlRoom(): ControlRoomController {
         ),
       };
     });
+    setLive((current) => clearLiveForDurableEvent(current, event));
   }, []);
 
   const attachTask = useCallback(
@@ -83,7 +94,13 @@ export function useControlRoom(): ControlRoomController {
       if (active.attached.has(taskId)) {
         return;
       }
-      await active.client.attach(taskId, (event) => applyEvent(active.store, event));
+      await active.client.attach(
+        taskId,
+        (event) => applyEvent(active.store, event),
+        (commandId: string, activity: LiveActivity) => {
+          setLive((current) => reduceLiveJournal(current, taskId, commandId, activity));
+        },
+      );
       active.attached.add(taskId);
       setAttachedTaskIds(new Set(active.attached));
     },
@@ -217,6 +234,7 @@ export function useControlRoom(): ControlRoomController {
     setEvents({});
     setSelectedTaskId(null);
     setAttachedTaskIds(new Set());
+    setLive({});
     setPendingCount(0);
     setError(null);
     if (active !== undefined) {
@@ -251,7 +269,7 @@ export function useControlRoom(): ControlRoomController {
     [attachTask],
   );
 
-  const submit = useCallback(async (text: string) => {
+  const submit = useCallback(async (text: string, options?: SubmitTextOptions) => {
     const active = requireRuntime(runtime.current);
     if (selectedTaskId === null) {
       throw new Error("Select a task before continuing it");
@@ -259,7 +277,7 @@ export function useControlRoom(): ControlRoomController {
     setBusy(true);
     setError(null);
     try {
-      const submission = await active.client.submitText(selectedTaskId, text);
+      const submission = await active.client.submitText(selectedTaskId, text, options);
       setPendingCount((await active.store.pendingCommands()).length);
       await submission.accepted;
       setPendingCount((await active.store.pendingCommands()).length);
@@ -294,6 +312,7 @@ export function useControlRoom(): ControlRoomController {
     events,
     selectedTaskId,
     attachedTaskIds,
+    live,
     pendingCount,
     busy,
     savedPrincipalId,

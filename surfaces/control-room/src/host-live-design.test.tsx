@@ -20,7 +20,7 @@ describe("Production control-room design", () => {
     expect(agents).toContain("Create agent");
     expect(agents).not.toContain("50-agent example");
     expect(agents).not.toContain("Example scene");
-    for (const [route, marker] of [["#work", "Needs your attention"], ["#library", "Your shared capability library"], ["#overview", "One system, separate responsibilities"]]) {
+    for (const [route, marker] of [["#work", "Needs you"], ["#library", "Your shared capability library"], ["#overview", "One system, separate responsibilities"]]) {
       const html = render(route!);
       expect(html).toContain('class="host-desk"');
       expect(html).toContain(marker);

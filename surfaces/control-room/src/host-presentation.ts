@@ -18,25 +18,58 @@ export function scheduleText(automation: Automation): string {
   }
   return `Cron ${s.expression} · ${s.timezone}`;
 }
-export function sessionNeedsAttention(session: Session): boolean {
-  if (session.observation === "unavailable") return true;
+export type PresenceState = "needs-you" | "failed" | "working" | "scheduled" | "quiet";
+
+export function sessionFailed(session: Session): boolean {
+  if (session.observation !== "available") return false;
   const operation = session.active_operation ?? session.latest_operation;
   return operation?.state === "failed" || operation?.state === "outcome_unknown";
 }
+
+export function sessionWaiting(session: Session): boolean {
+  if (session.observation !== "available") return false;
+  const operation = session.active_operation ?? session.latest_operation;
+  return operation?.state === "waiting";
+}
+
+export function sessionNeedsAttention(session: Session): boolean {
+  if (session.observation === "unavailable") return true;
+  return sessionFailed(session) || sessionWaiting(session);
+}
+
 export function sessionUnfinished(session: Session): boolean {
   return session.observation === "available" && (!!session.active_operation || session.queued_operations > 0);
 }
-export function agentActivity(host: HostSnapshot, agent: Agent) {
+
+export function attentionWord(state: PresenceState): string {
+  switch (state) {
+    case "needs-you": return "Needs you";
+    case "failed": return "Failed";
+    case "working": return "Working";
+    case "scheduled": return "Scheduled";
+    case "quiet": return "Quiet";
+  }
+}
+
+export function agentPresence(host: HostSnapshot, agent: Agent): { state: PresenceState; label: string } {
   const sessions = host.sessions.filter(s => s.agent_id === agent.id);
-  const attention = sessions.filter(sessionNeedsAttention).length;
+  const failed = sessions.filter(sessionFailed).length;
+  const waiting = sessions.filter(session => sessionWaiting(session) || session.observation === "unavailable").length;
   const unfinished = sessions.filter(sessionUnfinished).length + host.automations.filter(r => r.agent_id === agent.id).reduce((count, r) => count + r.pending_runs, 0);
   const next = host.automations.filter(r => r.agent_id === agent.id && r.enabled).sort((a, b) => a.next_due_ms - b.next_due_ms)[0];
-  if (attention) return { tone: "attention", label: `${attention} ${attention === 1 ? "record needs" : "records need"} attention` };
-  if (unfinished) return { tone: "pending", label: `${unfinished} unfinished ${unfinished === 1 ? "record" : "records"}` };
-  if (next) return { tone: "scheduled", label: `Next · ${timestamp(next.next_due_ms)}` };
-  return { tone: "quiet", label: "No unfinished work recorded" };
+  const state: PresenceState = failed ? "failed" : waiting ? "needs-you" : unfinished ? "working" : next ? "scheduled" : "quiet";
+  return { state, label: attentionWord(state) };
+}
+
+export function agentActivity(host: HostSnapshot, agent: Agent) {
+  const presence = agentPresence(host, agent);
+  const tone = presence.state === "failed" || presence.state === "needs-you"
+    ? "attention"
+    : presence.state === "working" ? "pending" : presence.state === "scheduled" ? "scheduled" : "quiet";
+  return { tone, label: presence.label };
 }
 export function connectionName(host: HostSnapshot, connection: Connection): string {
+  if (connection.name && connection.name.trim() !== "") return connection.name;
   // IDs from plugins/manager/identity.rs carry 24 digest characters. Only
   // label a unique match; the full connection identity remains in its detail.
   const match = /^plugin\.([a-f0-9]{24})\.[a-f0-9]{24}\./.exec(connection.id);

@@ -8,6 +8,7 @@ export type {
   ApplyLiveActivity,
   ApplyTaskEvent,
   CommandSubmission,
+  SubmitTextOptions,
 } from "./contract.js";
 
 export class RcpSurfaceClient extends RcpSurfaceClientCore {

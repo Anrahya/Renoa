@@ -10,7 +10,7 @@ describe("agent directory observations", () => {
   it("keeps missing live telemetry explicit instead of substituting preview activity", () => {
     const summary = directorySummary(host, agent);
     expect(summary.tone).toBe("quiet");
-    expect(summary.title).toBe("No unfinished work recorded");
+    expect(summary.title).toBe("Quiet");
     expect(summary.next.title).toBe("No scheduled work");
   });
   it("surfaces unavailable observations as needing attention", () => {
@@ -18,7 +18,7 @@ describe("agent directory observations", () => {
       sessions: [{ id: "session", agent_id: agent.id, observation: "unavailable", reason: "Storage unavailable" }],
     }, agent);
     expect(summary.tone).toBe("waiting");
-    expect(summary.title).toBe("1 record needs attention");
+    expect(summary.title).toBe("Needs you");
   });
   it("keeps the interruption visible when another run completes in its hour", () => {
     const example = agentExample(agent.id);

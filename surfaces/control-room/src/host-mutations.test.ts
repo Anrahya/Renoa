@@ -32,6 +32,13 @@ describe("owner changes", () => {
     expect((await saveChange("host", path, {}, vi.fn().mockResolvedValue(new Response(null, { status: 409 })), storage)).kind).toBe("rejected");
     expect(pendingChange("host", path, storage)).toBeNull();
   });
+  it("preserves a specific 409 Host message such as run_in_progress", async () => {
+    const storage = memory();
+    const message = "This automation already has a run waiting or running. Wait for it to finish.";
+    const transport = vi.fn().mockResolvedValue(Response.json({ code: "run_in_progress", message }, { status: 409 }));
+    expect(await saveChange("host", path, {}, transport, storage)).toEqual({ kind: "rejected", message });
+    expect(pendingChange("host", path, storage)).toBeNull();
+  });
   it("does not send if storage cannot preserve the operation identity", async () => {
     const storage = memory(); storage.setItem = () => { throw new Error("disk full"); };
     const send = vi.fn();

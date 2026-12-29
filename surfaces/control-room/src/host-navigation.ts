@@ -1,5 +1,6 @@
 export type AgentSection = "overview" | "configure" | "activity" | "identity" | "work" | "connections" | "automations";
-export type HostRoute = { view: "overview" | "agents" | "work" | "library"; agent: string | null; section: AgentSection; execution?: string; workAgent?: string; tab?: "plugins" | "accounts" };
+export type HostView = "home" | "overview" | "agents" | "work" | "library";
+export type HostRoute = { view: HostView; agent: string | null; section: AgentSection; execution?: string; workAgent?: string; tab?: "plugins" | "accounts" };
 export function hostRoute(hash: string): HostRoute {
   const [view, id, section, run] = hash.replace(/^#/, "").split("/");
   if (view === "agent" && id) {
@@ -13,8 +14,10 @@ export function hostRoute(hash: string): HostRoute {
   if (view === "work" && id && section) {
     try { return { view: "work", agent: null, section: "work", workAgent: decodeURIComponent(id), execution: decodeURIComponent(section) }; } catch { return { view: "work", agent: null, section: "work" }; }
   }
-  if (view === "library") return { view: "library", agent: null, section: "work", tab: id === "accounts" ? "accounts" : "plugins" };
-  return { view: view === "agents" || view === "work" ? view : "overview", agent: null, section: "work" };
+  if (view === "library" || view === "connections") return { view: "library", agent: null, section: "work", tab: id === "accounts" ? "accounts" : "plugins" };
+  if (view === "home" || view === "" || view === undefined) return { view: "home", agent: null, section: "work" };
+  if (view === "overview" || view === "system") return { view: "overview", agent: null, section: "work" };
+  return { view: view === "agents" || view === "work" ? view : "home", agent: null, section: "work" };
 }
 
 export type AgentPage = "overview" | "configure" | "automations" | "activity";
