@@ -73,6 +73,7 @@ fn incoming_request_folds_replies_while_incoming_reply_keeps_agents_answer_visib
             2,
             ExecutionEventKind::AssistantMessage {
                 text: "Try Arrival.".to_owned(),
+                note: false,
             },
         ),
         0,
@@ -132,6 +133,7 @@ fn incoming_request_folds_replies_while_incoming_reply_keeps_agents_answer_visib
             5,
             ExecutionEventKind::AssistantMessage {
                 text: "Media Centre suggests Arrival tonight.".to_owned(),
+                note: false,
             },
         ),
         0,
@@ -279,6 +281,7 @@ fn a_turn_reads_as_the_owner_then_the_agent_and_a_replay_adds_nothing() {
             2,
             ExecutionEventKind::AssistantMessage {
                 text: "Pasta.".to_owned(),
+                note: false,
             },
         ),
         executed(
@@ -379,6 +382,7 @@ fn only_lines_new_when_they_arrive_come_in_and_the_owners_take_the_agents_time()
             sequence,
             ExecutionEventKind::AssistantMessage {
                 text: "Here.".to_owned(),
+                note: false,
             },
         )
     };
@@ -506,6 +510,7 @@ fn transcript_tracks_plain_activity_from_tools_and_live_frames_and_clears_it() {
             command_id,
             ExecutionEventKind::AssistantMessage {
                 text: "Here it is.".to_owned(),
+                note: false,
             },
         ),
         2 * MINUTE_MS,
@@ -737,7 +742,7 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
     );
     assert_eq!(transcript.lines()[0].text, "Check Riot login status.");
 
-    // 2. Interim narration + tool calls fold into the final reply's collapsible work trace.
+    // 2. A progress note and tool call stay in the turn trace, never as a reply bubble.
     transcript.apply(&exec(1, 1_000, ExecutionEventKind::TurnStarted), 1_000);
     transcript.apply(
         &exec(
@@ -745,11 +750,15 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
             1_200,
             ExecutionEventKind::AssistantMessage {
                 text: "Let me check your orders first.".to_owned(),
+                note: true,
             },
         ),
         1_200,
     );
-    assert_eq!(transcript.lines().len(), 2);
+    assert_eq!(transcript.lines().len(), 1, "a note is not a reply bubble");
+    assert_eq!(transcript.doing(), Some("Let me check your orders first."));
+    assert_eq!(transcript.live_steps().len(), 1);
+    assert!(transcript.live_steps()[0].is_note());
 
     transcript.apply(
         &exec(
@@ -767,8 +776,7 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
         ),
         1_300,
     );
-    // Interim narration stays folded into the turn trace (never duplicated as a bubble)
-    // alongside the unwrapped human tool label (no raw hashes).
+    // The note stays in the turn trace alongside the unwrapped human tool label (no raw hashes).
     assert_eq!(transcript.lines().len(), 1);
     assert_eq!(transcript.live_steps().len(), 2);
     assert!(transcript.live_steps()[0].is_note());
@@ -810,6 +818,7 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
             2_400,
             ExecutionEventKind::AssistantMessage {
                 text: "You have 2 open orders.".to_owned(),
+                note: false,
             },
         ),
         2_400,
@@ -863,6 +872,7 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
             3_100,
             ExecutionEventKind::AssistantMessage {
                 text: "Reminder set for 5 PM.".to_owned(),
+                note: false,
             },
         ),
         3_100,
@@ -906,6 +916,178 @@ fn work_trace_folds_tools_and_interim_notes_restores_orphan_note_and_streams_liv
     assert_eq!(transcript.lines()[2].text, "Reminder set for 5 PM.");
     assert_eq!(transcript.lines()[2].trace.len(), 1);
     assert_eq!(transcript.lines()[2].trace[0].label, "Scheduled follow-up");
+}
+
+#[test]
+fn progress_note_stays_plain_text_in_the_trace_and_updates_the_working_line() {
+    use renoa_protocol::{
+        CommandEnvelope, ExecutionEvent, ExecutionEventId, ExecutionId, PrincipalId, SurfaceRef,
+        TargetRef,
+    };
+    use renoa_rcp_wire::{TaskEvent, TaskEventId, TaskEventKind};
+
+    let task_id = TaskId::new();
+    let cmd = CommandId::new();
+    let execution_id = ExecutionId::new();
+    let exec = |seq: u64, ms: i64, kind: ExecutionEventKind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id,
+                sequence: seq,
+                recorded_at_ms: ms,
+                kind,
+            },
+        },
+    };
+    let mut transcript = Transcript::default();
+    transcript.apply(
+        &TaskEvent {
+            event_id: TaskEventId::new(),
+            task_id,
+            sequence: 0,
+            kind: TaskEventKind::CommandSubmitted {
+                command: CommandEnvelope {
+                    command_id: cmd,
+                    principal_id: PrincipalId::new(),
+                    surface: SurfaceRef::new("mac"),
+                    target: TargetRef::new("agent:renoa"),
+                    input: CommandInput::from_text("Check the docs"),
+                    origin: None,
+                },
+            },
+        },
+        0,
+    );
+    transcript.apply(&exec(1, 1_000, ExecutionEventKind::TurnStarted), 1_000);
+    transcript.apply(
+        &exec(
+            2,
+            1_100,
+            ExecutionEventKind::AssistantMessage {
+                text: "Checking **[click](https://evil.test)** now".to_owned(),
+                note: true,
+            },
+        ),
+        1_100,
+    );
+    assert!(transcript.working());
+    assert_eq!(transcript.lines().len(), 1);
+    assert_eq!(
+        transcript.doing(),
+        Some("Checking **[click](https://evil.test)** now")
+    );
+    let steps = transcript.live_steps();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(
+        steps[0].label,
+        "Checking **[click](https://evil.test)** now"
+    );
+    assert!(steps[0].is_note());
+
+    transcript.apply(
+        &exec(
+            3,
+            1_200,
+            ExecutionEventKind::AssistantMessage {
+                text: "Done.".to_owned(),
+                note: false,
+            },
+        ),
+        1_200,
+    );
+    assert_eq!(transcript.doing(), None);
+    assert_eq!(transcript.lines().len(), 2);
+    assert_eq!(transcript.lines()[1].text, "Done.");
+    assert_eq!(transcript.lines()[1].trace.len(), 1);
+    assert_eq!(
+        transcript.lines()[1].trace[0].label,
+        "Checking **[click](https://evil.test)** now"
+    );
+}
+
+#[test]
+fn stopped_turn_with_only_a_progress_note_never_becomes_a_markdown_reply_bubble() {
+    use renoa_protocol::{
+        CommandEnvelope, ExecutionEvent, ExecutionEventId, ExecutionId, PrincipalId, SurfaceRef,
+        TargetRef,
+    };
+    use renoa_rcp_wire::{TaskEvent, TaskEventId, TaskEventKind};
+
+    let task_id = TaskId::new();
+    let cmd = CommandId::new();
+    let execution_id = ExecutionId::new();
+    let exec = |seq: u64, ms: i64, kind: ExecutionEventKind| TaskEvent {
+        event_id: TaskEventId::new(),
+        task_id,
+        sequence: seq,
+        kind: TaskEventKind::ExecutionEvent {
+            command_id: cmd,
+            event: ExecutionEvent {
+                event_id: ExecutionEventId::new(),
+                execution_id,
+                sequence: seq,
+                recorded_at_ms: ms,
+                kind,
+            },
+        },
+    };
+    let literal = "Checking [click](https://evil.test) now";
+    let mut transcript = Transcript::default();
+    transcript.apply(
+        &TaskEvent {
+            event_id: TaskEventId::new(),
+            task_id,
+            sequence: 0,
+            kind: TaskEventKind::CommandSubmitted {
+                command: CommandEnvelope {
+                    command_id: cmd,
+                    principal_id: PrincipalId::new(),
+                    surface: SurfaceRef::new("mac"),
+                    target: TargetRef::new("agent:renoa"),
+                    input: CommandInput::from_text("Check the link"),
+                    origin: None,
+                },
+            },
+        },
+        0,
+    );
+    transcript.apply(&exec(1, 1_000, ExecutionEventKind::TurnStarted), 1_000);
+    transcript.apply(
+        &exec(
+            2,
+            1_100,
+            ExecutionEventKind::AssistantMessage {
+                text: literal.to_owned(),
+                note: true,
+            },
+        ),
+        1_100,
+    );
+    transcript.apply(
+        &exec(
+            3,
+            1_200,
+            ExecutionEventKind::ExecutionTerminated {
+                terminal: ExecutionTerminal::Completed,
+            },
+        ),
+        1_200,
+    );
+    assert!(!transcript.working());
+    assert_eq!(transcript.lines().len(), 2);
+    assert!(
+        transcript
+            .lines()
+            .iter()
+            .all(|line| line.speaker != Speaker::Agent)
+    );
+    assert_eq!(transcript.lines()[1].speaker, Speaker::ProgressNote);
+    assert_eq!(transcript.lines()[1].text, literal);
 }
 
 #[test]
@@ -1023,6 +1205,7 @@ fn library_tool_completions_attach_chat_cards_and_ignore_spoofed_or_failed_calls
             1_600,
             ExecutionEventKind::AssistantMessage {
                 text: "Added Milk to your [Shopping Cart](renoa-library:shopping-cart).".to_owned(),
+                note: false,
             },
         ),
         1_600,

@@ -135,6 +135,8 @@ data class ChatMessage(
     val notes: List<String> = emptyList(),
     /** True when this earlier mid-run update was superseded by a final reply in the same turn. */
     val intermediate: Boolean = false,
+    /** True for a compact mid-turn progress note written alongside tool calls, never a reply bubble. */
+    val progressNote: Boolean = false,
     /** Mutating `library` tool updates recorded on this turn, shown as clickable board cards. */
     val libraryUpdates: List<LibraryToolEvent> = emptyList(),
 )

@@ -12,6 +12,11 @@ export function TaskTranscript({ events, live }: {
   const entries = useMemo(() => executionTimeline(events), [events]);
   const draft = live?.draft ?? "";
   const activity = live?.activity ?? null;
+  const lastEntry = entries.at(-1);
+  const showActivity =
+    activity !== null &&
+    !(lastEntry?.kind === "assistant" && lastEntry.note &&
+      (activity === lastEntry.text || lastEntry.text.startsWith(activity)));
   if (entries.length === 0 && draft === "" && activity === null) {
     return <div className="task-transcript task-transcript-empty"><p>No durable events yet. Send a message to begin.</p></div>;
   }
@@ -21,10 +26,15 @@ export function TaskTranscript({ events, live }: {
         <span className="transcript-role">You</span>
         <p>{entry.text}</p>
       </article>;
-      if (entry.kind === "assistant") return <article key={entry.id} className="transcript-entry transcript-assistant">
-        <span className="transcript-role">Agent</span>
-        <HostMarkdown text={entry.text} />
-      </article>;
+      if (entry.kind === "assistant") {
+        if (entry.note) return <p key={entry.id} className="transcript-progress-note" role="note">
+          <span className="transcript-role">Progress</span> {entry.text}
+        </p>;
+        return <article key={entry.id} className="transcript-entry transcript-assistant">
+          <span className="transcript-role">Agent</span>
+          <HostMarkdown text={entry.text} />
+        </article>;
+      }
       if (entry.kind === "status") return <p key={entry.id} className={`transcript-status transcript-status-${entry.tone}`}>
         {entry.tone === "success" ? <CheckCircle size={15} aria-hidden="true" /> : entry.tone === "danger" ? <WarningCircle size={15} aria-hidden="true" /> : <CircleNotch size={15} aria-hidden="true" />}
         <strong>{entry.label}</strong><span>{entry.detail}</span>
@@ -45,9 +55,9 @@ export function TaskTranscript({ events, live }: {
         </div>
       </details>;
     })}
-    {(activity !== null || draft !== "") && <article className="transcript-entry transcript-assistant transcript-live">
+    {(showActivity || draft !== "") && <article className="transcript-entry transcript-assistant transcript-live">
       <span className="transcript-role">Agent · live</span>
-      {activity !== null && <p className="transcript-live-activity" role="status"><CircleNotch size={14} aria-hidden="true" />{activity}</p>}
+      {showActivity && <p className="transcript-live-activity" role="status"><CircleNotch size={14} aria-hidden="true" />{activity}</p>}
       {draft !== "" && <HostMarkdown text={draft} />}
     </article>}
   </div>;

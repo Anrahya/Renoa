@@ -124,6 +124,7 @@ fn the_chats_follow_the_first_agent_show_its_turn_and_send_what_the_owner_types(
             2,
             ExecutionEventKind::AssistantMessage {
                 text: "Pasta.".to_owned(),
+                note: false,
             },
         )]))
         .unwrap();
@@ -1021,7 +1022,10 @@ fn reply_links_open_shared_files_web_urls_show_errors_and_leave_malformed_plain(
             .send(Update::Events(vec![executed(
                 task_id,
                 seq as u64,
-                ExecutionEventKind::AssistantMessage { text: text.clone() },
+                ExecutionEventKind::AssistantMessage {
+                    text: text.clone(),
+                    note: false,
+                },
             )]))
             .unwrap();
     }
@@ -1154,6 +1158,7 @@ fn expanded_exchange_reply_opens_shared_file_links(cx: &mut TestAppContext) {
                 recorded_at_ms: 1_000,
                 kind: ExecutionEventKind::AssistantMessage {
                     text: format!("[Report](/s/{share_id})"),
+                    note: false,
                 },
             },
         },
@@ -1582,6 +1587,7 @@ fn replay_batch_and_coalesced_updates_notify_once_without_rebuilding_home(cx: &m
                 3,
                 ExecutionEventKind::AssistantMessage {
                     text: "Pasta is ready.".to_owned(),
+                    note: false,
                 },
             ),
             exec(
@@ -1641,6 +1647,7 @@ fn replay_batch_and_coalesced_updates_notify_once_without_rebuilding_home(cx: &m
             6,
             ExecutionEventKind::AssistantMessage {
                 text: "Salad too.".to_owned(),
+                note: false,
             },
         )]))
         .unwrap();
@@ -2097,6 +2104,7 @@ fn inline_native_visuals_render_charts_pele_diagrams_and_clickable_actions(
                 1,
                 ExecutionEventKind::AssistantMessage {
                     text: visual_reply.to_owned(),
+                    note: false,
                 },
             ),
             executed(
@@ -2474,6 +2482,7 @@ fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mu
                 4,
                 ExecutionEventKind::AssistantMessage {
                     text: "Portfolio looks balanced.".to_owned(),
+                    note: false,
                 },
             ),
             exec(
@@ -2498,7 +2507,7 @@ fn work_trace_system_run_live_stream_and_inline_ask_card_work_end_to_end(cx: &mu
 }
 
 #[gpui_kit::test]
-fn intermediate_reply_renders_as_real_response_and_disappears_on_final(cx: &mut TestAppContext) {
+fn progress_note_renders_plainly_and_disappears_on_final(cx: &mut TestAppContext) {
     let (window, chats, _asked, updates) = open(cx);
     let node_id = NodeId::new();
     let renoa = agent(node_id, "Renoa");
@@ -2533,7 +2542,7 @@ fn intermediate_reply_renders_as_real_response_and_disappears_on_final(cx: &mut 
         },
     };
 
-    // Owner sends a prompt; Renoa replies with an intermediate message then runs a tool.
+    // Owner sends a prompt; Renoa writes a progress note then runs a tool.
     updates
         .send(Update::Events(vec![
             TaskEvent {
@@ -2556,6 +2565,7 @@ fn intermediate_reply_renders_as_real_response_and_disappears_on_final(cx: &mut 
                 2,
                 ExecutionEventKind::AssistantMessage {
                     text: "Pulling live **NIFTY** quotes now.".to_owned(),
+                    note: true,
                 },
             ),
             exec(
@@ -2571,16 +2581,17 @@ fn intermediate_reply_renders_as_real_response_and_disappears_on_final(cx: &mut 
         .unwrap();
     cx.run_until_parked();
 
-    // While working, the intermediate reply renders like a real agent response above live-trace.
+    // While working, the progress note renders plainly above live-trace, not as a reply bubble.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find(("live-note", 1usize)).is_some());
-        assert!(window.try_find(("agent-line", 1usize)).is_some());
+        assert!(window.try_find(("note", 1usize)).is_some());
+        assert!(window.try_find(("agent-line", 1usize)).is_none());
         assert!(window.try_find("live-trace").is_some());
     })
     .unwrap();
 
-    // As soon as the final reply streams in, the intermediate reply disappears cleanly.
+    // As soon as the final reply streams in, the progress note disappears cleanly.
     updates
         .send(Update::Live {
             task_id,
@@ -2615,6 +2626,7 @@ fn intermediate_reply_renders_as_real_response_and_disappears_on_final(cx: &mut 
                 5,
                 ExecutionEventKind::AssistantMessage {
                     text: "NIFTY is trading at 24,850 (+0.6%).".to_owned(),
+                    note: false,
                 },
             ),
             exec(
@@ -3017,6 +3029,7 @@ fn library_sidebar_board_blocks_inline_chat_card_live_sync_and_ask_bar(cx: &mut 
                 3,
                 ExecutionEventKind::AssistantMessage {
                     text: "Added Eggs to [Shopping Cart](renoa-library:shopping-cart).".to_owned(),
+                    note: false,
                 },
             ),
         ]))

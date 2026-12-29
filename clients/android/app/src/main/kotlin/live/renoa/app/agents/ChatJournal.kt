@@ -87,6 +87,7 @@ internal class ChatJournal {
         private set
     private var draft: Draft? = null
     private var doing: String? = null
+    private var latestNote: String? = null
     private var seen: String? = null
     private var through: Long? = null
 
@@ -132,6 +133,7 @@ internal class ChatJournal {
                 latestCommand = kind.command.commandId
                 submitted += kind.command.commandId
                 doing = null
+                latestNote = null
                 unsent.remove(kind.command.commandId)
                 notSent.remove(kind.command.commandId)
             }
@@ -143,20 +145,29 @@ internal class ChatJournal {
                         val requestIdx = requestIndexes[kind.commandId]
                         if (requestIdx != null) {
                             val trimmed = activity.text.trim()
-                            if (trimmed.isNotEmpty()) {
+                            if (!activity.note && trimmed.isNotEmpty()) {
                                 appendExchangeReply(requestIdx, ExchangeTurn(trimmed, failed = false))
+                            }
+                        } else if (activity.note) {
+                            val text = activity.text.trim()
+                            if (text.isNotEmpty()) {
+                                messages += ChatMessage(messageId(kind.commandId, index), Speaker.Agent, text, progressNote = true)
+                                trace.onProgressNote(kind.commandId, text)
+                                latestNote = normalizeNoteLine(text)
+                                doing = latestNote
                             }
                         } else {
                             messages += ChatMessage(messageId(kind.commandId, index), Speaker.Agent, activity.text)
                             trace.onAssistantMessage(kind.commandId, messages.lastIndex, messages)
+                            doing = null
+                            latestNote = null
                         }
-                        doing = null
                         // The record supersedes the live text it completes.
                         if (draft?.let { it.commandId == kind.commandId && it.index <= index } == true) draft = null
                     }
                     is ExecutionEventKind.ToolStarted -> {
-                        val sanitized = sanitizeActivity(activity.activity)
-                        doing = sanitized
+                        val sanitized = normalizeActivityLine(activity.activity)
+                        doing = sanitized ?: latestNote
                         trace.onToolStarted(kind.commandId, activity.callId, activity.name, activity.arguments, sanitized, kind.event.recordedAtMs)
                         if (activity.name == "message_agent") {
                             parseMessageAgentArgs(activity.arguments)?.let { pendingSends[kind.commandId to activity.callId] = it }
@@ -192,6 +203,7 @@ internal class ChatJournal {
                             }
                         }
                         doing = null
+                        latestNote = null
                         if (draft?.commandId == kind.commandId) draft = null
                     }
                     ExecutionEventKind.ExecutionStarted,
@@ -223,7 +235,7 @@ internal class ChatJournal {
         if (commandId in terminals) return
         if (activity is LiveActivity.Activity) {
             if (running.let { it != null && commandId != it }) return
-            doing = sanitizeActivity(activity.text)
+            doing = normalizeActivityLine(activity.text)
             return
         }
         if (activity is LiveActivity.TextReset && running.let { it == null || commandId == it }) {
@@ -254,6 +266,7 @@ internal class ChatJournal {
     fun connectionLost() {
         draft = null
         doing = null
+        latestNote = null
     }
 
     /** Inserts an optimistic echo immediately on Send tap before the outbox write completes. */
@@ -341,8 +354,8 @@ internal class ChatJournal {
 
     val glance: Glance
         get() {
-            val said = messages.lastOrNull { it.speaker == Speaker.Agent }
-            val last = messages.lastOrNull()
+            val said = messages.lastOrNull { it.speaker == Speaker.Agent && !it.progressNote }
+            val last = messages.lastOrNull { !it.progressNote }
             val working = state == AgentState.Working
             return Glance(
                 line = said?.text,
@@ -446,34 +459,13 @@ internal class ChatJournal {
         trace.clear()
         draft = null
         doing = null
+        latestNote = null
         seen = null
         through = null
     }
 
     private fun messageId(commandId: Uuid, index: Int) = "$commandId-$index"
-
-    private fun sanitizeActivity(raw: String?): String? {
-        if (raw == null) return null
-        val stripped = StringBuilder(raw.length)
-        var index = 0
-        while (index < raw.length) {
-            val codePoint = raw.codePointAt(index)
-            if (Character.getType(codePoint) != Character.FORMAT.toInt()) {
-                stripped.appendCodePoint(codePoint)
-            }
-            index += Character.charCount(codePoint)
-        }
-        val trimmed = stripped.toString().trim().takeIf { it.isNotEmpty() } ?: return null
-        if (trimmed.any { it.isISOControl() }) return null
-        if (trimmed.encodeToByteArray().size > MAX_ACTIVITY_BYTES) return null
-        return trimmed
-    }
-
-    private companion object {
-        private const val MAX_ACTIVITY_BYTES = 120
-    }
 }
-
 /**
  * What a failed turn says in the chat: only a notice the model adapter words for people
  * (`adapters/model-provider-node`, `conciseMessage`). Any other failure is plumbing; the agent's

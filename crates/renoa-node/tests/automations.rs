@@ -1150,7 +1150,7 @@ fn assert_submitted_by_automations(
 fn answered(events: &[TaskEvent], text: &str) -> bool {
     events.iter().any(|event| {
         matches!(&event.kind, TaskEventKind::ExecutionEvent { event, .. }
-            if matches!(&event.kind, ExecutionEventKind::AssistantMessage { text: answer }
+            if matches!(&event.kind, ExecutionEventKind::AssistantMessage { text: answer, note: false }
                 if answer == text))
     })
 }

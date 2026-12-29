@@ -21,10 +21,13 @@ pub enum WorkStepKind {
         #[serde(default)]
         failed: bool,
     },
-    /// Intermediate assistant text emitted before subsequent tool calls in the same turn.
+    /// Legacy intermediate assistant text emitted before subsequent tool calls in the same turn.
     /// Kept in-flight so a reply-before-last-tool is restored if no later reply arrives,
     /// and omitted from the visible trace drawer once the final answer lands.
     Note,
+    /// Explicit model progress note (`note: true`), always rendered plain text and never
+    /// promoted into a Markdown reply bubble.
+    ProgressNote,
 }
 
 /// One chronological step inside an agent turn's collapsible work trace.
@@ -51,7 +54,7 @@ impl WorkStep {
     }
 
     pub const fn is_note(&self) -> bool {
-        matches!(self.kind, WorkStepKind::Note)
+        matches!(self.kind, WorkStepKind::Note | WorkStepKind::ProgressNote)
     }
 
     /// Key used to resolve the step's Lucide icon and tint (prefers the readable
@@ -61,7 +64,7 @@ impl WorkStep {
         match &self.kind {
             WorkStepKind::Tool { name, .. } if name == "tool_execute" => &self.label,
             WorkStepKind::Tool { name, .. } => name,
-            WorkStepKind::Note => "sparkle",
+            WorkStepKind::Note | WorkStepKind::ProgressNote => "sparkle",
         }
     }
 }

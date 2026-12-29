@@ -134,6 +134,34 @@ test("the baseline execution activity profile is decoded without raw records", (
   }
 });
 
+test("assistant progress notes decode optionally and default to a reply", () => {
+  const decode = (kind: unknown) => {
+    const message = parseServerMessage(executionTaskEvent(kind));
+    assert.equal(message.type, "task_event");
+    assert.equal(message.event.kind.type, "execution_event");
+    return message.event.kind.event.kind;
+  };
+
+  assert.deepEqual(decode({ type: "assistant_message", text: "Done." }), {
+    type: "assistant_message",
+    text: "Done.",
+  });
+  assert.deepEqual(decode({ type: "assistant_message", text: "Checking.", note: true }), {
+    type: "assistant_message",
+    text: "Checking.",
+    note: true,
+  });
+  assert.deepEqual(decode({ type: "assistant_message", text: "Done.", note: false }), {
+    type: "assistant_message",
+    text: "Done.",
+    note: false,
+  });
+  assert.throws(
+    () => decode({ type: "assistant_message", text: "Done.", note: "yes" }),
+    /assistant message note/,
+  );
+});
+
 test("server numbers outside JavaScript's exact range are rejected", () => {
   assert.throws(
     () =>

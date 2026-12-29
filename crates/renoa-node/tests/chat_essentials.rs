@@ -100,7 +100,7 @@ async fn streamed_text_reaches_a_live_surface_while_the_turn_runs_and_is_never_s
         let messages: Vec<_> = kinds
             .iter()
             .filter_map(|kind| match kind {
-                ExecutionEventKind::AssistantMessage { text } => Some(text.as_str()),
+                ExecutionEventKind::AssistantMessage { text, note: false } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -282,7 +282,7 @@ async fn stopping_a_running_turn_ends_it_cancelled_and_leaves_the_next_command_a
         let kinds = execution_kinds(&events, next);
         assert!(kinds.iter().any(|kind| matches!(
             kind,
-            ExecutionEventKind::AssistantMessage { text } if text == "First response."
+            ExecutionEventKind::AssistantMessage { text, note: false } if text == "First response."
         )));
         assert!(matches!(
             kinds.last(),
@@ -478,7 +478,7 @@ async fn a_queued_command_that_is_stopped_ends_cancelled_without_a_model_call() 
         assert!(
             !second_turn.iter().any(|kind| matches!(
                 kind,
-                ExecutionEventKind::AssistantMessage { text } if text == "Second response."
+                ExecutionEventKind::AssistantMessage { text, note: false } if text == "Second response."
             )),
             "the stopped command was answered"
         );

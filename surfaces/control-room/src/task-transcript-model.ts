@@ -2,7 +2,14 @@ import type { TaskEvent } from "@renoa/rcp-client/browser";
 
 type TranscriptEntry =
   | { readonly kind: "user"; readonly id: string; readonly text: string }
-  | { readonly kind: "assistant"; readonly id: string; readonly text: string; readonly recordedAtMs: number }
+  | {
+      readonly kind: "assistant";
+      readonly id: string;
+      readonly text: string;
+      readonly recordedAtMs: number;
+      /** A short mid-turn progress note, rendered as plain text instead of Markdown. */
+      readonly note: boolean;
+    }
   | {
       readonly kind: "tool";
       readonly id: string;
@@ -54,7 +61,13 @@ export function executionTimeline(events: readonly TaskEvent[]): TranscriptEntry
       case "turn_started":
         break;
       case "assistant_message":
-        entries.push({ kind: "assistant", id: event.eventId, text: kind.text, recordedAtMs: event.recordedAtMs });
+        entries.push({
+          kind: "assistant",
+          id: event.eventId,
+          text: kind.text,
+          recordedAtMs: event.recordedAtMs,
+          note: kind.note === true,
+        });
         break;
       case "tool_started": {
         const entry: TranscriptEntry = {

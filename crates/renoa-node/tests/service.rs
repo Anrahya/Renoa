@@ -133,7 +133,7 @@ async fn service_executable_runs_alpha_and_stops_cleanly_on_sigterm() {
         assert!(events.iter().any(|event| matches!(
             &event.kind,
             renoa_rcp_wire::TaskEventKind::ExecutionEvent { event, .. }
-                if matches!(&event.kind, ExecutionEventKind::AssistantMessage { text }
+                if matches!(&event.kind, ExecutionEventKind::AssistantMessage { text, note: false }
                     if text == "The durable proof was read.")
         )));
         assert!(matches!(

@@ -42,7 +42,7 @@ internal fun news(read: List<TaskEvent>): News? {
             is TaskEventKind.CommandSubmitted -> {}
             is TaskEventKind.ExecutionRecorded ->
                 when (val activity = kind.event.kind) {
-                    is ExecutionEventKind.AssistantMessage -> if (activity.text.isNotBlank()) latest = News.Replied(activity.text.trim(), event.sequence)
+                    is ExecutionEventKind.AssistantMessage -> if (!activity.note && activity.text.isNotBlank()) latest = News.Replied(activity.text.trim(), event.sequence)
                     is ExecutionEventKind.ExecutionTerminated ->
                         when (activity.terminal) {
                             is ExecutionTerminal.Failed -> latest = News.Stuck(event.sequence)

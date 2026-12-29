@@ -95,7 +95,7 @@ async fn a_message_sent_while_a_turn_runs_joins_it_before_its_next_model_call() 
             matches!(
                 &running_kinds[running_kinds.len() - 2..],
                 [
-                    ExecutionEventKind::AssistantMessage { text },
+                    ExecutionEventKind::AssistantMessage { text, note: false },
                     ExecutionEventKind::ExecutionTerminated {
                         terminal: ExecutionTerminal::Completed
                     },
@@ -174,7 +174,8 @@ async fn a_message_sent_during_the_last_model_call_runs_as_its_own_turn() {
         assert!(
             late_kinds.contains(&ExecutionEventKind::TurnStarted)
                 && late_kinds.contains(&ExecutionEventKind::AssistantMessage {
-                    text: "Answered on its own.".to_owned()
+                    text: "Answered on its own.".to_owned(),
+                    note: false
                 }),
             "the late message ran as its own turn: {late_kinds:?}"
         );
@@ -242,7 +243,8 @@ async fn a_steer_stopped_before_it_is_offered_never_joins_the_turn() {
         .await;
         assert!(
             execution_kinds(&events, running).contains(&ExecutionEventKind::AssistantMessage {
-                text: "Rendered without changes.".to_owned()
+                text: "Rendered without changes.".to_owned(),
+                note: false
             }),
             "the running turn never saw the stopped steer"
         );

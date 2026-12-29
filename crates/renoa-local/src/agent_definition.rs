@@ -12,7 +12,7 @@ pub(crate) const MAX_NAME_BYTES: usize = 512;
 pub(crate) const MAX_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 const MAX_JOB_BYTES_CAP: usize = 16 * 1024;
 pub(crate) const MAX_PURPOSE_BYTES: usize = 1024;
-/// Derived from `renoa.app.v8`'s compaction target minus max summary tokens,
+/// Derived from `renoa.app.v9`'s compaction target minus max summary tokens,
 /// less the fixed prompt blocks, 19 reference tool schemas (`~24 KiB` + framing),
 /// and 1,000 tokens reserved for `USER.md` and retained conversation tail,
 /// capped at 16 KiB so jobs stay compact and strictly below

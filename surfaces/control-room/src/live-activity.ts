@@ -61,17 +61,25 @@ export function reduceLiveJournal(
   };
 }
 
-function durableClearsLive(event: TaskEvent): boolean {
-  if (event.kind.type !== "execution_event") return false;
-  const kind = event.kind.event.kind;
-  return kind.type === "assistant_message" || kind.type === "execution_terminated";
-}
-
 export function clearLiveForDurableEvent(journal: LiveJournal, event: TaskEvent): LiveJournal {
-  if (!durableClearsLive(event) || event.kind.type !== "execution_event") return journal;
+  if (event.kind.type !== "execution_event") return journal;
+  const kind = event.kind.event.kind;
+  if (kind.type !== "assistant_message" && kind.type !== "execution_terminated") return journal;
   const current = journal[event.taskId];
   if (current === undefined) return journal;
   if (current.commandId !== null && current.commandId !== event.kind.commandId) return journal;
+  if (kind.type === "assistant_message" && kind.note === true) {
+    const note = kind.text.trim();
+    return {
+      ...journal,
+      [event.taskId]: {
+        ...current,
+        draft: "",
+        draftSequence: null,
+        activity: note === "" ? current.activity : kind.text,
+      },
+    };
+  }
   return {
     ...journal,
     [event.taskId]: { ...current, draft: "", draftSequence: null, activity: null },

@@ -26,6 +26,8 @@ pub enum Speaker {
     Owner,
     /// The agent of this chat.
     Agent,
+    /// A mid-turn progress note kept plain-text, never Markdown or a reply bubble.
+    ProgressNote,
     /// A compact, expandable agent-to-agent exchange pill.
     AgentExchange(AgentExchange),
     /// A scheduled routine or internal follow-up trigger submitted by the node's automation surface.
@@ -254,9 +256,8 @@ impl Transcript {
                         self.active_command = Some(*command_id);
                         self.latest_command = Some(*command_id);
                     }
-                    ExecutionEventKind::AssistantMessage { text } => {
+                    ExecutionEventKind::AssistantMessage { text, note } => {
                         self.active_command = Some(*command_id);
-                        self.doing = None;
                         let count = self.recorded_counts.entry(*command_id).or_insert(0);
                         let recorded_idx = *count;
                         *count += 1;
@@ -267,39 +268,50 @@ impl Transcript {
                         {
                             self.draft = None;
                         }
-                        if let Some(&line_idx) = self.request_lines.get(command_id) {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty()
-                                && let Some(Line {
-                                    speaker: Speaker::AgentExchange(exchange),
-                                    ..
-                                }) = self.lines.get_mut(line_idx)
-                            {
-                                exchange.replies.push(ExchangeTurn {
-                                    text: trimmed.to_owned(),
-                                    failed: false,
-                                });
-                                changed = merge_range(changed, line_idx..line_idx + 1);
+                        if *note {
+                            self.working = true;
+                            if let Some(activity) = renoa_protocol::progress_note_activity(text) {
+                                self.doing = Some(activity);
                             }
-                        } else if !text.trim().is_empty() {
-                            if fresh {
-                                let ms = (1_800 + text.len() as u64 * 22).min(5_500);
-                                self.speaking_until =
-                                    Some(Instant::now() + Duration::from_millis(ms));
+                            if !self.request_lines.contains_key(command_id) {
+                                self.record_progress_note(*command_id, text, event.recorded_at_ms);
                             }
-                            let trace = self.take_turn_trace(*command_id);
-                            let library_updates = self.take_library_updates(*command_id);
-                            self.say_with_details(
-                                Speaker::Agent,
-                                text,
-                                false,
-                                at_ms,
-                                fresh,
-                                trace,
-                                library_updates,
-                            );
-                            self.last_agent_line
-                                .insert(*command_id, self.lines.len() - 1);
+                        } else {
+                            self.doing = None;
+                            if let Some(&line_idx) = self.request_lines.get(command_id) {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty()
+                                    && let Some(Line {
+                                        speaker: Speaker::AgentExchange(exchange),
+                                        ..
+                                    }) = self.lines.get_mut(line_idx)
+                                {
+                                    exchange.replies.push(ExchangeTurn {
+                                        text: trimmed.to_owned(),
+                                        failed: false,
+                                    });
+                                    changed = merge_range(changed, line_idx..line_idx + 1);
+                                }
+                            } else if !text.trim().is_empty() {
+                                if fresh {
+                                    let ms = (1_800 + text.len() as u64 * 22).min(5_500);
+                                    self.speaking_until =
+                                        Some(Instant::now() + Duration::from_millis(ms));
+                                }
+                                let trace = self.take_turn_trace(*command_id);
+                                let library_updates = self.take_library_updates(*command_id);
+                                self.say_with_details(
+                                    Speaker::Agent,
+                                    text,
+                                    false,
+                                    at_ms,
+                                    fresh,
+                                    trace,
+                                    library_updates,
+                                );
+                                self.last_agent_line
+                                    .insert(*command_id, self.lines.len() - 1);
+                            }
                         }
                     }
                     ExecutionEventKind::ExecutionTerminated { terminal } => {

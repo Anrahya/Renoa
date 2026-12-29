@@ -178,7 +178,13 @@ function parseExecutionEventKind(value: unknown): ExecutionEventKind {
     case "turn_started":
       return { type };
     case "assistant_message":
-      return { type, text: string(kind.text, "assistant message text") };
+      return {
+        type,
+        text: string(kind.text, "assistant message text"),
+        ...(kind.note === undefined
+          ? {}
+          : { note: boolean(kind.note, "assistant message note") }),
+      };
     case "tool_started":
       return {
         type,

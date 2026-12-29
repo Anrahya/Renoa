@@ -103,17 +103,24 @@ internal class WorkTraceTracker {
         return event
     }
 
+    /** Records a `note: true` progress note as plain text for the turn's Activity notes. */
+    fun onProgressNote(commandId: Uuid, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val trace = traces.getOrPut(commandId) { CommandTrace() }
+        trace.notes += clean
+    }
+
     /**
-     * Records that an assistant message was appended at [messageIndex] for [commandId].
-     * While the turn is still running, mid-run updates remain visible on the open canvas; once the
-     * turn terminates with a final reply, earlier mid-run updates fold into its Activity sheet.
+     * Records that a final assistant reply was appended at [messageIndex] for [commandId].
+     * A legacy non-note message before it folds into the final reply's Activity notes on termination.
      */
     fun onAssistantMessage(commandId: Uuid, messageIndex: Int, messages: MutableList<ChatMessage>) {
         val trace = traces.getOrPut(commandId) { CommandTrace() }
         val previous = trace.lastMessageIndex
         if (previous != null && trace.steps.isNotEmpty() && previous in messages.indices) {
             val prevMsg = messages[previous]
-            if (prevMsg.speaker == Speaker.Agent && prevMsg.text.isNotBlank()) {
+            if (prevMsg.speaker == Speaker.Agent && !prevMsg.progressNote && prevMsg.text.isNotBlank()) {
                 trace.notes += prevMsg.text.trim()
                 trace.noteIndexes += previous
             }

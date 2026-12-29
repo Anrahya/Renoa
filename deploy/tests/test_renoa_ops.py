@@ -52,7 +52,7 @@ class FakeOpsHost(ops.OpsHost):
         if ops.RENOA_HOST_BIN in argv:
             payload = {
                 "host_id": "host-1",
-                "agents": [{"id": "a1", "name": "Renoa", "preset_id": "renoa.app.v8"}],
+                "agents": [{"id": "a1", "name": "Renoa", "preset_id": "renoa.app.v9"}],
                 "sessions": [{"id": "s1", "active_operation": None}],
             }
             return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")

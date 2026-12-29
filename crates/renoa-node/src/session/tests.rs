@@ -121,6 +121,7 @@ fn publication_batches_stop_before_the_websocket_limit() {
             1,
             ExecutionEventKind::AssistantMessage {
                 text: "a".repeat(600_000),
+                note: false,
             },
         ),
         event(
@@ -128,6 +129,7 @@ fn publication_batches_stop_before_the_websocket_limit() {
             2,
             ExecutionEventKind::AssistantMessage {
                 text: "b".repeat(600_000),
+                note: false,
             },
         ),
     ];
@@ -151,6 +153,7 @@ fn one_oversized_execution_event_fails_explicitly() {
         1,
         ExecutionEventKind::AssistantMessage {
             text: "x".repeat(MAX_APPLICATION_MESSAGE_BYTES),
+            note: false,
         },
     );
 
@@ -190,6 +193,7 @@ fn incremental_publication_batch_matches_exact_wire_byte_boundary() {
         0,
         ExecutionEventKind::AssistantMessage {
             text: "héllo \"world\" 😀".to_owned(),
+            note: false,
         },
     );
     let empty_second = event(
@@ -197,6 +201,7 @@ fn incremental_publication_batch_matches_exact_wire_byte_boundary() {
         1,
         ExecutionEventKind::AssistantMessage {
             text: String::new(),
+            note: false,
         },
     );
     let two_len = serde_json::to_vec(&ClientMessage::PublishExecutionEvents {
@@ -214,6 +219,7 @@ fn incremental_publication_batch_matches_exact_wire_byte_boundary() {
         1,
         ExecutionEventKind::AssistantMessage {
             text: "a".repeat(remaining_for_exact_fit),
+            note: false,
         },
     );
     let exact_batch = publication_batch(task_id, command_id, vec![first.clone(), exact_second])
@@ -233,6 +239,7 @@ fn incremental_publication_batch_matches_exact_wire_byte_boundary() {
         1,
         ExecutionEventKind::AssistantMessage {
             text: "a".repeat(remaining_for_exact_fit + 1),
+            note: false,
         },
     );
     let split_batch =

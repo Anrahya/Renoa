@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use renoa_agent::{AssistantContent, ContentBlock, Message, ToolCall, ToolResult};
 use renoa_local::LocalTurnOutcome;
-use renoa_protocol::{ExecutionEventKind, ExecutionTerminal};
+use renoa_protocol::{ExecutionEventKind, ExecutionTerminal, normalize_progress_note};
 
 use crate::NodeError;
 
@@ -11,105 +11,46 @@ pub(crate) fn project_history(
     synthetic_activity_tools: &HashSet<String>,
 ) -> Result<Vec<ExecutionEventKind>, NodeError> {
     let mut events = Vec::new();
-    let mut prior_assistant_blocks: Vec<usize> = Vec::new();
     for message in messages {
         match message {
-            Message::User { .. } => {
-                // A mid-turn steer opens a new user prompt; never suppress a
-                // reply that answers it.
-                prior_assistant_blocks.clear();
-            }
+            Message::User { .. } => {}
             Message::Assistant { content, .. } => {
                 let has_tool_call = content
                     .iter()
                     .any(|block| matches!(block, AssistantContent::ToolCall { .. }));
-                let mut next_prior = Vec::new();
-                let mut prior_cursor = 0;
+                let mut tools = Vec::new();
                 for block in content {
                     match block {
                         AssistantContent::Text { text, .. } => {
-                            if !has_tool_call
-                                && let Some(offset) = prior_assistant_blocks[prior_cursor..]
-                                    .iter()
-                                    .position(|&index| {
-                                        matches!(
-                                            events.get(index),
-                                            Some(ExecutionEventKind::AssistantMessage { text: prev })
-                                                if is_duplicate_reply(prev, &text)
-                                        )
-                                    })
-                            {
-                                prior_cursor += offset + 1;
-                                continue;
-                            }
-                            let non_empty = !text.trim().is_empty();
-                            events.push(ExecutionEventKind::AssistantMessage { text });
-                            if has_tool_call && non_empty {
-                                next_prior.push(events.len() - 1);
+                            if has_tool_call {
+                                if let Some(note) = normalize_progress_note(&text) {
+                                    events.push(ExecutionEventKind::AssistantMessage {
+                                        text: note,
+                                        note: true,
+                                    });
+                                }
+                            } else {
+                                events.push(ExecutionEventKind::AssistantMessage {
+                                    text,
+                                    note: false,
+                                });
                             }
                         }
                         AssistantContent::Reasoning { .. } => {}
                         AssistantContent::ToolCall { call } => {
                             let synthetic = synthetic_activity_tools.contains(&call.name);
-                            events.push(project_tool_start(&call, synthetic));
+                            tools.push(project_tool_start(&call, synthetic));
                         }
                     }
                 }
-                if has_tool_call {
-                    if !next_prior.is_empty() {
-                        prior_assistant_blocks = next_prior;
-                    }
-                } else {
-                    prior_assistant_blocks.clear();
-                }
+                // Live publication records every progress note of a tool-calling
+                // response before the tool events, so replay projects notes first too.
+                events.extend(tools);
             }
-            Message::Tool { result } => {
-                // If any tool call failed or was refused, the model must be
-                // free to correct an optimistic earlier reply even with near-
-                // identical wording.
-                if result.is_error {
-                    prior_assistant_blocks.clear();
-                }
-                events.push(project_tool_result(result)?);
-            }
+            Message::Tool { result } => events.push(project_tool_result(result)?),
         }
     }
     Ok(events)
-}
-
-/// Returns whether `next` (a final no-tool-call assistant message) merely
-/// repeats `prev` (an assistant text block already emitted alongside a
-/// succeeding tool call in the same user turn).
-///
-/// Matches exact trimmed equality or exact ordered-token equality (ignoring
-/// only whitespace, case, and punctuation/markdown decoration) so any added,
-/// removed, reordered, or altered word or value — such as a negation or
-/// correction — is never suppressed.
-fn is_duplicate_reply(prev: &str, next: &str) -> bool {
-    let a = prev.trim();
-    let b = next.trim();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a == b {
-        return true;
-    }
-    let mut words_a = normalized_words(a).peekable();
-    if words_a.peek().is_none() {
-        return false;
-    }
-    words_a.eq(normalized_words(b))
-}
-
-fn normalized_words(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split_whitespace().filter_map(|token| {
-        let cleaned: String = token
-            .chars()
-            .filter(|ch| ch.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect();
-        (!cleaned.is_empty()).then_some(cleaned)
-    })
 }
 
 pub(crate) fn project_tool_start(call: &ToolCall, synthetic_activity: bool) -> ExecutionEventKind {
@@ -176,6 +117,7 @@ pub(crate) fn closing_events(outcome: LocalTurnOutcome) -> Vec<ExecutionEventKin
                 UP_TO_DATE_NOTICE
             }
             .to_owned(),
+            note: false,
         });
     }
     events.push(terminal_event(outcome));

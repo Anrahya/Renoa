@@ -19,11 +19,11 @@ use crate::{
 /// Renoa's built-in coding agent seed.
 pub(crate) const ALPHA_PRESET_ID: &str = "renoa.coding.alpha.v3";
 /// Renoa's personal operator agent seed.
-pub(crate) const ARCEE_PRESET_ID: &str = "renoa.personal.arcee.v6";
+pub(crate) const ARCEE_PRESET_ID: &str = "renoa.personal.arcee.v7";
 /// The seed general purpose agents can use.
 pub(crate) const GENERAL_PRESET_ID: &str = "renoa.general.v1";
 /// The seed for the everyday helpers people make in the app.
-pub(crate) const APP_PRESET_ID: &str = "renoa.app.v8";
+pub(crate) const APP_PRESET_ID: &str = "renoa.app.v9";
 
 const ALPHA_INSTRUCTIONS: &str = include_str!("../prompts/alpha-v1.md");
 const ARCEE_INSTRUCTIONS: &str = include_str!("../prompts/arcee-v1/system.md");
@@ -271,6 +271,10 @@ const SHIPPED_SEED_INSTRUCTION_DIGESTS: &[&str] = &[
     "48462133177f6d68525cb7ba700cc3cfb6b0ffdcf87f9773c2040c2da98a0a58",
     "fdff6b6416043ffca093355e5a9c8a20fb73d19954891f2034bf281b70f2c983",
     "eec297928269f8d79f6eb7a8e613758499a0e06944609a0b9b2c8bd639c19976",
+    // renoa.app.v9
+    "9c7f842e54d8cea09a40806008b956b6a6091970f1d69c4a9f3e5ddaf075c2a9",
+    // renoa.personal.arcee.v7
+    "a614f274770be657199923c64dc2d7ed4be0ea5f5ec0feac82cd36752f86b48b",
 ];
 
 /// Returns `true` when `instructions` matches any shipped preset seed by digest.

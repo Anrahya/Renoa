@@ -604,7 +604,7 @@ async fn an_agents_apps_are_listed_and_switched_by_the_owner() {
         let f = Fixture::serving().await;
         let body = json!({
             "operation_id": Uuid::new_v4(),
-            "preset_id": "renoa.app.v8",
+            "preset_id": "renoa.app.v9",
             "name": "Kcal",
         });
         let (id, _) = make_agent(&f, &body).await;
@@ -1579,7 +1579,7 @@ async fn a_photo_uploaded_through_the_relay_reaches_the_agent_and_its_workspace(
         assert!(events.iter().any(|event| matches!(
             &event.kind,
             TaskEventKind::ExecutionEvent { event, .. }
-                if matches!(&event.kind, ExecutionEventKind::AssistantMessage { text } if text == "Owner-created agent ran.")
+                if matches!(&event.kind, ExecutionEventKind::AssistantMessage { text, note: false } if text == "Owner-created agent ran.")
         )));
         assert!(
             events.iter().any(|event| matches!(
@@ -1858,12 +1858,12 @@ async fn an_app_agent_speaks_from_its_soul_and_keeps_the_owners_profile() {
         let f = Fixture::serving().await;
         let body = json!({
             "operation_id": Uuid::new_v4(),
-            "preset_id": "renoa.app.v8",
+            "preset_id": "renoa.app.v9",
             "name": "Kcal",
             "purpose": "Count my calories.",
         });
         let (id, record) = make_agent(&f, &body).await;
-        assert_eq!(record["preset_id"], "renoa.app.v8");
+        assert_eq!(record["preset_id"], "renoa.app.v9");
         assert_eq!(
             record["operational"]["documents"],
             json!({"soul": true, "user": true})
@@ -1978,7 +1978,7 @@ async fn a_served_general_agent_moves_onto_the_app_preset_between_turns() {
 
         let moved = f
             .host
-            .move_agent_to_preset(id, AgentPresetId::new("renoa.app.v8").expect("preset id"))
+            .move_agent_to_preset(id, AgentPresetId::new("renoa.app.v9").expect("preset id"))
             .await
             .expect("move");
         assert!(moved.changed);
@@ -1996,7 +1996,7 @@ async fn a_served_general_agent_moves_onto_the_app_preset_between_turns() {
         );
         let definition = f.browser.json_of(&format!("/v1/host/agents/{id}")).await;
         assert_eq!(definition["name"], "Renoa");
-        assert_eq!(definition["preset_id"], "renoa.app.v8");
+        assert_eq!(definition["preset_id"], "renoa.app.v9");
         assert_eq!(definition["tool_selection"], record["tool_selection"]);
         f.close().await;
     }))
@@ -2059,7 +2059,7 @@ async fn seed_automation(host: &LocalHost) -> AutomationRecord {
         .create_agent(
             creator(),
             AgentCreationOrigin::Provisioning,
-            provision("renoa.personal.arcee.v6", "Arcee"),
+            provision("renoa.personal.arcee.v7", "Arcee"),
             CancellationToken::new(),
         )
         .await

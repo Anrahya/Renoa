@@ -110,7 +110,14 @@ function eventView(event: TaskEvent) {
     case "turn_started":
       return { icon: ArrowCounterClockwise, tone: "active", title: "Turn started", text: null, detail: null, time };
     case "assistant_message":
-      return { icon: ChatCircleText, tone: "neutral", title: "Assistant message", text: execution.kind.text, detail: null, time };
+      return {
+        icon: ChatCircleText,
+        tone: "neutral",
+        title: execution.kind.note === true ? "Progress note" : "Assistant message",
+        text: execution.kind.text,
+        detail: null,
+        time,
+      };
     case "tool_started":
       return {
         icon: TerminalWindow,

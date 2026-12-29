@@ -132,6 +132,48 @@ fn a_tool_record_is_named_by_the_plugin_tool_it_runs() {
 }
 
 #[test]
+fn progress_notes_escape_discord_markdown_and_links() {
+    use renoa_protocol::{
+        CommandId, ExecutionEvent, ExecutionEventId, ExecutionEventKind, ExecutionId,
+    };
+    use renoa_rcp_wire::TaskEventKind;
+
+    let kind = TaskEventKind::ExecutionEvent {
+        command_id: CommandId::new(),
+        event: ExecutionEvent {
+            event_id: ExecutionEventId::new(),
+            execution_id: ExecutionId::new(),
+            sequence: 3,
+            recorded_at_ms: 0,
+            kind: ExecutionEventKind::AssistantMessage {
+                text: "[click](https://evil.test) **bold** <@everyone> https://bare.test"
+                    .to_owned(),
+                note: true,
+            },
+        },
+    };
+    let (_, step) = Step::of(&kind);
+    assert_eq!(
+        step,
+        Step::ProgressNote(
+            "[click](https://evil.test) **bold** <@everyone> https://bare.test".to_owned()
+        )
+    );
+    let mut command = command();
+    command.apply(step);
+    let body = command.render().expect("progress");
+    assert!(
+        body.contains("\\[click\\]\\(https:\u{200B}//evil.test\\)"),
+        "{body}"
+    );
+    assert!(!body.contains("[click](https://evil.test)"), "{body}");
+    assert!(body.contains("https:\u{200B}//bare.test"), "{body}");
+    assert!(!body.contains("https://bare.test"), "{body}");
+    assert!(body.contains("\\*\\*bold\\*\\*"), "{body}");
+    assert!(body.contains("\\<@everyone\\>"), "{body}");
+}
+
+#[test]
 fn a_command_idle_too_long_expires_and_a_finished_one_expires_after_one_edit() {
     let start = Instant::now();
     let mut idle = Command::new(target(), start);

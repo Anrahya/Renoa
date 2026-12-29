@@ -124,6 +124,7 @@ fn completed() -> ExecutionEventKind {
 fn notice() -> ExecutionEventKind {
     ExecutionEventKind::AssistantMessage {
         text: NOTICE.to_owned(),
+        note: false,
     }
 }
 
@@ -181,7 +182,8 @@ async fn the_owners_compact_summarizes_the_chat_and_the_next_turn_continues_from
 
         let (_, second) = say(&mut surface, system.task_id, "Second.").await;
         assert!(second.contains(&ExecutionEventKind::AssistantMessage {
-            text: "Second response.".to_owned()
+            text: "Second response.".to_owned(),
+            note: false
         }));
         let continued = fixture.last_request().expect("the second turn's request");
         assert!(continued.contains("[CONTEXT CHECKPOINT]"));
@@ -220,7 +222,8 @@ async fn compacting_an_empty_chat_asks_no_model() {
                 ExecutionEventKind::ExecutionStarted,
                 ExecutionEventKind::TurnStarted,
                 ExecutionEventKind::AssistantMessage {
-                    text: "There was nothing new to summarize.".to_owned()
+                    text: "There was nothing new to summarize.".to_owned(),
+                    note: false
                 },
                 completed(),
             ],
@@ -265,7 +268,8 @@ async fn a_guests_compact_is_a_message_for_the_agent_and_summarizes_nothing() {
         let recorded = recorded(&collect_through_terminal(&mut surface).await, command_id);
 
         assert!(recorded.contains(&ExecutionEventKind::AssistantMessage {
-            text: "A guest asked: /compact".to_owned()
+            text: "A guest asked: /compact".to_owned(),
+            note: false
         }));
         assert!(!recorded.contains(&notice()));
         assert_eq!(fixture.summary_attempts(), 0);
@@ -386,7 +390,8 @@ async fn an_invalid_summary_fails_the_command_and_leaves_the_chat_usable() {
 
         let (_, next) = say(&mut surface, system.task_id, "Second.").await;
         assert!(next.contains(&ExecutionEventKind::AssistantMessage {
-            text: "Second response.".to_owned()
+            text: "Second response.".to_owned(),
+            note: false
         }));
 
         node.stop().await;
@@ -478,7 +483,8 @@ async fn automatic_compaction_inside_a_turn_never_shows_its_summary_to_a_surface
                 ExecutionEventKind::ExecutionStarted,
                 ExecutionEventKind::TurnStarted,
                 ExecutionEventKind::AssistantMessage {
-                    text: "Long answer two.".to_owned()
+                    text: "Long answer two.".to_owned(),
+                    note: false
                 },
                 completed(),
             ],

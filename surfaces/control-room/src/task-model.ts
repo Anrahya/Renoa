@@ -60,7 +60,7 @@ export function projectTask(
         break;
       case "assistant_message":
         state = "working";
-        detail = "Response received";
+        detail = event.kind.note === true ? event.kind.text.trim() || "Response received" : "Response received";
         break;
       case "tool_started":
         toolNames.set(event.kind.call_id, event.kind.name);

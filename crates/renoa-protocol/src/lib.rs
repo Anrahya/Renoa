@@ -13,4 +13,7 @@ pub use command::{
 };
 pub use execution::{ExecutionEvent, ExecutionEventKind, ExecutionTerminal};
 pub use ids::{CommandId, ExecutionEventId, ExecutionId, PrincipalId};
-pub use live::{LiveActivity, MAX_ACTIVITY_BYTES, normalize_activity, strip_format_chars};
+pub use live::{
+    LiveActivity, MAX_ACTIVITY_BYTES, MAX_PROGRESS_NOTE_BYTES, normalize_activity,
+    normalize_progress_note, progress_note_activity, strip_format_chars,
+};

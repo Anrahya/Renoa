@@ -1039,9 +1039,11 @@ async fn the_answer_returns_to_the_askers_task_once() {
                 vec![
                     ExecutionEventKind::AssistantMessage {
                         text: "Looking.".to_owned(),
+                        note: false,
                     },
                     ExecutionEventKind::AssistantMessage {
                         text: "The answer is 42.".to_owned(),
+                        note: false,
                     },
                 ],
                 terminal,
@@ -1091,6 +1093,7 @@ async fn the_answer_returns_to_the_askers_task_once() {
             transcript(
                 vec![ExecutionEventKind::AssistantMessage {
                     text: "Noted.".to_owned(),
+                    note: false,
                 }],
                 ExecutionTerminal::Completed,
             ),
@@ -1102,6 +1105,47 @@ async fn the_answer_returns_to_the_askers_task_once() {
                 .count("SELECT COUNT(*) FROM commands WHERE command_json LIKE '%\"origin\"%'"),
             2
         );
+        world.system.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn progress_notes_never_become_the_agent_to_agent_reply() {
+    let cases = [
+        (
+            vec![ExecutionEventKind::AssistantMessage {
+                text: "Progress only.".to_owned(),
+                note: true,
+            }],
+            "",
+        ),
+        (
+            vec![
+                ExecutionEventKind::AssistantMessage {
+                    text: "Real answer.".to_owned(),
+                    note: false,
+                },
+                ExecutionEventKind::AssistantMessage {
+                    text: "Trailing progress.".to_owned(),
+                    note: true,
+                },
+            ],
+            "Real answer.",
+        ),
+    ];
+    for (kinds, expected) in cases {
+        let mut world = World::start().await;
+        let request = CommandId::new();
+        world
+            .message_research(world.asked, request, "What is the answer?")
+            .await;
+        world
+            .research_finishes(request, kinds, ExecutionTerminal::Completed)
+            .await;
+        let ServerMessage::Execute { command, .. } = receive(&mut world.desk).await else {
+            panic!("the asker's node should receive the answer");
+        };
+        assert_eq!(command.input.text(), expected);
         world.system.stop().await;
     }
 }
@@ -1133,6 +1177,7 @@ async fn a_quiet_commands_question_and_its_answer_are_quiet() {
             transcript(
                 vec![ExecutionEventKind::AssistantMessage {
                     text: "Nothing new.".to_owned(),
+                    note: false,
                 }],
                 ExecutionTerminal::Completed,
             ),
@@ -1163,6 +1208,7 @@ async fn an_oversized_answer_is_cut_to_the_size_of_a_request() {
             request,
             vec![ExecutionEventKind::AssistantMessage {
                 text: "é".repeat(50_000),
+                note: false,
             }],
             ExecutionTerminal::Completed,
         )
@@ -1194,6 +1240,7 @@ async fn an_answer_waits_for_an_asker_whose_node_is_offline() {
             request,
             vec![ExecutionEventKind::AssistantMessage {
                 text: "Done.".to_owned(),
+                note: false,
             }],
             ExecutionTerminal::Completed,
         )
@@ -1330,6 +1377,7 @@ async fn a_chain_is_stopped_at_the_backstop_and_the_last_answer_still_returns() 
         transcript(
             vec![ExecutionEventKind::AssistantMessage {
                 text: "Enough.".to_owned(),
+                note: false,
             }],
             ExecutionTerminal::Completed,
         ),
@@ -1478,6 +1526,7 @@ async fn primary_replier_stamps_reply_origin_and_replays_cleanly_after_primary_f
     let reply_events = transcript(
         vec![ExecutionEventKind::AssistantMessage {
             text: "All green.".to_owned(),
+            note: false,
         }],
         ExecutionTerminal::Completed,
     );

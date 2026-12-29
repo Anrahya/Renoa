@@ -198,6 +198,28 @@ class WireTest {
     }
 
     @Test
+    fun assistantMessageDecodesLegacyRepliesAndProgressNotes() {
+        val id = "00000000-0000-0000-0000-000000000010"
+        fun eventKind(kind: String): ExecutionEventKind {
+            val frame =
+                """{"type":"task_event","event":{"eventId":"$id","taskId":"$id","sequence":1,"kind":{"type":"execution_event","commandId":"$id","event":{"eventId":"$id","executionId":"$id","sequence":0,"recordedAtMs":0,"kind":$kind}}}}"""
+            return ((decodeServerMessage(frame) as ServerMessage.TaskEventFrame).event.kind as TaskEventKind.ExecutionRecorded).event.kind
+        }
+        assertEquals(
+            ExecutionEventKind.AssistantMessage("Done.", note = false),
+            eventKind("""{"type":"assistant_message","text":"Done."}"""),
+        )
+        assertEquals(
+            ExecutionEventKind.AssistantMessage("Checking the shelf.", note = true),
+            eventKind("""{"type":"assistant_message","text":"Checking the shelf.","note":true}"""),
+        )
+        val reply = ExecutionEventKind.AssistantMessage("Done.")
+        assertTrue("note" !in wireJson.encodeToString(ExecutionEventKind.AssistantMessage.serializer(), reply))
+        val note = ExecutionEventKind.AssistantMessage("Checking.", note = true)
+        assertTrue("\"note\":true" in wireJson.encodeToString(ExecutionEventKind.AssistantMessage.serializer(), note))
+    }
+
+    @Test
     fun activityLiveFrameAndOptionalToolStartedActivityDecodeCleanly() {
         val task = "00000000-0000-0000-0000-000000000010"
         val live = """{"type":"live_activity","task_id":"$task","command_id":"$task","activity":{"type":"activity","text":"Reading logs"}}"""

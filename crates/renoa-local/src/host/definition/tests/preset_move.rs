@@ -313,9 +313,11 @@ async fn an_agent_on_a_retired_preset_id_moves_onto_its_successor() {
         ("renoa.app.v5", APP_PRESET_ID),
         ("renoa.app.v6", APP_PRESET_ID),
         ("renoa.app.v7", APP_PRESET_ID),
+        ("renoa.app.v8", APP_PRESET_ID),
         ("renoa.personal.arcee.v3", ARCEE_PRESET_ID),
         ("renoa.personal.arcee.v4", ARCEE_PRESET_ID),
         ("renoa.personal.arcee.v5", ARCEE_PRESET_ID),
+        ("renoa.personal.arcee.v6", ARCEE_PRESET_ID),
     ] {
         let (directory, host) = fixture();
         let (creator, origin) = system("test");
@@ -498,7 +500,7 @@ async fn moving_an_alpha_agent_to_app_enables_renoa_time() {
             crate::plugins::host::HostPluginId::Time,
         )
         .expect("time state after move"),
-        "moving to renoa.app.v8 must enable renoa.time"
+        "moving to renoa.app.v9 must enable renoa.time"
     );
 }
 

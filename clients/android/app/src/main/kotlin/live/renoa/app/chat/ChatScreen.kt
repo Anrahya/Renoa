@@ -66,6 +66,7 @@ import live.renoa.app.agents.AgentSummary
 import live.renoa.app.agents.ChatMessage
 import live.renoa.app.agents.Link
 import live.renoa.app.agents.Speaker
+import live.renoa.app.agents.normalizeNoteLine
 import live.renoa.app.agents.StreamingReply
 import live.renoa.app.agents.WorkStep
 import live.renoa.app.badge.Badge
@@ -334,6 +335,7 @@ private fun Messages(
     val arriving = streaming?.takeIf { reply -> visibleMessages.none { it.id == reply.id } }?.let { ChatMessage(it.id, Speaker.Agent, it.text) }
     val shown = remember(visibleMessages, arriving) { if (arriving != null) visibleMessages + arriving else visibleMessages }
     val shownReversed = remember(shown) { shown.asReversed() }
+    val liveDoing = liveDoingForChat(agent?.glance?.doing, shown.lastOrNull())
     val newest = if (showsWorking) WORKING else shown.lastOrNull()?.id
     val atBottom by remember { derivedStateOf { list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0 } }
     val follow = atBottom || shown.lastOrNull()?.let { it.speaker == Speaker.Owner && it.id !in old } == true
@@ -359,7 +361,7 @@ private fun Messages(
                 if (showsWorking) {
                     item(key = WORKING) {
                         LiveBreath(
-                            doing = agent.glance.doing,
+                            doing = liveDoing,
                             steps = liveSteps,
                             roster = roster,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
@@ -405,6 +407,13 @@ private fun Messages(
             scope.launch { list.toNewest(reduced) }
         }
     }
+}
+
+/** The open chat omits the live status sentence when it would repeat the newest progress note verbatim. */
+internal fun liveDoingForChat(doing: String?, newest: ChatMessage?): String? {
+    if (doing == null) return null
+    val repeated = newest != null && newest.progressNote && normalizeNoteLine(newest.text) == doing
+    return if (repeated) null else doing
 }
 
 @Composable

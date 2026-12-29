@@ -134,6 +134,15 @@ internal fun MessageRow(
             AgentExchangeRow(message, agentName, parses)
         // Full-bleed editorial prose directly on the warm Paper / Graphite canvas — zero chatbot boxes.
         Speaker.Agent -> {
+            if (message.progressNote) {
+                Text(
+                    message.text,
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp),
+                    style = Type.footnote,
+                    color = Palette.secondary,
+                )
+                return
+            }
             val diagrams = remember { ReplyDiagrams() }
             val hasProvenance = !streaming && (message.steps.isNotEmpty() || message.notes.isNotEmpty())
             val prosePadding = Modifier.fillMaxWidth().padding(horizontal = 20.dp)

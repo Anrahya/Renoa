@@ -1021,6 +1021,7 @@ async fn seed_replay_task(
             recorded_at_ms: 1 + seq.cast_signed(),
             kind: ExecutionEventKind::AssistantMessage {
                 text: format!("{label}-{seq}"),
+                note: false,
             },
         });
     }

@@ -34,9 +34,9 @@ The first concrete coding preset is Renoa Alpha v1, specified in
 [`renoa-alpha-v1.md`](renoa-alpha-v1.md). Its stable creation preset identity is
 `renoa.coding.alpha.v3`. Alpha is one code-owned creation preset, not a special
 Host execution type. Arcee is the first personal-operator preset, with stable
-identity `renoa.personal.arcee.v6`; Telegram is only its first surface. A
+identity `renoa.personal.arcee.v7`; Telegram is only its first surface. A
 caller-defined agent uses the explicit creation schema; `renoa.general.v1` is an optional general template.
-`renoa.app.v8` seeds the everyday helpers people make in the Android app: plain-spoken
+`renoa.app.v9` seeds the everyday helpers people make in the Android app: plain-spoken
 instructions, its own `SOUL.md` from a neutral default, the person's `USER.md`, no
 workspace instructions, no native file or shell tools, and automatic compaction of its
 one chat at 400,000 input tokens down to 128,000 (allowing checkpoints up to 32,000 tokens); Host plugins such as Git,
@@ -55,7 +55,7 @@ words of whoever made it, the owner or a parent agent: 1 to 1,024 bytes, not
 blank, with no control character but newline; an app shows it where a browser
 shows the instructions) and an optional `job` (job rules layered after
 `<purpose>` without replacing the preset base `instructions`: 1 to `MAX_JOB_BYTES`
-bytes derived from `renoa.app.v8`'s post-compaction tail budget (capped at 16 KiB), same plain-text
+bytes derived from `renoa.app.v9`'s post-compaction tail budget (capped at 16 KiB), same plain-text
 rules, and rejecting `</job` case-insensitively). An agent without either key omits it, so its stored
 creation request replays unchanged.
 
@@ -663,7 +663,7 @@ its stable operation receipt after restart without another provider lookup.
 uncertain requests in tab storage and retries their exact operation ID and fields.
 The Android app makes the same calls over its RCP connection
 ([`call_host`](rcp-json-ws-v0.md#call-the-host)). It creates from
-`renoa.app.v8` with a name and, when the owner wrote one, a purpose. It then
+`renoa.app.v9` with a name and, when the owner wrote one, a purpose. It then
 waits up to thirty seconds for a node to advertise the `agent:<id>` target, and
 succeeds once that agent's chat is open. Otherwise the owner reads that Renoa could
 not be reached, although the agent may exist; saving the same fields again repeats
@@ -1898,7 +1898,7 @@ The `renoa.agents` plugin exposes the canonical agent creation operation. The
 primary schema accepts a name, job rules (`instructions`, stored as `job` so the
 preset base stays intact), a purpose, exact machine tools,
 provider/model/reasoning defaults, behavior, documents, and existing connections.
-When `preset_id` is omitted, creation uses `renoa.app.v8`. Explicit behavior,
+When `preset_id` is omitted, creation uses `renoa.app.v9`. Explicit behavior,
 documents, model, and tools override template defaults; an explicit empty tool
 selection removes every template machine grant. Fresh sessions consume
 the stored model preference, while saved conversation selections remain separate.

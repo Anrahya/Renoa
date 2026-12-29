@@ -22,6 +22,57 @@ pub enum LiveActivity {
 /// Maximum UTF-8 byte length of an agent `activity` status string on the wire.
 pub const MAX_ACTIVITY_BYTES: usize = 120;
 
+/// Maximum UTF-8 byte length of a durable progress note on the wire.
+pub const MAX_PROGRESS_NOTE_BYTES: usize = 240;
+
+/// Normalizes model text written alongside tool calls into one plain-text
+/// progress note, bounded to [`MAX_PROGRESS_NOTE_BYTES`] UTF-8 bytes.
+///
+/// Strips Unicode format (`Cf`) and control characters, collapses every run of
+/// whitespace (including newlines) to one space, trims, and cuts on a character
+/// boundary within the byte budget. Returns `None` when nothing is left.
+#[must_use]
+pub fn normalize_progress_note(raw: &str) -> Option<String> {
+    bound_plain_text(raw, MAX_PROGRESS_NOTE_BYTES)
+}
+
+/// The same normalization bounded to one live activity line.
+#[must_use]
+pub fn progress_note_activity(raw: &str) -> Option<String> {
+    bound_plain_text(raw, MAX_ACTIVITY_BYTES)
+}
+
+fn bound_plain_text(raw: &str, max_bytes: usize) -> Option<String> {
+    let mut collapsed = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space = !collapsed.is_empty();
+            continue;
+        }
+        if ch.is_control() || is_unicode_format(ch) {
+            continue;
+        }
+        if pending_space {
+            collapsed.push(' ');
+            pending_space = false;
+        }
+        collapsed.push(ch);
+    }
+    if collapsed.len() > max_bytes {
+        let end = collapsed
+            .char_indices()
+            .map(|(idx, ch)| idx + ch.len_utf8())
+            .take_while(|&end| end <= max_bytes)
+            .last()
+            .unwrap_or(0);
+        collapsed.truncate(end);
+        let trimmed = collapsed.trim_end().len();
+        collapsed.truncate(trimmed);
+    }
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
 /// Strips Unicode format (`Cf`) characters from `raw`.
 #[must_use]
 pub fn strip_format_chars(raw: &str) -> String {
@@ -95,5 +146,49 @@ mod tests {
         assert_eq!(normalize_activity(&too_long_ascii), None);
         let too_long_utf8 = "é".repeat(MAX_ACTIVITY_BYTES / 2 + 1);
         assert_eq!(normalize_activity(&too_long_utf8), None);
+    }
+
+    #[test]
+    fn progress_notes_collapse_whitespace_strip_controls_and_bound_on_char_boundaries() {
+        assert_eq!(normalize_progress_note("   \u{200B}\n\t "), None);
+        assert_eq!(
+            normalize_progress_note("  Checking\n\nthe \u{202E}config\x1b file  ").as_deref(),
+            Some("Checking the config file")
+        );
+        let exact = "a".repeat(MAX_PROGRESS_NOTE_BYTES);
+        assert_eq!(
+            normalize_progress_note(&exact).as_deref(),
+            Some(exact.as_str())
+        );
+        // A four-byte character straddling the limit is not split.
+        let edge = format!("{}é", "a".repeat(MAX_PROGRESS_NOTE_BYTES - 1));
+        let bounded = normalize_progress_note(&edge).expect("bounded note");
+        assert!(bounded.len() <= MAX_PROGRESS_NOTE_BYTES);
+        assert!(bounded.is_char_boundary(bounded.len()));
+        assert_eq!(bounded, "a".repeat(MAX_PROGRESS_NOTE_BYTES - 1));
+        let too_long = "é".repeat(MAX_PROGRESS_NOTE_BYTES / 2 + 1);
+        let bounded = normalize_progress_note(&too_long).expect("bounded note");
+        assert_eq!(bounded.len(), MAX_PROGRESS_NOTE_BYTES);
+        // A true four-byte emoji fits exactly, or is dropped whole when it straddles the limit.
+        let emoji_exact = format!("{}🚀", "a".repeat(MAX_PROGRESS_NOTE_BYTES - 4));
+        assert_eq!(
+            normalize_progress_note(&emoji_exact).as_deref(),
+            Some(emoji_exact.as_str())
+        );
+        let emoji_over = format!("{}🚀", "a".repeat(MAX_PROGRESS_NOTE_BYTES - 3));
+        let bounded = normalize_progress_note(&emoji_over).expect("bounded emoji note");
+        assert!(bounded.is_char_boundary(bounded.len()));
+        assert_eq!(bounded, "a".repeat(MAX_PROGRESS_NOTE_BYTES - 3));
+        let activity = progress_note_activity(&"a".repeat(200)).expect("activity");
+        assert_eq!(activity.len(), MAX_ACTIVITY_BYTES);
+        let activity_exact = format!("{}🚀", "a".repeat(MAX_ACTIVITY_BYTES - 4));
+        assert_eq!(
+            progress_note_activity(&activity_exact).as_deref(),
+            Some(activity_exact.as_str())
+        );
+        let activity_over = format!("{}🚀", "a".repeat(MAX_ACTIVITY_BYTES - 3));
+        let bounded = progress_note_activity(&activity_over).expect("bounded emoji activity");
+        assert!(bounded.is_char_boundary(bounded.len()));
+        assert_eq!(bounded, "a".repeat(MAX_ACTIVITY_BYTES - 3));
     }
 }
