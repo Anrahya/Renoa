@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.kyant.shapes.Capsule
+import com.kyant.shapes.RoundedRectangle
 import live.renoa.app.agents.Routine
 import live.renoa.app.badge.Badge
 import live.renoa.design.CardSection
@@ -103,7 +104,7 @@ internal class RenoaActions(
 /** Every routine, soonest first, with what it does next, a button to run it now and a switch to turn it on or off. */
 @Composable
 private fun Routines(state: HomeUiState, now: ZonedDateTime, onSwitch: (String, Boolean) -> Unit, onRun: (String) -> Unit) {
-    if (state.routines.isEmpty()) return Empty("No routines yet. Ask an agent to check on something every day, and it shows here.")
+    if (state.routines.isEmpty()) return Empty("No routines yet", "Ask an agent to check on something every day, and it shows here.")
     CardSection {
         for (routine in soonestFirst(state.routines)) {
             row {
@@ -113,7 +114,7 @@ private fun Routines(state: HomeUiState, now: ZonedDateTime, onSwitch: (String, 
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(routine.name, style = Type.subheadline.semibold, color = Palette.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            listOfNotNull(state.agent(routine.agentId)?.name, routine.schedule).joinToString(" · "),
+                            listOfNotNull(state.agent(routine.agentId)?.name, "Built-in".takeIf { routine.builtIn }, routine.schedule).joinToString(" · "),
                             style = Type.caption,
                             color = Palette.secondary,
                             maxLines = 1,
@@ -187,6 +188,16 @@ internal fun LoadingPage(words: String) {
 }
 
 @Composable
-internal fun Empty(words: String) {
-    Text(words, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 24.dp), style = Type.body, color = Palette.secondary)
+internal fun Empty(title: String, hint: String? = null) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 12.dp)
+            .tonalSurface(RoundedRectangle(16.dp), fill = Palette.surface, border = Palette.border)
+            .padding(horizontal = 18.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(title, style = Type.subheadline.semibold, color = Palette.text)
+        if (hint != null) Text(hint, style = Type.subheadline, color = Palette.secondary)
+    }
 }

@@ -6,12 +6,10 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasSetTextAction
 import kotlinx.coroutines.CoroutineScope
@@ -38,7 +36,7 @@ class SteerOnDeviceTest {
     fun tearDown() = scope.cancel()
 
     @Test
-    fun whileTheAgentWorksATapJoinsItsTurnAndHoldingSendsOnceItIsDone() {
+    fun whileTheAgentWorksTheExplicitSteerAndQueueControlsChooseHowAMessageSends() {
         val steers = mutableListOf<Pair<String, Boolean>>()
         val demo = FakeAgentRepository(scope)
         val recording =
@@ -54,16 +52,16 @@ class SteerOnDeviceTest {
             }
         }
         compose.onNodeWithContentDescription("Stop").assertIsDisplayed()
-        compose.onNodeWithText(STEER_HINT).assertDoesNotExist()
+        compose.onNodeWithText(STEER_LABEL).assertIsDisplayed()
+        compose.onNodeWithText(QUEUE_LABEL).assertIsDisplayed()
 
         compose.onNode(hasSetTextAction()).performTextInput("Make it two posts")
-        compose.onNodeWithText(STEER_HINT).assertIsDisplayed()
         compose.onNodeWithContentDescription("Send").performClick()
         compose.waitUntil { steers.size == 1 }
 
         compose.onNode(hasSetTextAction()).performTextInput("And one about phones")
-        compose.onNodeWithContentDescription("Send").performTouchInput { longClick() }
-        compose.onNodeWithText(SEND_WHEN_DONE).performClick()
+        compose.onNodeWithText(QUEUE_LABEL).performClick()
+        compose.onNodeWithContentDescription("Send").performClick()
         compose.waitUntil { steers.size == 2 }
 
         assertEquals(listOf("Make it two posts" to true, "And one about phones" to false), steers)

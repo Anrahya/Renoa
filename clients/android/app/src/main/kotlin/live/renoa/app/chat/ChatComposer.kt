@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -41,6 +42,7 @@ import androidx.core.content.ContextCompat
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,22 +54,19 @@ import live.renoa.app.dictation.DictatePhase
 import live.renoa.app.dictation.VoiceDictateButton
 import live.renoa.app.dictation.dictationHalo
 import live.renoa.app.theme.RenoaShapes
-import live.renoa.design.MenuItem
 import live.renoa.design.Motion
 import live.renoa.design.Palette
 import live.renoa.design.Symbol
 import live.renoa.design.Type
-import live.renoa.design.contextActions
+import live.renoa.design.medium
 import live.renoa.design.pressScale
 import live.renoa.design.rememberPress
 import live.renoa.design.tonalSurface
 import live.renoa.rcp.Attachment
 
-/** Shown over the composer while sending would join the agent's running turn. */
-internal const val STEER_HINT = "Sends now · hold to send when it's done"
-
-/** The long-press choice that sends as a turn of its own. */
-internal const val SEND_WHEN_DONE = "Send when it's done"
+/** Labels for the explicit steer/queue choice shown while the agent works. */
+internal const val STEER_LABEL = "Steer"
+internal const val QUEUE_LABEL = "Queue"
 
 /** Docked single-pass tactile composer with "+" attachments and a morphing Send/Stop button. */
 @Composable
@@ -93,6 +92,15 @@ internal fun Composer(
     }
 
     if (state.files.isNotEmpty()) PickedFiles(state.files, viewModel::unattach, Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
+    val nameOnModel = state.modelCatalog.labelFor(state.activeModel)
+    if (nameOnModel != null) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp)) {
+            ModelPill(state, viewModel::chooseModel, viewModel::chooseReasoning)
+        }
+    }
+    if (state.canChooseSendMode && state.notice == null && !state.dictation.active) {
+        SendModeBar(state.sendMode, viewModel::chooseSendMode, Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
+    }
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 14.dp), verticalAlignment = Alignment.Bottom) {
         Row(
             Modifier
@@ -111,7 +119,7 @@ internal fun Composer(
                 textStyle = Type.body.copy(color = Palette.text),
                 cursorBrush = SolidColor(Palette.clay),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { send(true, true) }),
+                keyboardActions = KeyboardActions(onSend = { send(state.sendSteers, true) }),
                 maxLines = 8,
                 modifier = Modifier.weight(1f).padding(vertical = 10.dp).semantics { contentDescription = "Message $name".trim() },
                 decorationBox = { input ->
@@ -127,19 +135,41 @@ internal fun Composer(
                 enabled = state.link == Link.Connected,
                 onClick = onVoiceTap,
             )
-            SendButton(state.action, Modifier, queue = if (state.steers) ({ send(false, false) }) else null) {
-                if (state.action == ComposerAction.Stop) viewModel.stop() else send(true, false)
+            SendButton(state.action, Modifier) {
+                if (state.action == ComposerAction.Stop) viewModel.stop() else send(state.sendSteers, false)
             }
         }
     }
 }
 
-/**
- * Send or stop: its symbol swaps, its fill crossfades, and it dims while there is nothing to send.
- * With [queue], holding it offers to send once the agent's running turn ends.
- */
+/** Explicit Steer / Queue control shown whenever the agent is actively working. */
 @Composable
-private fun SendButton(action: ComposerAction, modifier: Modifier, queue: (() -> Unit)? = null, onClick: () -> Unit) {
+private fun SendModeBar(mode: SendMode, onChoose: (SendMode) -> Unit, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(if (mode == SendMode.Steer) "Joins this turn" else "Waits for the next turn", Modifier.weight(1f), style = Type.caption, color = Palette.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        for ((value, label) in listOf(SendMode.Steer to STEER_LABEL, SendMode.Queue to QUEUE_LABEL)) {
+            val selected = mode == value
+            Box(
+                Modifier
+                    .tonalSurface(
+                        Capsule(),
+                        fill = if (selected) Palette.accentFill else Palette.surface,
+                        border = if (selected) Palette.accentFill else Palette.border,
+                    )
+                    .selectable(selected = selected, role = Role.Tab) { onChoose(value) }
+                    .semantics { stateDescription = if (selected) "Selected" else "Not selected" }
+                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label, style = Type.caption.medium, color = if (selected) Palette.onAccent else Palette.text, maxLines = 1)
+            }
+        }
+    }
+}
+
+/** Send or stop: its symbol swaps, its fill crossfades, and it dims while there is nothing to send. */
+@Composable
+private fun SendButton(action: ComposerAction, modifier: Modifier, onClick: () -> Unit) {
     val enabled = action != ComposerAction.Idle
     val fill by animateColorAsState(if (enabled) Palette.accentFill else Palette.accentDim, Motion.morph(), label = "Fill")
     val ink by animateColorAsState(if (enabled) Palette.onAccent else Palette.tertiary, Motion.morph(), label = "Ink")
@@ -147,12 +177,7 @@ private fun SendButton(action: ComposerAction, modifier: Modifier, queue: (() ->
     Box(
         modifier
             .minimumInteractiveComponentSize()
-            .then(
-                if (queue == null) Modifier.clickable(source, null, enabled = enabled, role = Role.Button, onClick = onClick)
-                else Modifier.contextActions(onClick = onClick, clickLabel = "Send", holdLabel = SEND_WHEN_DONE, presses = source) {
-                    listOf(MenuItem(SEND_WHEN_DONE, "clock", action = queue))
-                }
-            )
+            .clickable(source, null, enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics {
                 role = Role.Button
                 contentDescription = if (action == ComposerAction.Stop) "Stop" else "Send"

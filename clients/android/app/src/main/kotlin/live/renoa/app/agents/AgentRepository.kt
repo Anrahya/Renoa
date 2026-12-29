@@ -15,6 +15,7 @@ data class AgentProfile(
     val name: String,
     val purpose: String,
     val abilities: List<AbilitySwitch>,
+    val model: AgentModelChoice? = null,
 )
 
 /**
@@ -150,6 +151,15 @@ interface AgentRepository {
 
     /** The abilities a new agent starts with, so the create screen can show them before the agent exists. */
     suspend fun starterAbilities(): List<AbilitySwitch>
+
+    /** The Host's selectable models and reasoning levels, read once per launch and kept. */
+    suspend fun modelOptions(): ModelCatalog
+
+    /** How many hours apart [agentId]'s heartbeat runs, 0 when off. */
+    suspend fun heartbeat(agentId: String): Int
+
+    /** Sets [agentId]'s heartbeat interval, idempotent under [operationId]. Returns the value the Host kept. */
+    suspend fun setHeartbeat(agentId: String, hours: Int, operationId: String): Int
 
     suspend fun create(request: CreateAgent): AgentProfile
 

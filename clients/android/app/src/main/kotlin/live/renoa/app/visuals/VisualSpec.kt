@@ -11,6 +11,7 @@ private const val MAX_FLOWS = 48
 private const val MAX_ACTIONS = 8
 private const val MAX_SPARK_POINTS = 64
 private const val MAX_DIAGRAM_BYTES = 32 * 1024
+private const val MAX_TABLE_COLUMNS = 10
 
 private val visualJson =
     Json {
@@ -117,6 +118,23 @@ sealed interface VisualSpec {
         override val subtitle: String? = null,
         val actions: List<ActionItem> = emptyList(),
     ) : VisualSpec
+
+    @Serializable
+    @SerialName("table")
+    data class Table(
+        override val title: String? = null,
+        override val subtitle: String? = null,
+        val columns: List<String> = emptyList(),
+        val rows: List<List<String>> = emptyList(),
+    ) : VisualSpec
+
+    @Serializable
+    @SerialName("checklist")
+    data class Checklist(
+        override val title: String? = null,
+        override val subtitle: String? = null,
+        val items: List<ChecklistEntry> = emptyList(),
+    ) : VisualSpec
 }
 
 @Serializable
@@ -165,6 +183,13 @@ data class ActionItem(
     val label: String,
     val send: String,
     val primary: Boolean = false,
+)
+
+@Serializable
+data class ChecklistEntry(
+    val label: String,
+    val checked: Boolean = false,
+    val meta: String? = null,
 )
 
 /** One validated visual spec paired with its original source for copy/fallback. */
@@ -252,6 +277,16 @@ fun VisualSpec.isValid(): Boolean =
             actions.isNotEmpty() &&
                 actions.size <= MAX_ACTIONS &&
                 actions.all { it.label.isNotBlank() && it.send.isNotBlank() }
+        is VisualSpec.Table ->
+            columns.isNotEmpty() &&
+                columns.size <= MAX_TABLE_COLUMNS &&
+                columns.all { it.isNotBlank() } &&
+                rows.size <= MAX_POINTS &&
+                rows.all { row -> row.size == columns.size }
+        is VisualSpec.Checklist ->
+            items.isNotEmpty() &&
+                items.size <= MAX_POINTS &&
+                items.all { it.label.isNotBlank() }
     }
 
 private fun uniqueLabels(labels: List<String>): Boolean {

@@ -37,11 +37,14 @@ import live.renoa.app.agents.AbilityKind
 import live.renoa.app.agents.AbilitySwitch
 import live.renoa.app.agents.AgentApp
 import live.renoa.app.agents.AgentState
+import live.renoa.app.agents.MAX_HEARTBEAT_HOURS
+import live.renoa.app.agents.heartbeatWords
 import live.renoa.app.badge.Badge
 import live.renoa.app.connect.ServiceLogo
 import live.renoa.app.home.label
 import live.renoa.design.CardForm
 import live.renoa.design.CardSection
+import live.renoa.design.ChoicePicker
 import live.renoa.design.DesignSwitch
 import live.renoa.design.Field
 import live.renoa.design.FieldBox
@@ -210,6 +213,25 @@ private fun EditAgentSheet(state: EditorUiState, called: String, viewModel: Agen
                 AbilitiesSection(state.abilities, creating = false, called = called, onToggle = viewModel::toggle)
             }
             state.apps?.takeIf { it.isNotEmpty() }?.let { AppsSection(state, it, called, viewModel::switchApp) }
+            state.shownHeartbeat?.let { HeartbeatSection(it, state.heartbeatUpdating, viewModel::setHeartbeat) }
+        }
+    }
+}
+
+/** How often this agent checks in quietly on its own; 0 turns it off. */
+@Composable
+private fun HeartbeatSection(hours: Int, busy: Boolean, onPick: (Int) -> Unit) {
+    CardSection(title = "Heartbeat", footer = "How often Renoa checks in quietly during waking hours. Choose Off to stop check-ins.") {
+        row {
+            ValueRow("Check-ins") {
+                ChoicePicker(
+                    selection = hours,
+                    options = (0..MAX_HEARTBEAT_HOURS).map { it to heartbeatWords(it) },
+                    select = onPick,
+                    label = "Heartbeat",
+                    enabled = !busy,
+                )
+            }
         }
     }
 }

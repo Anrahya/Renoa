@@ -79,7 +79,7 @@ internal fun AppsPage(
     val rows = mergedApps(state.roster, byAgent)
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         if (rows.isEmpty()) {
-            Empty("No apps are connected yet.")
+            Empty("No apps connected yet", "Ask ${state.main?.name ?: "an agent"} to connect one, and switch it on for each agent here.")
         } else {
             CardSection(footer = "Each agent only gets the apps switched on for it. Turning one off keeps its sign-in.") {
                 for (entry in rows) {

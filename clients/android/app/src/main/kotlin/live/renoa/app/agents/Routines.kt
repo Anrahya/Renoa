@@ -41,6 +41,8 @@ data class Routine(
     /** When it runs next, or null while it is off. */
     @Serializable(with = InstantMillis::class) val next: Instant?,
     val lastRun: LastRun?,
+    /** A built-in schedule Renoa keeps itself, such as heartbeat or memory, rather than one an agent or the owner made. */
+    val builtIn: Boolean = false,
 )
 
 /** The fields of an automation in the Host's observation (`GET /v1/host`) that the app reads. */
@@ -66,6 +68,7 @@ internal data class ObservedAutomation(
             enabled,
             next = Instant.ofEpochMilli(nextDueMs).takeIf { enabled },
             lastRun = lastRun?.let { LastRun(Instant.ofEpochMilli(it.finishedAtMs ?: it.dueMs), it.status) },
+            builtIn = plugin != null,
         )
 }
 
@@ -150,8 +153,8 @@ internal class HeldRoutines(private val host: HostRoutines, private val changed:
             } catch (failed: RepositoryException) {
                 return null
             }
-        // A plugin's own triggers, such as reminders, are the Host's work, not routines.
-        val listed = observed.automations.filter { it.plugin == null }
+        // Built-in schedules are shown alongside routines and labelled as such.
+        val listed = observed.automations
         synchronized(lock) {
             val held = automations.toMap()
             automations.clear()

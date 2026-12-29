@@ -1619,7 +1619,7 @@ class RcpAgentRepositoryTest {
     }
 
     @Test
-    fun aHostPluginsOwnTriggersAreNotRoutines() = runTest {
+    fun builtInTriggersShowAlongsideRoutinesAndAreLabelled() = runTest {
         surface.automations =
             mutableListOf(
                 automation("reminder", Uuid.random(), "0 9 * * *", plugin = "renoa.memory"),
@@ -1627,7 +1627,72 @@ class RcpAgentRepositoryTest {
             )
         val repo = started()
 
-        assertEquals(listOf("dinner"), repo.routines.value.map { it.id }, "a reminder is the Host's, not a routine to switch")
+        assertEquals(listOf("reminder", "dinner"), repo.routines.value.map { it.id })
+        assertTrue(repo.routines.value.first { it.id == "reminder" }.builtIn)
+        assertFalse(repo.routines.value.first { it.id == "dinner" }.builtIn)
+    }
+
+    @Test
+    fun theModelCatalogIsReadOnceAndKeptAndProfilesKeepOperationalModel() = runTest {
+        val id = Uuid.random().toString()
+        surface.hostAgents[id] =
+            buildJsonObject {
+                put("id", id)
+                put("name", "Kcal")
+                put(
+                    "operational",
+                    buildJsonObject {
+                        put("purpose", "Count my calories.")
+                        put("model", buildJsonObject { put("provider", "anthropic"); put("model", "claude-sonnet-5-6"); put("reasoning", "medium") })
+                    },
+                )
+            }
+        surface.targets += TargetSummary(surface.node, "agent:$id", "Kcal")
+        val repo = started()
+        val rosterId = "${surface.node}/agent:$id"
+        assertEquals(AgentModelChoice("anthropic", "claude-sonnet-5-6", "medium"), repo.profile(rosterId).model)
+
+        surface.hostCalls.clear()
+        surface.hostAnswer =
+            HostAnswer(
+                200,
+                """
+                {
+                  "native_tools": ["read_file"],
+                  "models": [{"provider":"xai","model":"grok-4.7","name":"Grok 4.7","reasoning_levels":["low","high"],"default_reasoning":"high"}],
+                  "default_model": {"provider":"xai","model":"grok-4.7","reasoning":"high"}
+                }
+                """.trimIndent(),
+            )
+        val catalog = repo.modelOptions()
+        assertEquals(listOf("xai/grok-4.7"), catalog.models.map { it.selectionId })
+        assertEquals("Grok 4.7", catalog.labelFor(catalog.defaultModel))
+        assertEquals(HostMethod.Get to "/v1/host/agents/options", surface.hostCalls.single().let { it.first to it.second })
+        assertEquals(catalog, repo.modelOptions())
+        assertEquals(1, surface.hostCalls.size, "the catalog is read once per launch")
+    }
+
+    @Test
+    fun heartbeatIsReadAndWrittenUnderItsOperationId() = runTest {
+        val (_, rosterId) = hostAgent()
+        val repo = started()
+        surface.hostCalls.clear()
+
+        surface.hostAnswer = HostAnswer(200, """{"heartbeat_hours":6}""")
+        assertEquals(6, repo.heartbeat(rosterId))
+        assertEquals(HostMethod.Get to "/v1/host/agents/${rosterId.substringAfter("agent:")}/heartbeat", surface.hostCalls.last().let { it.first to it.second })
+
+        surface.hostAnswer = HostAnswer(200, """{"heartbeat_hours":4}""")
+        assertEquals(4, repo.setHeartbeat(rosterId, 4, "op-1"))
+        val (method, path, body) = surface.hostCalls.last()
+        assertEquals(HostMethod.Put to "/v1/host/agents/${rosterId.substringAfter("agent:")}/heartbeat", method to path)
+        assertEquals(setOf("operation_id", "heartbeat_hours"), Json.parseToJsonElement(checkNotNull(body)).jsonObject.keys)
+        val sent = Json.parseToJsonElement(checkNotNull(body)).jsonObject
+        assertEquals("op-1", sent.getValue("operation_id").jsonPrimitive.content)
+        assertEquals("4", sent.getValue("heartbeat_hours").jsonPrimitive.content)
+
+        val invalid = assertFailsWith<RepositoryException> { repo.setHeartbeat(rosterId, 25, "op-2") }
+        assertEquals(Problem.Invalid, invalid.problem)
     }
 
     @Test

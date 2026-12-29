@@ -101,6 +101,17 @@ object FakeWorld {
             MemoryNote(3, "2026-10-29", "Renoa", "Wants to call the bank about the card.", due = "2026-10-30T13:00"),
         )
 
+    /** The demo models and reasoning levels the picker offers. */
+    fun modelCatalog(): ModelCatalog =
+        ModelCatalog(
+            models =
+                listOf(
+                    ModelOption("anthropic", "claude-sonnet-5-6", "Sonnet 5.6", listOf("low", "medium", "high"), defaultReasoning = "medium"),
+                    ModelOption("xai", "grok-4.7", "Grok 4.7", listOf("low", "medium", "high"), defaultReasoning = "high"),
+                ),
+            defaultModel = AgentModelChoice("anthropic", "claude-sonnet-5-6", "medium"),
+        )
+
     /** The apps connected to Renoa, and whether the main agent starts with each. */
     fun apps(): List<AgentApp> =
         listOf(

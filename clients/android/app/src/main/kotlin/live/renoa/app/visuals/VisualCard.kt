@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,14 +43,9 @@ import live.renoa.design.Hairline
 import live.renoa.design.Palette
 import live.renoa.design.Symbol
 import live.renoa.design.Type
-import live.renoa.design.medium
 import live.renoa.design.monospacedDigit
-import live.renoa.design.rememberPress
 import live.renoa.design.semibold
 import live.renoa.design.tonalSurface
-
-/** Sends a prompt when the owner taps an inline A2UI `controls` action chip inside a chat reply. */
-val LocalVisualActions = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
 /** Tactile card shell and dispatcher rendering any validated [VisualBlock] natively in Compose. */
 @Composable
@@ -62,9 +56,9 @@ fun VisualBlockView(
 ) {
     val accent =
         when (block.spec) {
-            is VisualSpec.Metrics, is VisualSpec.Candlestick -> visualSage()
+            is VisualSpec.Metrics, is VisualSpec.Candlestick, is VisualSpec.Checklist -> visualSage()
             is VisualSpec.Area, is VisualSpec.Bar, is VisualSpec.Sankey, is VisualSpec.Controls -> Palette.clay
-            is VisualSpec.Line, is VisualSpec.Radar -> visualCobalt()
+            is VisualSpec.Line, is VisualSpec.Radar, is VisualSpec.Table -> visualCobalt()
             is VisualSpec.Pie, is VisualSpec.Diagram -> visualOchre()
         }
     val defaultTitle =
@@ -79,6 +73,8 @@ fun VisualBlockView(
             is VisualSpec.Sankey -> "Flow"
             is VisualSpec.Diagram -> "Diagram"
             is VisualSpec.Controls -> "Actions"
+            is VisualSpec.Table -> "Table"
+            is VisualSpec.Checklist -> "Checklist"
         }
     VisualCardShell(
         accent = accent,
@@ -98,6 +94,8 @@ fun VisualBlockView(
             is VisualSpec.Sankey -> SankeyChartView(spec.flows)
             is VisualSpec.Diagram -> Diagram(spec.source, fallback = fallback)
             is VisualSpec.Controls -> ControlsView(spec.actions)
+            is VisualSpec.Table -> VisualTableView(spec.columns, spec.rows)
+            is VisualSpec.Checklist -> VisualChecklistView(spec.items)
         }
     }
 }
@@ -275,34 +273,5 @@ private fun SparklineCanvas(values: List<Double>, color: Color, modifier: Modifi
             if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
         }
         drawPath(path, color, style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ControlsView(actions: List<ActionItem>) {
-    val sendAction = LocalVisualActions.current
-    FlowRow(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        for (action in actions) {
-            val (source, pressed) = rememberPress()
-            val fill = if (action.primary) Palette.clay else Palette.bubbleUser
-            val ink = if (action.primary) Color.White else Palette.text
-            val border = if (action.primary) Palette.clay else Palette.border
-            Box(
-                Modifier
-                    .tonalSurface(Capsule(), fill = fill, border = border, pressed = pressed)
-                    .clickable(source, null, enabled = sendAction != null, role = Role.Button) {
-                        sendAction?.invoke(action.send)
-                    }
-                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(action.label, style = Type.footnote.semibold, color = ink, maxLines = 1)
-            }
-        }
     }
 }

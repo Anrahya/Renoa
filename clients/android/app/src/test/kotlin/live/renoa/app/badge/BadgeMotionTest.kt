@@ -41,6 +41,24 @@ class BadgeMotionTest {
     }
 
     @Test
+    fun primarySweepLoopsOnlyWhenMotionIsAllowed() {
+        assertNull(primarySweep(0f, reducedMotion = true))
+        assertTrue(primarySweep(0f, false) == 0f)
+        val values = (0..10).mapNotNull { primarySweep(it * 0.5f, false) }
+        assertTrue(values.any { it > 0f } && values.any { it < 1f })
+        assertNull(primarySweep(1f, true))
+    }
+
+    @Test
+    fun stateWordsUseCalmConsistentCopy() {
+        assertEquals("quiet", AgentState.Resting.describe())
+        assertEquals("working", AgentState.Working.describe())
+        assertEquals("needs you", AgentState.Wants.describe())
+        assertEquals("failed", AgentState.Stuck.describe())
+        assertEquals("quiet", AgentState.Asleep.describe())
+    }
+
+    @Test
     fun stuckTurnsItsEdgeRedAndAsleepRetires() {
         val stuck = BadgeMotion.frame(AgentState.Stuck, 0f, false)
         assertTrue(stuck.failed && stuck.bubble == null)

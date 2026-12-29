@@ -22,6 +22,7 @@ import live.renoa.app.agents.EditProfile
 import live.renoa.app.agents.FieldProblem
 import live.renoa.app.agents.Look
 import live.renoa.app.agents.RepositoryException
+import live.renoa.app.agents.validHeartbeatHours
 import live.renoa.app.badge.mainAgent
 import java.util.UUID
 
@@ -48,8 +49,16 @@ data class EditorUiState(
     val apps: List<AgentApp>? = null,
     /** App switches on their way, with the state asked for, shown until Renoa answers. */
     val appSwitching: Map<String, Boolean> = emptyMap(),
+    /** How many hours apart the agent's heartbeat runs, 0 when off; null until read or when unreadable. */
+    val heartbeatHours: Int? = null,
+    /** A heartbeat choice on its way, shown until Renoa answers. */
+    val heartbeatWanted: Int? = null,
+    val heartbeatUpdating: Boolean = false,
 ) {
     fun isOn(app: AgentApp): Boolean = appSwitching[app.connection] ?: app.on
+
+    /** The heartbeat shown in the picker: what was asked for while it is on its way, else what Renoa last said. */
+    val shownHeartbeat: Int? get() = heartbeatWanted ?: heartbeatHours
 
     val nameProblem: FieldProblem? get() = AgentRules.checkName(name)
     val purposeProblem: FieldProblem? get() = AgentRules.checkPurpose(purpose)
@@ -70,6 +79,7 @@ class AgentEditorViewModel(
     val state: StateFlow<EditorUiState> = _state.asStateFlow()
 
     private var original: AgentProfile? = null
+    private var heartbeatOperation: Pair<Int, String>? = null
     private val abilityOrder = Mutex()
 
     init {
@@ -93,6 +103,7 @@ class AgentEditorViewModel(
                     original = profile
                     _state.update { it.copy(loaded = true, name = profile.name, purpose = profile.purpose, abilities = profile.abilities) }
                     readApps(mode.agentId)
+                    readHeartbeat(mode.agentId)
                 }
             }
         } catch (refused: RepositoryException) {
@@ -155,6 +166,42 @@ class AgentEditorViewModel(
                 _state.update { it.copy(saving = false, finishedAgentId = id) }
             } catch (refused: RepositoryException) {
                 _state.update { it.copy(saving = false, notice = refused.problem.ownerWords) }
+            }
+        }
+    }
+
+    /** The heartbeat card is left out while it cannot be read; the rest of the sheet still works. */
+    private suspend fun readHeartbeat(agentId: String) {
+        try {
+            val hours = repository.heartbeat(agentId)
+            _state.update { it.copy(heartbeatHours = hours) }
+        } catch (unread: RepositoryException) {
+            _state.update { it.copy(heartbeatHours = null) }
+        }
+    }
+
+    /** Sets the agent's heartbeat interval, retrying an uncertain change under the same operation id. */
+    fun setHeartbeat(hours: Int) {
+        val agentId = (mode as? EditorMode.Editing)?.agentId ?: return
+        if (!validHeartbeatHours(hours)) return
+        val current = _state.value
+        if (current.heartbeatUpdating || hours == current.shownHeartbeat) return
+        val operation = heartbeatOperation?.takeIf { it.first == hours }?.second ?: UUID.randomUUID().toString().also { heartbeatOperation = hours to it }
+        _state.update { it.copy(notice = null, heartbeatWanted = hours, heartbeatUpdating = true) }
+        viewModelScope.launch {
+            try {
+                val kept = repository.setHeartbeat(agentId, hours, operation)
+                heartbeatOperation = null
+                _state.update { it.copy(heartbeatHours = kept, heartbeatWanted = null, heartbeatUpdating = false) }
+            } catch (refused: RepositoryException) {
+                if (refused.problem != Problem.Unavailable) heartbeatOperation = null
+                val words =
+                    when (refused.problem) {
+                        Problem.NotFound -> "This agent is no longer on the Renoa host."
+                        Problem.Conflict -> refused.problem.ownerWords
+                        else -> refused.wordsOr("That check-in time could not be saved. Try again.")
+                    }
+                _state.update { it.copy(heartbeatWanted = null, heartbeatUpdating = false, notice = words) }
             }
         }
     }

@@ -91,9 +91,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
-import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assert
-import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.text.LinkAnnotation
@@ -138,8 +136,6 @@ import live.renoa.app.dictation.DictationHandle
 import live.renoa.app.dictation.DictationRunner
 import live.renoa.app.dictation.DictationToken
 import live.renoa.app.dictation.DictationTokenCache
-import live.renoa.app.chat.SEND_WHEN_DONE
-import live.renoa.app.chat.STEER_HINT
 import live.renoa.app.home.CHECKING_IN
 import live.renoa.app.theme.RenoaType
 import org.junit.After
@@ -177,7 +173,7 @@ class ScreensTest : ScreenTest() {
             }
         }
         compose.onNodeWithContentDescription("Tifa Working, working").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Tifa Wants, wants you").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Tifa Wants, needs you").assertIsDisplayed()
         snapshot("badges-${theme.name.lowercase()}")
     }
 
@@ -260,7 +256,7 @@ class ScreensTest : ScreenTest() {
         // Past the step's own fade-in, so the picture is of the screen at rest.
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("Renoa, resting, your main agent").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Renoa, quiet, your main agent").assertIsDisplayed()
         snapshot("sign-up-3-graphite")
     }
 
@@ -335,6 +331,7 @@ class ScreensTest : ScreenTest() {
     fun homeShowsRenoaOnTopAndWhoeverHasSomethingToSay() {
         home(seconds = 3.97f)
         compose.onNode(hasText("Agents") and isHeading()).assertIsDisplayed()
+        compose.onNodeWithText("Living Paper · Thursday evening").assertIsDisplayed()
         compose.onNodeWithContentDescription("Renoa, working, your main agent").assertIsDisplayed()
         compose.onNodeWithText("Tifa wants your dinner plan, and Optimus found three projects worth a look tonight.").assertIsDisplayed()
         compose.onNodeWithText("What's the plan for dinner? You were light on fibre at lunch.").assertIsDisplayed()
@@ -370,7 +367,7 @@ class ScreensTest : ScreenTest() {
         compose.waitForIdle()
         assertEquals(listOf("renoa", "tifa", "optimus"), opened)
         assertTrue(repository.feed.value.notes.none { it.id == "projects" }, "the note the owner opened is put away")
-        onList(hasContentDescription("Echo, asleep")).performClick()
+        onList(hasContentDescription("Echo, quiet")).performClick()
         assertEquals("echo", opened.last())
 
         compose.onNodeWithContentDescription("Meet someone new").performClick()
@@ -556,6 +553,31 @@ class ScreensTest : ScreenTest() {
     }
 
     @Test
+    fun chatShowsTheThinkingPillAndChangingEffortSendsTheReasoningCommand() {
+        val sent = mutableListOf<String>()
+        val inner = FakeAgentRepository(scope, now = { EVENING })
+        val repo =
+            object : AgentRepository by inner {
+                override suspend fun send(agentId: String, text: String, files: List<OutgoingFile>, steer: Boolean) {
+                    sent += text
+                }
+            }
+        val model = ChatViewModel(repo, "nagisa")
+        show(ThemeName.Paper) { ChatScreen(model, onBack = {}, onOpenProfile = {}) }
+        compose.waitUntil(5_000) { model.state.value.activeModel?.reasoning == "low" }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Thinking: Sonnet 5.6 · Low").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Mind").assertIsDisplayed()
+        compose.onNodeWithText("Effort").assertIsDisplayed()
+        snapshot("chat-thinking-picker")
+        compose.onNodeWithText("High").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("/reasoning high"), sent)
+        assertEquals("high", model.state.value.activeModel?.reasoning)
+    }
+
+    @Test
     fun aWorkingAgentSaysWhatItIsDoingAndCanBeStopped() {
         val model = ChatViewModel(repository, "renoa")
         show(seconds = 3f) { ChatScreen(model, onBack = {}, onOpenProfile = {}) }
@@ -621,7 +643,7 @@ class ScreensTest : ScreenTest() {
     }
 
     @Test
-    fun whileAnAgentWorksATapJoinsItsTurnAndHoldingSendsOnceItIsDone() {
+    fun whileAnAgentWorksExplicitSteerAndQueueChooseHowTheNextMessageSends() {
         val steers = mutableListOf<Boolean>()
         val recording =
             object : AgentRepository by repository {
@@ -632,23 +654,23 @@ class ScreensTest : ScreenTest() {
         val model = ChatViewModel(recording, "renoa")
         show { ChatScreen(model, onBack = {}, onOpenProfile = {}) }
         compose.waitForIdle()
-        compose.onNodeWithText(STEER_HINT).assertDoesNotExist()
+        compose.onNodeWithText("Steer").assertIsDisplayed()
+        compose.onNodeWithText("Queue").assertIsDisplayed()
+        compose.onNodeWithText("Joins this turn").assertIsDisplayed()
 
         compose.runOnUiThread { model.onDraft("Make it two posts") }
         compose.waitForIdle()
-        compose.onNodeWithText(STEER_HINT).assertIsDisplayed()
-        val holdSays = androidx.compose.ui.semantics.SemanticsActions.OnLongClick
-        compose.onNodeWithContentDescription("Send").assert(SemanticsMatcher("TalkBack names the hold") { it.config.getOrNull(holdSays)?.label == SEND_WHEN_DONE })
         snapshot("chat-steer")
         compose.onNodeWithContentDescription("Send").performClick()
         compose.waitForIdle()
 
         compose.runOnUiThread { model.onDraft("And one about phones") }
         compose.waitForIdle()
-        compose.onNodeWithContentDescription("Send").performTouchInput { longClick() }
+        compose.onNodeWithText("Queue").performClick()
         compose.waitForIdle()
-        snapshot("chat-send-when-done")
-        compose.onNodeWithText(SEND_WHEN_DONE).performClick()
+        compose.onNodeWithText("Waits for the next turn").assertIsDisplayed()
+        snapshot("chat-queue")
+        compose.onNodeWithContentDescription("Send").performClick()
         compose.waitForIdle()
         assertEquals(listOf(true, false), steers)
     }
@@ -1044,6 +1066,7 @@ class ScreensTest : ScreenTest() {
         compose.onNode(hasText("GitHub") and isToggleable()).performScrollTo().assertIsOn().performClick()
         compose.waitForIdle()
         compose.onNode(hasText("GitHub") and isToggleable()).assertIsOff()
+        compose.onNodeWithText("Heartbeat").performScrollTo().assertIsDisplayed()
         snapshot("edit-tifa-apps")
     }
 
@@ -1211,6 +1234,10 @@ class ScreensTest : ScreenTest() {
         snapshot("chat-visuals-paper")
 
         compose.onNodeWithText("Rebalance now").performClick()
+        compose.waitForIdle()
+        assertTrue(sentActions.isEmpty(), "an action pill previews before sending")
+        compose.onNodeWithText("Rebalance my portfolio").assertIsDisplayed()
+        compose.onNodeWithText("Send").performClick()
         compose.waitForIdle()
         assertEquals(listOf("Rebalance my portfolio"), sentActions)
 

@@ -107,6 +107,98 @@ class ChatViewModelTest {
         assertEquals(listOf(true, false), repo.sent)
     }
 
+    @Test
+    fun theExplicitSteerOrQueueChoiceChangesTheNextSendAndDefaultsBackToSteer() = runTest {
+        val (vm, repo) = model()
+        runCurrent()
+        vm.onDraft("first")
+        vm.send()
+        runCurrent()
+        assertTrue(vm.state.value.working)
+        assertTrue(vm.state.value.canChooseSendMode)
+        assertEquals(SendMode.Steer, vm.state.value.sendMode)
+        assertTrue(vm.state.value.sendSteers)
+
+        vm.chooseSendMode(SendMode.Queue)
+        runCurrent()
+        assertFalse(vm.state.value.steers)
+        assertFalse(vm.state.value.sendSteers)
+        vm.onDraft("second")
+        vm.send(steer = vm.state.value.sendSteers)
+        runCurrent()
+        assertEquals(listOf(true, false), repo.sent)
+        assertEquals(SendMode.Steer, vm.state.value.sendMode, "the next run starts on the intuitive default")
+    }
+
+    @Test
+    fun theChoiceAppearsOnlyWhileWordsWouldJoinARunningTurn() {
+        val state = ChatUiState(agent = working, draft = "hi")
+        assertTrue(state.canChooseSendMode)
+        assertFalse(state.copy(sendMode = SendMode.Queue).steers)
+        assertFalse(state.copy(sendMode = SendMode.Queue).sendSteers)
+        assertTrue(ChatUiState(agent = working).canChooseSendMode, "still shown while it works before typing")
+        val askingAgent = working.copy(glance = live.renoa.app.agents.Glance(ask = live.renoa.app.agents.Ask("Which one?", emptyList())))
+        val asking = state.copy(agent = askingAgent)
+        assertFalse(asking.copy(sendMode = SendMode.Steer).canChooseSendMode, "words alone answer the question")
+        assertTrue(asking.copy(files = listOf(OutgoingFile("a.jpg", "image/jpeg", ByteArray(1)))).canChooseSendMode)
+    }
+
+    @Test
+    fun choosingAModelAndReasoningSendsTheExactNodeCommandsAndKeepsTheChoice() = runTest {
+        val sent = mutableListOf<Pair<String, Boolean>>()
+        val inner = FakeAgentRepository(backgroundScope, FakeWorld.demo(), wordDelayMs = 100, script = oneTwoThree)
+        val repo =
+            object : AgentRepository by inner {
+                override suspend fun send(agentId: String, text: String, files: List<OutgoingFile>, steer: Boolean) {
+                    sent += text to steer
+                }
+            }
+        val vm = ChatViewModel(repo, "nagisa").also { vm -> backgroundScope.launch { vm.state.collect {} } }
+        runCurrent()
+        val option = live.renoa.app.agents.ModelOption("xai", "grok-4.7", "Grok 4.7", listOf("low", "high"), defaultReasoning = "high")
+        vm.chooseModel(option)
+        runCurrent()
+        assertEquals(listOf("/model xai/grok-4.7 low" to true), sent, "a reasoning level the new model supports is kept")
+        assertEquals("xai/grok-4.7", vm.state.value.activeModel?.selectionId)
+        assertEquals("low", vm.state.value.activeModel?.reasoning)
+
+        vm.chooseReasoning("high")
+        runCurrent()
+        assertEquals("/reasoning high", sent.last().first)
+        assertEquals("high", vm.state.value.activeModel?.reasoning)
+
+        vm.chooseReasoning("high")
+        runCurrent()
+        assertEquals(2, sent.size, "choosing the same effort again sends nothing")
+    }
+
+    @Test
+    fun aRefusedModelChangeKeepsThePreviousChoiceAndSaysSo() = runTest {
+        val inner = FakeAgentRepository(backgroundScope, FakeWorld.demo())
+        val repo =
+            object : AgentRepository by inner {
+                override suspend fun send(agentId: String, text: String, files: List<OutgoingFile>, steer: Boolean) = throw RepositoryException(Problem.Invalid, "refused")
+            }
+        val vm = ChatViewModel(repo, "nagisa").also { vm -> backgroundScope.launch { vm.state.collect {} } }
+        runCurrent()
+        val before = vm.state.value.activeModel
+        vm.chooseModel(live.renoa.app.agents.ModelOption("xai", "grok-4.7", "Grok 4.7", listOf("high"), "high"))
+        runCurrent()
+        assertEquals(before, vm.state.value.activeModel)
+        assertNotNull(vm.state.value.notice)
+        assertFalse(vm.state.value.modelUpdating)
+    }
+
+    @Test
+    fun stagingAVisualActionFillsTheComposerWithoutSending() = runTest {
+        val (vm, repo) = model()
+        runCurrent()
+        vm.composeAction("  Rebalance my portfolio  ")
+        runCurrent()
+        assertEquals("Rebalance my portfolio", vm.state.value.draft)
+        assertTrue(repo.sent.isEmpty())
+    }
+
     // --- sending ---
 
     @Test

@@ -232,7 +232,7 @@ private fun NotificationsSection(onNotificationsChanged: () -> Unit) {
         }
     CardSection(
         title = "Notifications",
-        footer = "Hear when an agent answers you, needs you, or gets stuck. Notification previews follow your Android settings.",
+        footer = "Hear when an agent answers you, needs you, or a run fails. Notification previews follow your Android settings.",
     ) {
         row {
             ValueRow(

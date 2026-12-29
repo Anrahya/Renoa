@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 
 class VisualSpecTest {
     @Test
-    fun parsesAllTenDesktopVisualKinds() {
+    fun parsesAllTwelveDesktopVisualKinds() {
         val metrics =
             parseVisualJson(
                 """
@@ -156,6 +156,54 @@ class VisualSpecTest {
         val controlsSpec = assertIs<VisualSpec.Controls>(assertNotNull(controls).spec)
         assertEquals(2, controlsSpec.actions.size)
         assertTrue(controlsSpec.actions[0].primary)
+
+        val table =
+            parseVisualJson(
+                """
+                {
+                  "kind": "table",
+                  "title": "Holdings",
+                  "columns": ["Asset", "Weight"],
+                  "rows": [["Equity", "70%"], ["Debt", "30%"]]
+                }
+                """,
+            )
+        val tableSpec = assertIs<VisualSpec.Table>(assertNotNull(table).spec)
+        assertEquals(listOf("Asset", "Weight"), tableSpec.columns)
+        assertEquals(2, tableSpec.rows.size)
+
+        val checklist =
+            parseVisualJson(
+                """
+                {
+                  "kind": "checklist",
+                  "title": "Weekly review",
+                  "items": [
+                    { "label": "Check balances", "checked": true, "meta": "Monday" },
+                    { "label": "Rebalance", "checked": false }
+                  ]
+                }
+                """,
+            )
+        val checklistSpec = assertIs<VisualSpec.Checklist>(assertNotNull(checklist).spec)
+        assertEquals(2, checklistSpec.items.size)
+        assertTrue(checklistSpec.items[0].checked)
+        assertEquals("Monday", checklistSpec.items[0].meta)
+        assertFalse(checklistSpec.items[1].checked)
+    }
+
+    @Test
+    fun tableAndChecklistHandleEmptyRowsAndMissingPiecesCleanly() {
+        val emptyTable = assertNotNull(parseVisualJson("""{ "kind": "table", "columns": ["Asset", "Weight"], "rows": [] }"""))
+        assertTrue(assertIs<VisualSpec.Table>(emptyTable.spec).rows.isEmpty())
+        assertNull(parseVisualJson("""{ "kind": "table", "rows": [["Equity"]] }"""), "missing columns")
+        assertNull(parseVisualJson("""{ "kind": "table", "columns": [], "rows": [] }"""), "no columns to align to")
+        assertNull(parseVisualJson("""{ "kind": "table", "columns": ["A", "B"], "rows": [["only one"]] }"""), "a row missing a column")
+        assertNull(parseVisualJson("""{ "kind": "table", "columns": ["A", "B"], "rows": [["one", "two", "three"]] }"""), "a row with too many cells")
+        assertNull(parseVisualJson("""{ "kind": "checklist", "items": [] }"""), "a checklist with nothing to check")
+        assertNull(parseVisualJson("""{ "kind": "checklist", "items": [{ "label": "  " }] }"""), "a blank checklist item")
+        val defaults = assertIs<VisualSpec.Checklist>(assertNotNull(parseVisualJson("""{ "kind": "checklist", "items": [{ "label": "One" }] }""")).spec)
+        assertFalse(defaults.items.single().checked, "an item without checked is unchecked")
     }
 
     @Test

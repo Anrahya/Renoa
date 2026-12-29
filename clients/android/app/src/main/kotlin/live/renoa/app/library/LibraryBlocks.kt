@@ -1,9 +1,7 @@
 package live.renoa.app.library
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,8 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -25,7 +21,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -42,6 +37,7 @@ import live.renoa.app.chat.Reply
 import live.renoa.app.visuals.BarChartView
 import live.renoa.app.visuals.CandleDatum
 import live.renoa.app.visuals.CandlestickChartView
+import live.renoa.app.visuals.ChecklistCheckbox
 import live.renoa.app.visuals.LabeledDatum
 import live.renoa.app.visuals.MetricItem
 import live.renoa.app.visuals.MetricsGridView
@@ -49,6 +45,7 @@ import live.renoa.app.visuals.PieChartView
 import live.renoa.app.visuals.SeriesChartView
 import live.renoa.app.visuals.SeriesSpec
 import live.renoa.app.visuals.VisualSpec
+import live.renoa.app.visuals.VisualTableView
 import live.renoa.app.visuals.VisualTone
 import live.renoa.app.visuals.visualCobalt
 import live.renoa.app.visuals.visualOchre
@@ -219,7 +216,6 @@ private fun ChecklistRow(
     onToggle: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    val boxShape = RoundedRectangle(6.dp)
     Row(
         Modifier
             .fillMaxWidth()
@@ -229,16 +225,7 @@ private fun ChecklistRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(
-            Modifier
-                .size(20.dp)
-                .clip(boxShape)
-                .background(if (item.checked) visualSage() else Color.Transparent)
-                .border(1.5.dp, if (item.checked) visualSage() else Palette.tertiary, boxShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (item.checked) Symbol("checkmark", size = 12.dp, tint = Color.White)
-        }
+        ChecklistCheckbox(item.checked)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 item.label,
@@ -352,36 +339,7 @@ private fun MetricsBlockView(block: LibraryBlock.Metrics) {
 private fun TableBlockView(block: LibraryBlock.Table) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         block.title?.takeIf { it.isNotBlank() }?.let { SectionHeading(it) }
-        val scroll = rememberScrollState()
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .tonalSurface(RoundedRectangle(14.dp), fill = Palette.surface, border = Palette.border)
-                .horizontalScroll(scroll),
-        ) {
-            if (block.columns.isNotEmpty()) {
-                Row(
-                    Modifier.background(Palette.bubbleAgent).padding(horizontal = 12.dp, vertical = 9.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    for (col in block.columns) {
-                        Text(col, Modifier.widthIn(min = 84.dp), style = Type.caption.semibold, color = Palette.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                Hairline()
-            }
-            block.rows.forEachIndexed { idx, row ->
-                if (idx > 0) Hairline()
-                Row(
-                    Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    for (cell in row) {
-                        Text(cell, Modifier.widthIn(min = 84.dp), style = Type.footnote, color = Palette.textSoft)
-                    }
-                }
-            }
-        }
+        VisualTableView(block.columns, block.rows)
     }
 }
 
