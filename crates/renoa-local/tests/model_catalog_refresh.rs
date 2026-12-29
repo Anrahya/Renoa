@@ -9,7 +9,7 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 const ALPHA_PRESET: &str = "renoa.coding.alpha.v3";
-const ARCEE_PRESET: &str = "renoa.personal.arcee.v6";
+const ARCEE_PRESET: &str = "renoa.personal.arcee.v7";
 
 async fn provision_agent(host: &LocalHost, preset: &str, name: &str) -> renoa_kernel::AgentId {
     host.create_agent(
