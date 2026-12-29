@@ -8,7 +8,7 @@ export type AgentState = "needs-you" | "failed" | "running" | "idle";
 export const agentStates: AgentState[] = ["needs-you", "failed", "running", "idle"];
 export const stateRank: Record<AgentState, number> = { "needs-you": 0, failed: 1, running: 2, idle: 3 };
 export const stateLabel: Record<AgentState, string> = {
-  "needs-you": "Needs you", failed: "Failed", running: "Unfinished", idle: "No unfinished work",
+  "needs-you": "Needs you", failed: "Failed", running: "Working", idle: "Quiet",
 };
 export const emptyCounts = (): Record<AgentState, number> => ({ "needs-you": 0, failed: 0, running: 0, idle: 0 });
 

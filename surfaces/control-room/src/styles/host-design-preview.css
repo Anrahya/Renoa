@@ -1,4 +1,4 @@
-.host-desk { width: 100%; max-width: 1400px; margin-inline: auto; padding: 32px; --desk-success: #91c8b5; --desk-warning: #d7be83; --desk-schedule: #94b8e6; }
+.host-desk { width: 100%; max-width: 1400px; margin-inline: auto; padding: 32px; --desk-success: var(--state-running); --desk-warning: var(--state-needs-you); --desk-schedule: var(--state-idle); }
 .desk-heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-bottom: 30px; }
 .desk-heading h1 { font-size: 28px; font-weight: 600; letter-spacing: -.035em; }
 .desk-heading p { font-size: 15px; color: var(--muted-foreground); margin-top: 7px; max-width: 65ch; }

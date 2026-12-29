@@ -3,6 +3,7 @@ import { useState } from "react";
 import type { Agent, HostSnapshot } from "./host-contract";
 import { agentActivity, agentHref, displayName, isEarlier } from "./host-presentation";
 import { AgentAvatar } from "./host-avatar";
+import { AgentPresence } from "./host-presence";
 import { findAgents } from "./host-system-model";
 
 export function AgentRoster({ host }: { host: HostSnapshot }) {
@@ -24,6 +25,6 @@ export function AgentEntry({ host, agent, earlier = false }: { host: HostSnapsho
     <span className="host-agent-name"><span className="host-roster-identity"><AgentAvatar agentId={agent.id} name={agent.name} />{displayName(agent.name)}</span><ArrowRight size={22} aria-hidden="true" /></span>
     {earlier && <code>{agent.id.slice(0, 8)}</code>}
     <span className="host-agent-meta">{sessions} {sessions === 1 ? "session" : "sessions"} · {connections} connections</span>
-    <span className={`host-activity host-activity-${activity.tone}`}>{activity.label}</span>
+    <span className={`host-activity host-activity-${activity.tone}`}><AgentPresence host={host} agent={agent} showLabel /></span>
   </a>;
 }

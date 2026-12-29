@@ -35,6 +35,6 @@ export type ConfigurationEditor = ReturnType<typeof usePreviewConfiguration>;
 
 export function useSavedPreviewConfiguration() {
   const context = useContext(PreviewConfigurations);
-  if (!context) throw new Error("Agent configuration preview needs its Host provider");
-  return (agentId: string, name: string) => context.entries[agentId]?.saved ?? initialConfiguration(name);
+  return (agentId: string, name: string) =>
+    context?.entries[agentId]?.saved ?? initialConfiguration(name);
 }

@@ -1,0 +1,54 @@
+import { useMemo } from "react";
+import type { TaskEvent } from "@renoa/rcp-client/browser";
+import { CheckCircle, CircleNotch, WarningCircle } from "@phosphor-icons/react";
+import { HostMarkdown } from "./host-markdown";
+import type { LiveTaskState } from "./live-activity";
+import { executionTimeline, jsonBlock, toolDisplayLabel } from "./task-transcript-model";
+
+export function TaskTranscript({ events, live }: {
+  readonly events: readonly TaskEvent[];
+  readonly live: LiveTaskState | undefined;
+}) {
+  const entries = useMemo(() => executionTimeline(events), [events]);
+  const draft = live?.draft ?? "";
+  const activity = live?.activity ?? null;
+  if (entries.length === 0 && draft === "" && activity === null) {
+    return <div className="task-transcript task-transcript-empty"><p>No durable events yet. Send a message to begin.</p></div>;
+  }
+  return <div className="task-transcript" aria-label="Conversation transcript">
+    {entries.map((entry) => {
+      if (entry.kind === "user") return <article key={entry.id} className="transcript-entry transcript-user">
+        <span className="transcript-role">You</span>
+        <p>{entry.text}</p>
+      </article>;
+      if (entry.kind === "assistant") return <article key={entry.id} className="transcript-entry transcript-assistant">
+        <span className="transcript-role">Agent</span>
+        <HostMarkdown text={entry.text} />
+      </article>;
+      if (entry.kind === "status") return <p key={entry.id} className={`transcript-status transcript-status-${entry.tone}`}>
+        {entry.tone === "success" ? <CheckCircle size={15} aria-hidden="true" /> : entry.tone === "danger" ? <WarningCircle size={15} aria-hidden="true" /> : <CircleNotch size={15} aria-hidden="true" />}
+        <strong>{entry.label}</strong><span>{entry.detail}</span>
+      </p>;
+      return <details key={entry.id} className={`transcript-step ${entry.isError ? "transcript-step-error" : ""}`}>
+        <summary>
+          {entry.finished ? (entry.isError ? <WarningCircle size={14} aria-hidden="true" /> : <CheckCircle size={14} aria-hidden="true" />) : <CircleNotch size={14} aria-hidden="true" />}
+          <span>{toolDisplayLabel(entry.name, entry.activity ?? undefined)}</span>
+          <small>{entry.finished ? (entry.isError ? "Failed" : "Finished") : "Working"}</small>
+        </summary>
+        <div className="transcript-step-body">
+          <span className="transcript-step-label">Arguments</span>
+          <pre>{jsonBlock(entry.arguments)}</pre>
+          {entry.output !== null && <>
+            <span className="transcript-step-label">Output</span>
+            <pre>{entry.output}</pre>
+          </>}
+        </div>
+      </details>;
+    })}
+    {(activity !== null || draft !== "") && <article className="transcript-entry transcript-assistant transcript-live">
+      <span className="transcript-role">Agent · live</span>
+      {activity !== null && <p className="transcript-live-activity" role="status"><CircleNotch size={14} aria-hidden="true" />{activity}</p>}
+      {draft !== "" && <HostMarkdown text={draft} />}
+    </article>}
+  </div>;
+}

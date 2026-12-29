@@ -66,7 +66,7 @@ export function HostAgentProfile({ host, agent, section, controls, execution }: 
               for work that broke, and is reported as Failed. */}
           {attention && <Badge className="border-[var(--gold-line)] bg-[var(--state-needs-you-wash)] text-[var(--state-needs-you)]">Needs you</Badge>}
           {failed && <Badge variant="destructive">Failed</Badge>}
-          {!designPreview && data.activity.tone === "pending" && <Badge variant="secondary">Unfinished work</Badge>}
+          {!designPreview && data.activity.tone === "pending" && <Badge variant="secondary">Working</Badge>}
         </div>
       </div>
       <Button variant="outline" className="col-span-2 w-fit sm:col-span-1" onClick={() => navigate("configure")}><SlidersHorizontal data-icon="inline-start" />Customize</Button>

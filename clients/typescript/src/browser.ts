@@ -8,6 +8,7 @@ export type {
   RcpAuthentication,
   RcpSurfaceClientCoreOptions as RcpSurfaceClientOptions,
   RcpSurfaceState,
+  SubmitTextOptions,
 } from "./contract.js";
 export type {
   CommandEnvelope,
@@ -22,5 +23,6 @@ export type {
   TaskEventKind,
   TaskStatus,
   TaskSummary,
+  TextAttachment,
   TextCommandInput,
 } from "./protocol.js";

@@ -68,7 +68,13 @@ export class ControlRoomStore implements RcpSurfaceState {
       request<OutboxRow[]>(transaction.objectStore(OUTBOX).getAll()),
       transactionDone(transaction),
     ]);
-    return rows.map(({ commandId, taskId, text }) => ({ commandId, taskId, text }));
+    return rows.map(({ commandId, taskId, text, steer, attachments }) => ({
+      commandId,
+      taskId,
+      text,
+      ...(steer === true ? { steer: true } : {}),
+      ...(attachments === undefined ? {} : { attachments }),
+    }));
   }
 
   async removeCommand(commandId: string): Promise<void> {

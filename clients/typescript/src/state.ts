@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type { PendingTextCommand, RcpSurfaceState } from "./contract.js";
+import { uuid, type TextAttachment } from "./protocol.js";
 
 export class SurfaceState implements RcpSurfaceState {
   readonly #database: DatabaseSync;
@@ -22,6 +23,12 @@ export class SurfaceState implements RcpSurfaceState {
         text TEXT NOT NULL
       ) STRICT;
     `);
+    const columns = this.#database
+      .prepare("PRAGMA table_info(command_outbox)")
+      .all() as Array<{ readonly name: string }>;
+    if (!columns.some((column) => column.name === "options")) {
+      this.#database.exec("ALTER TABLE command_outbox ADD COLUMN options TEXT");
+    }
   }
 
   cursor(taskId: string): number | null {
@@ -48,15 +55,18 @@ export class SurfaceState implements RcpSurfaceState {
   }
 
   enqueueCommand(command: PendingTextCommand): void {
+    const options = storedOptions(command);
     this.#database
-      .prepare("INSERT INTO command_outbox (command_id, task_id, text) VALUES (?, ?, ?)")
-      .run(command.commandId, command.taskId, command.text);
+      .prepare(
+        "INSERT INTO command_outbox (command_id, task_id, text, options) VALUES (?, ?, ?, ?)",
+      )
+      .run(command.commandId, command.taskId, command.text, options);
   }
 
   pendingCommands(): readonly PendingTextCommand[] {
     const rows = this.#database
       .prepare(`
-        SELECT command_id, task_id, text
+        SELECT command_id, task_id, text, options
         FROM command_outbox
         ORDER BY ordinal
       `)
@@ -64,12 +74,18 @@ export class SurfaceState implements RcpSurfaceState {
       readonly command_id: string;
       readonly task_id: string;
       readonly text: string;
+      readonly options: string | null;
     }>;
-    return rows.map((row) => ({
-      commandId: row.command_id,
-      taskId: row.task_id,
-      text: row.text,
-    }));
+    return rows.map((row) => {
+      const { steer, attachments } = readOptions(row.options);
+      return {
+        commandId: row.command_id,
+        taskId: row.task_id,
+        text: row.text,
+        ...(steer ? { steer: true } : {}),
+        ...(attachments === undefined ? {} : { attachments }),
+      };
+    });
   }
 
   removeCommand(commandId: string): void {
@@ -82,4 +98,64 @@ export class SurfaceState implements RcpSurfaceState {
       this.#closed = true;
     }
   }
+}
+
+function storedOptions(command: PendingTextCommand): string | null {
+  const options: { steer?: true; attachments?: readonly TextAttachment[] } = {};
+  if (command.steer === true) {
+    options.steer = true;
+  }
+  if (command.attachments !== undefined && command.attachments.length > 0) {
+    options.attachments = command.attachments;
+  }
+  return options.steer === undefined && options.attachments === undefined
+    ? null
+    : JSON.stringify(options);
+}
+
+function readOptions(raw: string | null): {
+  readonly steer: boolean | undefined;
+  readonly attachments: readonly TextAttachment[] | undefined;
+} {
+  if (raw === null) {
+    return { steer: undefined, attachments: undefined };
+  }
+  const value: unknown = JSON.parse(raw);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("stored command options are invalid");
+  }
+  const record = value as Record<string, unknown>;
+  const steer = record.steer === undefined ? undefined : record.steer === true;
+  if (record.steer !== undefined && typeof record.steer !== "boolean") {
+    throw new Error("stored command steer option is invalid");
+  }
+  const attachments =
+    record.attachments === undefined
+      ? undefined
+      : parseStoredAttachments(record.attachments);
+  return { steer, attachments };
+}
+
+function parseStoredAttachments(value: unknown): readonly TextAttachment[] {
+  if (!Array.isArray(value)) {
+    throw new Error("stored command attachments are invalid");
+  }
+  return value.map((item) => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error("stored command attachment is invalid");
+    }
+    const attachment = item as Record<string, unknown>;
+    return {
+      uploadId: uuid(attachment.uploadId, "attachment uploadId"),
+      name: stringValue(attachment.name, "attachment name"),
+      mimeType: stringValue(attachment.mimeType, "attachment mimeType"),
+    };
+  });
+}
+
+function stringValue(value: unknown, name: string): string {
+  if (typeof value !== "string" || value === "") {
+    throw new Error(`${name} must be a non-empty string`);
+  }
+  return value;
 }

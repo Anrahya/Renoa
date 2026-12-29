@@ -4,16 +4,30 @@ import {
   type LiveActivity,
   type RcpErrorCode,
   type TaskEvent,
+  type TextAttachment,
 } from "./protocol.js";
 
 // The client's public contract: what a host supplies and what it receives.
 
 type Awaitable<T> = T | Promise<T>;
 
+export interface SubmitTextOptions {
+  /** Steer the turn already running instead of queueing behind it. */
+  readonly steer?: boolean;
+  /** Files already uploaded to the Host for this text. */
+  readonly attachments?: readonly TextAttachment[];
+  /** Stable command identity a durable surface reuses when retrying an unacknowledged submission. */
+  readonly commandId?: string;
+}
+
 export interface PendingTextCommand {
   readonly commandId: string;
   readonly taskId: string;
   readonly text: string;
+  /** Omitted when the command queues behind a running turn. */
+  readonly steer?: boolean;
+  /** Omitted when the command carries no attachments. */
+  readonly attachments?: readonly TextAttachment[];
 }
 
 export interface RcpSurfaceState {
