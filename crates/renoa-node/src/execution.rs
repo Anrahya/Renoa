@@ -180,7 +180,7 @@ impl NodeRuntime {
                 self.finish_unstarted(
                     command_id,
                     vec![
-                        ExecutionEventKind::AssistantMessage { text },
+                        ExecutionEventKind::AssistantMessage { text, note: false },
                         ExecutionEventKind::ExecutionTerminated {
                             terminal: ExecutionTerminal::Completed,
                         },

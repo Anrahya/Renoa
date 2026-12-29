@@ -408,6 +408,7 @@ async fn scripted_node(mut node: Socket, executions: Arc<Mutex<usize>>, tools: b
                 ExecutionEventKind::TurnStarted,
                 ExecutionEventKind::AssistantMessage {
                     text: "Checking the plugins.".to_owned(),
+                    note: true,
                 },
                 ExecutionEventKind::ToolStarted {
                     call_id: "search".to_owned(),
@@ -431,6 +432,7 @@ async fn scripted_node(mut node: Socket, executions: Arc<Mutex<usize>>, tools: b
                     command.input.author(),
                     command.input.context().unwrap_or("nowhere")
                 ),
+                note: false,
             },
             ExecutionEventKind::ExecutionTerminated {
                 terminal: ExecutionTerminal::Completed,

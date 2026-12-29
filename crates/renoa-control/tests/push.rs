@@ -863,6 +863,7 @@ fn replying(text: &str) -> Vec<ExecutionEventKind> {
         ExecutionEventKind::TurnStarted,
         ExecutionEventKind::AssistantMessage {
             text: text.to_owned(),
+            note: false,
         },
         ExecutionEventKind::ExecutionTerminated {
             terminal: ExecutionTerminal::Completed,
@@ -1214,9 +1215,11 @@ async fn a_failed_run_wakes_the_phone_and_a_quiet_or_cancelled_run_does_not() {
             },
             ExecutionEventKind::AssistantMessage {
                 text: String::new(),
+                note: false,
             },
             ExecutionEventKind::AssistantMessage {
                 text: " \n\t".to_owned(),
+                note: false,
             },
             ExecutionEventKind::ExecutionTerminated {
                 terminal: ExecutionTerminal::Completed,
@@ -1331,6 +1334,7 @@ async fn a_burst_sends_one_wake_now_and_one_trailing_wake_after_the_gap() {
             ExecutionEventKind::TurnStarted,
             ExecutionEventKind::AssistantMessage {
                 text: "one".to_owned(),
+                note: false,
             },
         ],
     )
@@ -1341,6 +1345,7 @@ async fn a_burst_sends_one_wake_now_and_one_trailing_wake_after_the_gap() {
             &mut run,
             vec![ExecutionEventKind::AssistantMessage {
                 text: text.to_owned(),
+                note: false,
             }],
         )
         .await;
@@ -2253,6 +2258,7 @@ async fn without_a_service_account_tokens_register_and_nothing_is_sent() {
             ExecutionEventKind::ExecutionStarted,
             ExecutionEventKind::AssistantMessage {
                 text: "one".to_owned(),
+                note: false,
             },
         ],
     )
@@ -2262,6 +2268,7 @@ async fn without_a_service_account_tokens_register_and_nothing_is_sent() {
             &mut run,
             vec![ExecutionEventKind::AssistantMessage {
                 text: text.to_owned(),
+                note: false,
             }],
         )
         .await;

@@ -48,6 +48,7 @@ const PREVIEW_CHARS: usize = 200;
 pub(crate) enum Step {
     Working,
     Said(String),
+    ProgressNote(String),
     ToolStarted { call_id: String, name: String },
     ToolFinished { call_id: String, is_error: bool },
     Finished,
@@ -62,7 +63,12 @@ impl Step {
             }
             TaskEventKind::ExecutionEvent { command_id, event } => {
                 let step = match &event.kind {
-                    ExecutionEventKind::AssistantMessage { text } => Self::Said(text.clone()),
+                    ExecutionEventKind::AssistantMessage { text, note: true } => {
+                        Self::ProgressNote(text.clone())
+                    }
+                    ExecutionEventKind::AssistantMessage { text, note: false } => {
+                        Self::Said(text.clone())
+                    }
                     ExecutionEventKind::ToolStarted {
                         call_id,
                         name,
@@ -129,6 +135,7 @@ enum ToolState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Line {
     Said(String),
+    ProgressNote(String),
     Tool {
         call_id: String,
         name: String,
@@ -189,6 +196,12 @@ impl Command {
                 if let Some(earlier) = self.pending.replace(text) {
                     self.lines.push(Line::Said(earlier));
                 }
+            }
+            Step::ProgressNote(text) => {
+                if let Some(earlier) = self.pending.take() {
+                    self.lines.push(Line::Said(earlier));
+                }
+                self.lines.push(Line::ProgressNote(text));
             }
             Step::ToolStarted { call_id, name } => {
                 if let Some(text) = self.pending.take() {
@@ -271,14 +284,8 @@ impl Command {
 
 fn render_line(line: &Line) -> String {
     match line {
-        Line::Said(text) => {
-            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut preview: String = flat.chars().take(PREVIEW_CHARS).collect();
-            if flat.chars().count() > PREVIEW_CHARS {
-                preview.push('…');
-            }
-            format!("💭 {preview}")
-        }
+        Line::Said(text) => format!("💭 {}", preview(text, false)),
+        Line::ProgressNote(text) => format!("💭 {}", preview(text, true)),
         Line::Tool { name, state, .. } => {
             let mark = match state {
                 ToolState::Running => "…",
@@ -288,6 +295,34 @@ fn render_line(line: &Line) -> String {
             format!("🔧 `{name}` {mark}")
         }
     }
+}
+
+fn preview(text: &str, escape_markdown: bool) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut preview: String = flat.chars().take(PREVIEW_CHARS).collect();
+    if flat.chars().count() > PREVIEW_CHARS {
+        preview.push('…');
+    }
+    if escape_markdown {
+        escape_discord_markdown(&preview)
+    } else {
+        preview
+    }
+}
+
+/// Escapes Discord Markdown, link syntax and bare URLs so a progress note stays plain text.
+fn escape_discord_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\\' | '*' | '_' | '~' | '`' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.replace("://", ":\u{200B}//")
 }
 
 /// Shows progress until shutdown. Discord failures are logged and never stop

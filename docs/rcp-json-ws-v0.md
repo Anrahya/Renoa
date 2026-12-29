@@ -766,6 +766,20 @@ the same connection and in the node's order, unless it was dropped; a dropped
 frame never arrives later, so a client never waits for a missing one. A frame
 published just after a record may be delivered before it too.
 
+### Progress notes
+
+`assistant_message` carries an optional boolean `note`. A model response that
+calls tools may also write a short progress note; the node records it before
+the tool events as `{ "type": "assistant_message", "text": "Inspecting the
+config.", "note": true }`. The text is normalized to one plain-text sentence of
+at most 240 UTF-8 bytes, with Unicode format and control characters stripped and
+whitespace collapsed. A final reply omits `note`, keeping replies wire-identical
+to earlier versions; legacy JSON without `note` decodes as `false`, a reply. A
+progress note also publishes a bounded `activity` `live_activity` frame so the
+working status line updates before the next tool call. Surfaces render a note
+compactly as plain text, never as Markdown or a link, and a progress note never
+requests a push wake.
+
 ### Stop a command
 
 ```json

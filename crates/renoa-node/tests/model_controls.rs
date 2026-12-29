@@ -184,7 +184,7 @@ fn assistant_reply(events: &[ExecutionEventKind]) -> &str {
     events
         .iter()
         .find_map(|event| match event {
-            ExecutionEventKind::AssistantMessage { text } => Some(text.as_str()),
+            ExecutionEventKind::AssistantMessage { text, note: false } => Some(text.as_str()),
             _ => None,
         })
         .expect("expected an assistant reply")
@@ -321,7 +321,7 @@ async fn sonnet_medium_switches_provider_model_and_reasoning_and_persists_across
                 ExecutionEventKind::ExecutionStarted,
                 ExecutionEventKind::AssistantMessage {
                     text: "Model set to Claude Sonnet 5.6 (anthropic/claude-sonnet-5-6).\nReasoning: Medium."
-                        .to_owned(),
+                        .to_owned(), note: false
                 },
                 ExecutionEventKind::ExecutionTerminated {
                     terminal: ExecutionTerminal::Completed,

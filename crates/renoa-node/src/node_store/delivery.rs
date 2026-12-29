@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::{NodeStore, NodeStoreError, blocking, parse_uuid, schema::open_connection};
 
-/// How a finished command ended, with the last assistant text it recorded
-/// and how many of its tool calls returned an error.
+/// How a finished command ended, with its last final assistant reply
+/// (progress notes excluded) and how many of its tool calls returned an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommandOutcome {
     pub(crate) terminal: ExecutionTerminal,
@@ -91,7 +91,9 @@ impl NodeStore {
             for row in rows {
                 let event: ExecutionEvent = serde_json::from_str(&row?)?;
                 match event.kind {
-                    ExecutionEventKind::AssistantMessage { text } => answer = Some(text),
+                    ExecutionEventKind::AssistantMessage { text, note: false } => {
+                        answer = Some(text);
+                    }
                     ExecutionEventKind::ExecutionTerminated { terminal } => ended = Some(terminal),
                     ExecutionEventKind::ToolFinished { is_error: true, .. } => {
                         failed_tool_calls = failed_tool_calls.saturating_add(1);

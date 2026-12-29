@@ -57,7 +57,7 @@ async fn an_agent_messages_another_and_the_answer_returns_to_its_conversation() 
         assert!(sent.0.starts_with("Sent to Beta."), "{}", sent.0);
         assert!(
             execution_events(&events, asked)
-                .any(|kind| matches!(kind, ExecutionEventKind::AssistantMessage { text } if text == "Asked.")),
+                .any(|kind| matches!(kind, ExecutionEventKind::AssistantMessage { text, note: false } if text == "Asked.")),
             "{events:#?}"
         );
 
@@ -78,7 +78,7 @@ async fn an_agent_messages_another_and_the_answer_returns_to_its_conversation() 
         assert!(
             execution_events(&events, reply.command_id).any(|kind| matches!(
                 kind,
-                ExecutionEventKind::AssistantMessage { text }
+                ExecutionEventKind::AssistantMessage { text, note: false }
                     if text == "Thanks. Reply from the agent Beta to a message you sent."
             )),
             "{events:#?}"

@@ -84,6 +84,8 @@ class WakeUpTest {
 
     private fun reply(text: String): JsonObject = coordinator.assistantMessage(Uuid.random(), text)
 
+    private fun note(text: String): JsonObject = coordinator.assistantMessage(Uuid.random(), text, note = true)
+
     private fun failed(): JsonObject =
         buildJsonObject {
             put("type", "execution_event")
@@ -119,6 +121,20 @@ class WakeUpTest {
         assertTrue(wake.run())
         assertEquals(1, posted.size, "read once, shown once")
         assertEquals(1, coordinator.framesOfType("attach").size, "a chat that did not move is not attached")
+    }
+
+    @Test
+    fun aProgressNoteNeverPostsANotificationWhileAReplyStillDoes() = wakes {
+        val chat = coordinator.seedTask(arceesChat)
+        wake.run()
+        coordinator.append(chat, note("Checking the shelf before I pick one."))
+        assertTrue(wake.run())
+        assertTrue(posted.isEmpty(), "a progress note is not news")
+        assertTrue(cursors.cursor(chat) == 0L, "the note was read and its cursor advanced")
+
+        coordinator.append(chat, reply("Three posts found."))
+        assertTrue(wake.run())
+        assertEquals(listOf(Notice(chat, "Arcee", arcee.id, News.Replied("Three posts found.", 1))), posted)
     }
 
     @Test
@@ -335,6 +351,7 @@ class WakeUpTest {
                 execution(ExecutionEventKind.ToolStarted("call", "search", JsonNull)),
                 execution(ExecutionEventKind.ToolFinished("call", "found", isError = false)),
                 execution(ExecutionEventKind.AssistantMessage(" \n ")),
+                execution(ExecutionEventKind.AssistantMessage("Checking the shelf.", note = true)),
                 execution(ExecutionEventKind.ExecutionTerminated(ExecutionTerminal.Completed)),
                 execution(ExecutionEventKind.ExecutionTerminated(ExecutionTerminal.Cancelled("stopped by the owner"))),
             )

@@ -414,6 +414,7 @@ fn row(
             chats,
             palette,
         ),
+        Speaker::ProgressNote => trace::plain_note(index, &line.text, palette),
         Speaker::AgentExchange(exchange) => exchange::agent_exchange(
             index,
             &line,

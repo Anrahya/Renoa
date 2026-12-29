@@ -168,6 +168,7 @@ fn task_records_become_one_reply_to_the_discord_message_even_when_replayed() {
                 1,
                 ExecutionEventKind::AssistantMessage {
                     text: "Here is the summary.".to_owned(),
+                    note: false,
                 },
             ),
         ),
@@ -177,6 +178,18 @@ fn task_records_become_one_reply_to_the_discord_message_even_when_replayed() {
             execution(
                 command_id,
                 2,
+                ExecutionEventKind::AssistantMessage {
+                    text: "Still formatting the summary.".to_owned(),
+                    note: true,
+                },
+            ),
+        ),
+        record(
+            task_id,
+            4,
+            execution(
+                command_id,
+                3,
                 ExecutionEventKind::ExecutionTerminated {
                     terminal: ExecutionTerminal::Completed,
                 },
@@ -190,6 +203,7 @@ fn task_records_become_one_reply_to_the_discord_message_even_when_replayed() {
     assert_eq!(
         ready,
         vec![
+            Applied::Recorded,
             Applied::Recorded,
             Applied::Recorded,
             Applied::Recorded,
@@ -211,7 +225,7 @@ fn task_records_become_one_reply_to_the_discord_message_even_when_replayed() {
 
     assert_eq!(
         store.opened_tasks().expect("opened tasks"),
-        vec![(task_id, Some(3))]
+        vec![(task_id, Some(4))]
     );
     let reply = store.next_outbound().expect("outbound").expect("reply");
     assert_eq!(reply.body, "Here is the summary.");
@@ -223,6 +237,60 @@ fn task_records_become_one_reply_to_the_discord_message_even_when_replayed() {
         .expect("sent");
     assert!(store.next_outbound().expect("outbound").is_none());
     assert!(store.has_reply("303").expect("reply lookup"));
+}
+
+#[test]
+fn a_command_with_only_a_progress_note_has_no_answer_text() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let store = bound_store(&directory);
+    enqueue(&store, "101", "Check the shelf.");
+    let (task_id, command_id, _) = submit(&store);
+    let records = [
+        record(
+            task_id,
+            0,
+            TaskEventKind::CommandSubmitted {
+                command: command(command_id, "discord", "Check the shelf."),
+            },
+        ),
+        record(
+            task_id,
+            1,
+            execution(command_id, 0, ExecutionEventKind::ExecutionStarted),
+        ),
+        record(
+            task_id,
+            2,
+            execution(
+                command_id,
+                1,
+                ExecutionEventKind::AssistantMessage {
+                    text: "Checking the shelf.".to_owned(),
+                    note: true,
+                },
+            ),
+        ),
+        record(
+            task_id,
+            3,
+            execution(
+                command_id,
+                2,
+                ExecutionEventKind::ExecutionTerminated {
+                    terminal: ExecutionTerminal::Completed,
+                },
+            ),
+        ),
+    ];
+    for record in &records {
+        store.apply_event(record).expect("apply record");
+    }
+    let reply = store.next_outbound().expect("outbound").expect("reply");
+    assert_eq!(
+        reply.body, "(The agent returned an empty reply.)",
+        "a lone progress note is not a reply"
+    );
+    assert!(!reply.body.contains("Checking the shelf."));
 }
 
 #[test]

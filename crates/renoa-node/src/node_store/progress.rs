@@ -3,7 +3,8 @@
 //! The end-of-turn history projection repeats what was already recorded live,
 //! and a restarted node re-drives the same turn. Each event is therefore
 //! identified by what it reports: a tool start or finish by its call id, and an
-//! assistant message by its text as stored, after [`super::frame::fit`]. Occurrences are counted per identity, so a
+//! assistant message by its text and whether it is a progress note, as stored
+//! after [`super::frame::fit`]. Occurrences are counted per identity, so a
 //! message the turn repeats is recorded twice while a re-driven turn's repeat
 //! of what it already recorded is not.
 
@@ -22,7 +23,7 @@ use super::{
 enum EventKey {
     ToolStarted(String),
     ToolFinished(String),
-    Message(String),
+    Message { text: String, note: bool },
     Other(String),
 }
 
@@ -31,7 +32,7 @@ impl EventKey {
         Ok(match super::frame::fit(kind.clone())? {
             ExecutionEventKind::ToolStarted { call_id, .. } => Self::ToolStarted(call_id),
             ExecutionEventKind::ToolFinished { call_id, .. } => Self::ToolFinished(call_id),
-            ExecutionEventKind::AssistantMessage { text } => Self::Message(text),
+            ExecutionEventKind::AssistantMessage { text, note } => Self::Message { text, note },
             other => Self::Other(serde_json::to_string(&other)?),
         })
     }

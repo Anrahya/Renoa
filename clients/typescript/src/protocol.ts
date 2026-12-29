@@ -71,7 +71,12 @@ export type ExecutionTerminal =
 export type ExecutionEventKind =
   | { readonly type: "execution_started" }
   | { readonly type: "turn_started" }
-  | { readonly type: "assistant_message"; readonly text: string }
+  | {
+      readonly type: "assistant_message";
+      readonly text: string;
+      /** Present and true for a short mid-turn progress note written alongside tool calls. */
+      readonly note?: boolean;
+    }
   | {
       readonly type: "tool_started";
       readonly call_id: string;

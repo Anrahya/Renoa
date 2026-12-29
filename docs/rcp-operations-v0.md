@@ -652,7 +652,9 @@ returns `ExecutionEventsAccepted` with the highest durable execution sequence.
 A lost response is recovered by resending an overlapping batch.
 
 The current durable event kinds are `ExecutionStarted`, `TurnStarted`,
-`AssistantMessage`, `ToolStarted`, `ToolFinished`, and `ExecutionTerminated`.
+`AssistantMessage` (with optional `note: true` for a progress note written
+alongside tool calls; absent for a final reply), `ToolStarted`, `ToolFinished`,
+and `ExecutionTerminated`.
 They are the intersection proven by Renoa's Rust engine and Pi. Token deltas,
 provider metadata, usage, reasoning blocks, and native harness messages are not
 durable RCP records. Visible text deltas are relayed only as ephemeral

@@ -40,6 +40,21 @@ describe("task projection", () => {
     ).toBe("ready");
   });
 
+  test("surfaces the latest progress note in the working status detail", () => {
+    expect(
+      projectTask(TASK, [
+        command(0),
+        execution(1, { type: "assistant_message", text: "Checking the config.", note: true }),
+      ], true),
+    ).toMatchObject({ state: "working", detail: "Checking the config." });
+    expect(
+      projectTask(TASK, [
+        command(0),
+        execution(1, { type: "assistant_message", text: "Done." }),
+      ], true),
+    ).toMatchObject({ state: "working", detail: "Response received" });
+  });
+
   test("uses a readable title without inventing task metadata", () => {
     expect(taskTitle("workspace:/home/anrahya/Code/personal/Renoa")).toBe("Renoa");
     expect(taskTitle("project:github-review-agent")).toBe("GitHub Review Agent");

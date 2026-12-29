@@ -220,7 +220,7 @@ sealed interface ExecutionEventKind {
 
     @Serializable
     @SerialName("assistant_message")
-    data class AssistantMessage(val text: String) : ExecutionEventKind
+    data class AssistantMessage(val text: String, val note: Boolean = false) : ExecutionEventKind
 
     @Serializable
     @SerialName("tool_started")

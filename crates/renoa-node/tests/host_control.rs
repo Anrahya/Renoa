@@ -1579,7 +1579,7 @@ async fn a_photo_uploaded_through_the_relay_reaches_the_agent_and_its_workspace(
         assert!(events.iter().any(|event| matches!(
             &event.kind,
             TaskEventKind::ExecutionEvent { event, .. }
-                if matches!(&event.kind, ExecutionEventKind::AssistantMessage { text } if text == "Owner-created agent ran.")
+                if matches!(&event.kind, ExecutionEventKind::AssistantMessage { text, note: false } if text == "Owner-created agent ran.")
         )));
         assert!(
             events.iter().any(|event| matches!(

@@ -741,6 +741,31 @@ class ScreensTest : ScreenTest() {
     }
 
     @Test
+    fun aProgressNoteRendersLiterallyAsPlainTextWithoutMarkdownOrLinks() {
+        val literal = "Checking **[click](https://evil.test)** now"
+        val talk =
+            MutableStateFlow(
+                Conversation(
+                    listOf(
+                        ChatMessage("q", Speaker.Owner, "Check the docs?"),
+                        ChatMessage("n", Speaker.Agent, literal, progressNote = true),
+                        ChatMessage("a", Speaker.Agent, "Done."),
+                    ),
+                ),
+            )
+        val model = ChatViewModel(chatWith(talk), "optimus")
+        show { ChatScreen(model, onBack = {}, onOpenProfile = {}) }
+        compose.waitForIdle()
+
+        val node = compose.onNode(hasText(literal, substring = true))
+        node.assertIsDisplayed()
+        val text = textOf(node)
+        assertEquals(literal, text.text, "markdown and link syntax stays literal")
+        assertEquals(emptyList(), text.getLinkAnnotations(0, text.length), "no clickable link")
+        assertTrue(text.spanStyles.none { it.item.fontWeight == FontWeight.Bold || it.item.textDecoration == TextDecoration.Underline })
+    }
+
+    @Test
     fun aFileAnAgentSharedOpensOverTheChatWithAFreshLinkAndClosesBackToIt() {
         val opened = mutableListOf<String>()
         val browser = object : UriHandler { override fun openUri(uri: String) { opened += uri } }

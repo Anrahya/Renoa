@@ -105,6 +105,40 @@ pub(super) fn live_progress(
         )
 }
 
+/// A progress note renders as literal plain text: never Markdown, never links.
+pub(super) fn plain_note(index: usize, text: &str, palette: Palette) -> AnyElement {
+    div()
+        .id(("note", index))
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .text_size(u(14.))
+        .line_height(u(21.))
+        .text_color(palette.text_soft)
+        .child(SharedString::from(text.to_owned()))
+        .into_any_element()
+}
+
+/// The live progress line chooses one label, never repeating a plain progress
+/// note sentence already rendered above it.
+pub(super) fn working_progress_label<'a>(
+    doing: Option<&'a str>,
+    latest_note: Option<&'a str>,
+    running_tool: Option<&'a str>,
+    note_shown: bool,
+) -> Option<&'a str> {
+    doing
+        .filter(|label| {
+            !(note_shown
+                && latest_note.is_some_and(|note| {
+                    note == *label
+                        || renoa_protocol::progress_note_activity(note).as_deref() == Some(*label)
+                }))
+        })
+        .or(running_tool)
+        .or(if note_shown { None } else { latest_note })
+}
+
 /// Minimal editorial timeline divider for Host-scheduled routines and internal
 /// follow-ups: a quiet centered hairline with no heavy card or noisy icon,
 /// revealing only a concise whisper preview if tapped.
@@ -269,7 +303,7 @@ fn compact_preview(raw: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::compact_preview;
+    use super::{compact_preview, working_progress_label};
 
     #[test]
     fn compact_preview_collapses_whitespace_and_truncates_long_prompts() {
@@ -281,5 +315,42 @@ mod tests {
         let preview = compact_preview(&long, 20);
         assert_eq!(preview.chars().count(), 21);
         assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn working_progress_label_never_repeats_the_note_shown_above() {
+        assert_eq!(
+            working_progress_label(Some("Checking files"), Some("Checking files"), None, true),
+            None
+        );
+        assert_eq!(
+            working_progress_label(
+                Some("Checking files"),
+                Some("Checking files"),
+                Some("Reading"),
+                true
+            ),
+            Some("Reading")
+        );
+        assert_eq!(
+            working_progress_label(Some("Checking files"), Some("Checking files"), None, false),
+            Some("Checking files")
+        );
+        assert_eq!(
+            working_progress_label(None, Some("Checking files"), None, true),
+            None
+        );
+        let long_note = format!("{} trailing words", "a".repeat(130));
+        let derived = renoa_protocol::progress_note_activity(&long_note).expect("activity line");
+        assert!(derived.len() <= renoa_protocol::MAX_ACTIVITY_BYTES);
+        assert_eq!(
+            working_progress_label(Some(&derived), Some(&long_note), None, true),
+            None,
+            "the truncated 120-byte derivation is not repeated below the full note"
+        );
+        assert_eq!(
+            working_progress_label(Some("Other work"), Some(&long_note), None, true),
+            Some("Other work")
+        );
     }
 }

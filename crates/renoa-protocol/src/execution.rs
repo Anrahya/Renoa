@@ -20,6 +20,11 @@ pub enum ExecutionEventKind {
     TurnStarted,
     AssistantMessage {
         text: String,
+        /// Whether this text is a short progress note written alongside tool
+        /// calls rather than the turn's final reply. Absent on the wire when
+        /// `false`, so replies stay wire-identical to the original protocol.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        note: bool,
     },
     ToolStarted {
         call_id: String,
@@ -44,4 +49,48 @@ pub enum ExecutionTerminal {
     Completed,
     Failed { error: String },
     Cancelled { reason: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_omit_note_while_notes_carry_it_and_legacy_json_decodes_as_reply() {
+        let reply = ExecutionEventKind::AssistantMessage {
+            text: "Done.".to_owned(),
+            note: false,
+        };
+        let json = serde_json::to_value(&reply).expect("serialize reply");
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "assistant_message", "text": "Done." }),
+            "a reply stays wire-identical to the original protocol"
+        );
+
+        let note = ExecutionEventKind::AssistantMessage {
+            text: "Checking the config.".to_owned(),
+            note: true,
+        };
+        let json = serde_json::to_value(&note).expect("serialize note");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "assistant_message",
+                "text": "Checking the config.",
+                "note": true
+            }),
+            "a progress note carries the note flag"
+        );
+
+        let legacy: ExecutionEventKind = serde_json::from_value(serde_json::json!({
+            "type": "assistant_message",
+            "text": "Done."
+        }))
+        .expect("decode legacy reply");
+        assert_eq!(legacy, reply);
+
+        let decoded: ExecutionEventKind = serde_json::from_value(json).expect("decode note");
+        assert_eq!(decoded, note);
+    }
 }

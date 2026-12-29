@@ -64,6 +64,22 @@ describe("ephemeral live activity", () => {
     expect(state.draftSequence).toBeNull();
   });
 
+  it("clears the draft on a durable progress note while keeping the working note in the status strip", () => {
+    const live = reduceLiveJournal({}, taskId, commandId, { type: "text_delta", sequence: 0, text: "Checking..." });
+    const withActivity = reduceLiveJournal(live, taskId, commandId, { type: "activity", text: "Reading" });
+    const afterNote = clearLiveForDurableEvent(
+      withActivity,
+      executionEvent(7, { type: "assistant_message", text: "Found the config.", note: true }),
+    );
+    expect(afterNote[taskId]).toEqual({
+      commandId,
+      draft: "",
+      draftSequence: null,
+      activity: "Found the config.",
+    });
+    expect(afterNote[taskId]?.activity).toBe("Found the config.");
+  });
+
   it("keeps live drafts separate from durable events and clears only matching durable completions", () => {
     const durable: TaskEvent[] = [executionEvent(1, { type: "turn_started" })];
     const snapshot = structuredClone(durable);

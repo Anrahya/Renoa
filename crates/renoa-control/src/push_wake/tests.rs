@@ -7,7 +7,7 @@ use super::{OWED, wake_reason};
 use crate::TaskEventKind;
 
 /// How many record shapes the wake rule tells apart.
-const SHAPES: usize = 10;
+const SHAPES: usize = 11;
 
 /// Numbers every shape with an exhaustive match. A new variant does not
 /// compile here until it is numbered, and once numbered the test fails until a
@@ -18,14 +18,19 @@ fn shape(kind: &TaskEventKind) -> usize {
         TaskEventKind::ExecutionEvent { event, .. } => match &event.kind {
             ExecutionEventKind::ExecutionStarted => 1,
             ExecutionEventKind::TurnStarted => 2,
-            ExecutionEventKind::AssistantMessage { text } if text.trim().is_empty() => 3,
-            ExecutionEventKind::AssistantMessage { .. } => 4,
-            ExecutionEventKind::ToolStarted { .. } => 5,
-            ExecutionEventKind::ToolFinished { .. } => 6,
+            ExecutionEventKind::AssistantMessage { note: true, .. } => 3,
+            ExecutionEventKind::AssistantMessage { text, note: false }
+                if text.trim().is_empty() =>
+            {
+                4
+            }
+            ExecutionEventKind::AssistantMessage { note: false, .. } => 5,
+            ExecutionEventKind::ToolStarted { .. } => 6,
+            ExecutionEventKind::ToolFinished { .. } => 7,
             ExecutionEventKind::ExecutionTerminated { terminal } => match terminal {
-                ExecutionTerminal::Completed => 7,
-                ExecutionTerminal::Failed { .. } => 8,
-                ExecutionTerminal::Cancelled { .. } => 9,
+                ExecutionTerminal::Completed => 8,
+                ExecutionTerminal::Failed { .. } => 9,
+                ExecutionTerminal::Cancelled { .. } => 10,
             },
         },
     }
@@ -69,18 +74,28 @@ fn only_a_reply_with_text_and_a_failed_run_wake_the_owner() {
         (
             execution(ExecutionEventKind::AssistantMessage {
                 text: String::new(),
+                note: false,
             }),
             None,
         ),
         (
             execution(ExecutionEventKind::AssistantMessage {
                 text: " \n\t".to_owned(),
+                note: false,
+            }),
+            None,
+        ),
+        (
+            execution(ExecutionEventKind::AssistantMessage {
+                text: "Checking the shelf.".to_owned(),
+                note: true,
             }),
             None,
         ),
         (
             execution(ExecutionEventKind::AssistantMessage {
                 text: "Three new papers.".to_owned(),
+                note: false,
             }),
             Some("assistant_message"),
         ),
@@ -124,6 +139,25 @@ fn only_a_reply_with_text_and_a_failed_run_wake_the_owner() {
         covered.iter().all(|covered| *covered),
         "every record shape has a sample: {covered:?}"
     );
+}
+
+#[test]
+fn a_progress_note_never_requests_a_push_wake_while_a_reply_still_does() {
+    let note = execution(ExecutionEventKind::AssistantMessage {
+        text: "Checking the config.".to_owned(),
+        note: true,
+    });
+    let empty_note = execution(ExecutionEventKind::AssistantMessage {
+        text: String::new(),
+        note: true,
+    });
+    let reply = execution(ExecutionEventKind::AssistantMessage {
+        text: "All set.".to_owned(),
+        note: false,
+    });
+    assert_eq!(wake_reason(&note), None);
+    assert_eq!(wake_reason(&empty_note), None);
+    assert_eq!(wake_reason(&reply), Some("assistant_message"));
 }
 
 /// The tests outside the crate cannot name `OWED`, so each copies it; a copy

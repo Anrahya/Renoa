@@ -64,7 +64,7 @@ async fn real_alpha_tool_turn_crosses_the_durable_rcp_bridge() {
                 if call_id == "read-proof" && output == "durable proof\n" && !is_error)
         });
         assert_execution_event(&events, command_id, |kind| {
-            matches!(kind, ExecutionEventKind::AssistantMessage { text }
+            matches!(kind, ExecutionEventKind::AssistantMessage { text, note: false }
                 if text == "The durable proof was read.")
         });
         assert!(matches!(
@@ -197,7 +197,7 @@ async fn a_turn_reads_the_user_profile_of_the_principal_that_sent_the_command() 
             .await;
         let events = collect_through_terminal(&mut surface).await;
         assert_execution_event(&events, command_id, |kind| {
-            matches!(kind, ExecutionEventKind::AssistantMessage { text } if text == "PROFILE_OWNER")
+            matches!(kind, ExecutionEventKind::AssistantMessage { text, note: false } if text == "PROFILE_OWNER")
         });
 
         node_shutdown.cancel();
@@ -241,7 +241,7 @@ async fn the_surface_context_of_a_command_reaches_the_model_with_that_message() 
         assert_execution_event(
             &events,
             command_id,
-            |kind| matches!(kind, ExecutionEventKind::AssistantMessage { text } if text == place),
+            |kind| matches!(kind, ExecutionEventKind::AssistantMessage { text, note: false } if text == place),
         );
 
         node_shutdown.cancel();
@@ -306,7 +306,7 @@ async fn a_guest_command_reads_no_profile_and_runs_no_tool_while_the_owners_does
             .await;
             let events = collect_through_terminal(&mut surface).await;
             assert_execution_event(&events, command_id, |kind| {
-                matches!(kind, ExecutionEventKind::AssistantMessage { text } if text == answer)
+                matches!(kind, ExecutionEventKind::AssistantMessage { text, note: false } if text == answer)
             });
         }
 
@@ -427,7 +427,7 @@ async fn tool_calls_and_intermediate_messages_reach_surfaces_while_the_turn_runs
         .await;
         let live = execution_kinds(&events, command_id);
         let reading = live.iter().position(|kind| {
-            matches!(kind, ExecutionEventKind::AssistantMessage { text }
+            matches!(kind, ExecutionEventKind::AssistantMessage { text, note: true }
                 if text == "Reading the proof first.")
         });
         let started = live.iter().position(|kind| {
@@ -454,14 +454,14 @@ async fn tool_calls_and_intermediate_messages_reach_surfaces_while_the_turn_runs
             1
         );
         assert_eq!(
-            count(&|kind| matches!(kind, ExecutionEventKind::AssistantMessage { text }
+            count(&|kind| matches!(kind, ExecutionEventKind::AssistantMessage { text, note: true }
                 if text == "Reading the proof first.")),
             1
         );
         assert!(matches!(
             &all[all.len() - 2..],
             [
-                ExecutionEventKind::AssistantMessage { text },
+                ExecutionEventKind::AssistantMessage { text, note: false },
                 ExecutionEventKind::ExecutionTerminated {
                     terminal: ExecutionTerminal::Completed
                 },
@@ -533,7 +533,7 @@ async fn transport_reconnect_does_not_interrupt_the_running_host_turn() {
         .await
         .expect("node publishes the durable suffix after reconnect");
         assert_execution_event(&terminal, command_id, |kind| {
-            matches!(kind, ExecutionEventKind::AssistantMessage { text }
+            matches!(kind, ExecutionEventKind::AssistantMessage { text, note: false }
                 if text == "Finished after reconnect.")
         });
         assert!(matches!(
@@ -589,7 +589,7 @@ async fn node_restart_redrives_the_same_safe_kernel_turn() {
 
         let terminal = collect_through_terminal(&mut surface).await;
         assert_execution_event(&terminal, command_id, |kind| {
-            matches!(kind, ExecutionEventKind::AssistantMessage { text }
+            matches!(kind, ExecutionEventKind::AssistantMessage { text, note: false }
                 if text == "Recovered the same Host turn.")
         });
         assert!(matches!(

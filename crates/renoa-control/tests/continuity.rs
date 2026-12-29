@@ -2743,6 +2743,7 @@ async fn execute(
                 2,
                 ExecutionEventKind::AssistantMessage {
                     text: "finished".to_owned(),
+                    note: false,
                 },
             ),
             execution_event(

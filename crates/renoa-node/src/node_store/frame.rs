@@ -141,9 +141,9 @@ fn fit_payload(kind: ExecutionEventKind) -> Result<ExecutionEventKind, serde_jso
             output: left_out(output.len()),
             is_error,
         },
-        ExecutionEventKind::AssistantMessage { text } => {
-            cut(&text, |text| ExecutionEventKind::AssistantMessage { text })?
-        }
+        ExecutionEventKind::AssistantMessage { text, note } => cut(&text, |text| {
+            ExecutionEventKind::AssistantMessage { text, note }
+        })?,
         ExecutionEventKind::ExecutionTerminated {
             terminal: ExecutionTerminal::Failed { error },
         } => cut(&error, |error| ExecutionEventKind::ExecutionTerminated {
@@ -271,8 +271,12 @@ mod tests {
     fn a_long_message_is_cut_to_the_longest_beginning_that_fits() {
         // Quotes double when encoded, and the last character is four bytes.
         let text = format!("{}é😀", "\"".repeat(MAX_APPLICATION_MESSAGE_BYTES / 2));
-        let fitted = fit(ExecutionEventKind::AssistantMessage { text: text.clone() }).expect("fit");
-        let ExecutionEventKind::AssistantMessage { text: cut_text } = &fitted else {
+        let fitted = fit(ExecutionEventKind::AssistantMessage {
+            text: text.clone(),
+            note: false,
+        })
+        .expect("fit");
+        let ExecutionEventKind::AssistantMessage { text: cut_text, .. } = &fitted else {
             panic!("a message stays a message");
         };
         let kept = cut_text.strip_suffix(CUT_MARK).expect("cut mark");
@@ -282,7 +286,8 @@ mod tests {
             &text[..kept.len() + text[kept.len()..].chars().next().expect("rest").len_utf8()];
         assert!(
             !fits(&ExecutionEventKind::AssistantMessage {
-                text: format!("{one_more}{CUT_MARK}")
+                text: format!("{one_more}{CUT_MARK}"),
+                note: false,
             }),
             "one more character would not fit"
         );

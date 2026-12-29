@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use renoa_protocol::{CommandId, LiveActivity, normalize_activity};
+use renoa_protocol::{CommandId, LiveActivity, normalize_activity, normalize_progress_note};
 use serde_json::Value;
 
 use super::{
@@ -31,6 +31,23 @@ impl Transcript {
             (!text.trim().is_empty()).then_some(text)
         } else {
             None
+        }
+    }
+
+    /// Records a model progress note written alongside tool calls as one plain-text
+    /// trace step, never a reply bubble.
+    pub(super) fn record_progress_note(&mut self, command_id: CommandId, raw: &str, at_ms: i64) {
+        let Some(text) = normalize_progress_note(raw) else {
+            return;
+        };
+        let steps = self.active_traces.entry(command_id).or_default();
+        if steps.len() < MAX_TRACE_STEPS {
+            steps.push(WorkStep {
+                label: text,
+                kind: WorkStepKind::ProgressNote,
+                started_at_ms: at_ms,
+                finished_at_ms: Some(at_ms),
+            });
         }
     }
 
@@ -257,16 +274,18 @@ impl Transcript {
         self.open_tools.retain(|(cmd, _), _| *cmd != command_id);
         let mut remaining = self.active_traces.remove(&command_id).unwrap_or_default();
         let library_updates = self.take_library_updates(command_id);
-        let Some(note_pos) = remaining
-            .iter()
-            .rposition(|step| matches!(step.kind, WorkStepKind::Note))
-        else {
+        let Some(note_pos) = remaining.iter().rposition(WorkStep::is_note) else {
             return;
         };
         let note = remaining.remove(note_pos);
+        let speaker = if matches!(note.kind, WorkStepKind::ProgressNote) {
+            Speaker::ProgressNote
+        } else {
+            Speaker::Agent
+        };
         let tools: Vec<WorkStep> = remaining.into_iter().filter(WorkStep::is_tool).collect();
         self.lines.push(Line {
-            speaker: Speaker::Agent,
+            speaker,
             text: note.label,
             failed: false,
             at_ms: Some(note.started_at_ms).or(at_ms),

@@ -194,7 +194,7 @@ class FakeCoordinator : AutoCloseable {
         return frame
     }
 
-    fun assistantMessage(commandId: Uuid, text: String): JsonObject =
+    fun assistantMessage(commandId: Uuid, text: String, note: Boolean = false): JsonObject =
         buildJsonObject {
             put("type", "execution_event")
             put("commandId", commandId.toString())
@@ -206,6 +206,7 @@ class FakeCoordinator : AutoCloseable {
                 putJsonObject("kind") {
                     put("type", "assistant_message")
                     put("text", text)
+                    if (note) put("note", true)
                 }
             }
         }

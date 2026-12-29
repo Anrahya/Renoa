@@ -197,8 +197,8 @@ pub(crate) fn admit_reply(
     }))
 }
 
-/// The text of the last assistant message the execution of `command_id`
-/// recorded in `task_id`.
+/// The text of the last final assistant reply the execution of `command_id`
+/// recorded in `task_id`, excluding progress notes (`note: true`).
 fn last_assistant_text(
     transaction: &Transaction<'_>,
     task_id: TaskId,
@@ -210,6 +210,7 @@ fn last_assistant_text(
              WHERE task_id = ?1
                AND json_extract(kind_json, '$.commandId') = ?2
                AND json_extract(kind_json, '$.event.kind.type') = 'assistant_message'
+               AND COALESCE(json_extract(kind_json, '$.event.kind.note'), 0) = 0
              ORDER BY sequence DESC LIMIT 1",
             [task_id.to_string(), command_id.to_string()],
             |row| row.get::<_, String>(0),

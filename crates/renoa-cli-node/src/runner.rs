@@ -231,7 +231,10 @@ async fn execute_command(
                 vec![
                     ExecutionEventKind::ExecutionStarted,
                     ExecutionEventKind::TurnStarted,
-                    ExecutionEventKind::AssistantMessage { text: reply },
+                    ExecutionEventKind::AssistantMessage {
+                        text: reply,
+                        note: false,
+                    },
                     ExecutionEventKind::ExecutionTerminated {
                         terminal: ExecutionTerminal::Completed,
                     },
@@ -353,7 +356,7 @@ async fn commit_outcome(
             );
             let mut events = Vec::new();
             if !text.is_empty() {
-                events.push(ExecutionEventKind::AssistantMessage { text });
+                events.push(ExecutionEventKind::AssistantMessage { text, note: false });
             }
             events.push(ExecutionEventKind::ExecutionTerminated {
                 terminal: ExecutionTerminal::Completed,

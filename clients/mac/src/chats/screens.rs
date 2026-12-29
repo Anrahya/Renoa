@@ -228,7 +228,7 @@ impl Screen {
                         "1. **Mystery deep-dives:** High search intent without custom character models.\n",
                         "2. **Calm ambient lore:** Lowest effort, strong watch time."
                     )
-                    .to_owned(),
+                    .to_owned(), note: false
                 },
             ),
             executed(
@@ -244,7 +244,7 @@ impl Screen {
                 task_id,
                 6,
                 ExecutionEventKind::AssistantMessage {
-                    text: "Queued for tonight's routine — I'll pull 3 folklore outlines before 6 PM.".to_owned(),
+                    text: "Queued for tonight's routine — I'll pull 3 folklore outlines before 6 PM.".to_owned(), note: false
                 },
             ),
             executed(

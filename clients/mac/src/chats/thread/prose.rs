@@ -350,9 +350,9 @@ fn render_markdown_segment(
         .into_any_element()
 }
 
-/// The agent at work: renders any in-flight intermediate reply like a real
-/// editorial Renoa response above a borderless GPU-shimmering live activity
-/// strip, then replaces it seamlessly once the final response streams or lands.
+/// The agent at work: renders the latest plain-text progress note above a
+/// borderless GPU-shimmering live activity strip, then replaces it seamlessly
+/// once the final response streams or lands.
 pub(super) fn working(
     index: usize,
     agent: &Agent,
@@ -362,20 +362,23 @@ pub(super) fn working(
     chats: Entity<Chats>,
     palette: Palette,
 ) -> impl IntoElement {
-    let active_label = doing.or_else(|| {
-        live_steps
-            .iter()
-            .rev()
-            .find(|s| s.is_running())
-            .map(|s| s.label.as_str())
-    });
-    let label = working_label(active_label);
-    let has_tools = live_steps.iter().any(WorkStep::is_tool);
     let latest_note = live_steps
         .iter()
         .rev()
         .find(|s| s.is_note() && !s.label.trim().is_empty())
         .map(|s| s.label.as_str());
+    let running_tool = live_steps
+        .iter()
+        .rev()
+        .find(|s| s.is_running())
+        .map(|s| s.label.as_str());
+    let label = working_label(trace::working_progress_label(
+        doing,
+        latest_note,
+        running_tool,
+        streaming_text.is_none(),
+    ));
+    let has_tools = live_steps.iter().any(WorkStep::is_tool);
     let note_count = live_steps.iter().filter(|s| s.is_note()).count();
     div()
         .w_full()
@@ -391,7 +394,7 @@ pub(super) fn working(
                         .test_support()
                         .w_full()
                         .relative()
-                        .child(streaming_reply(index, note, chats.clone(), palette))
+                        .child(trace::plain_note(index, note, palette))
                         .with_animation(
                             (
                                 "live-note-arrive",

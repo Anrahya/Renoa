@@ -463,7 +463,10 @@ leaves that text unsent until its next fragment or the durable message. Frames
 are not journal records. They carry no task sequence, are not replayed, and are
 dropped when no surface wants them, when a surface is too slow to take them, or
 when the node's link is down. The durable `assistant_message` that completes the
-same text supersedes `text_delta` frames. Raw chain-of-thought reasoning and
+same text supersedes `text_delta` frames. A progress note (`note: true`) also
+publishes a bounded `activity` frame carrying a normalized plain-text line of
+at most 120 UTF-8 bytes, truncated on a UTF-8 character boundary, so the working
+line updates without waiting for the next tool call. Raw chain-of-thought reasoning and
 live tool-call argument fragments never leave the node (synthetic tool
 `activity` fields are recorded in durable `tool_started.activity` and stripped
 from `tool_started.arguments` before dispatch).
@@ -498,9 +501,10 @@ sent loses nothing a reconnection does not recover.
 A device registers its push token with `SetPushToken`, device state that is not
 a task operation. The token is opaque to RCP and its provider is a closed set,
 today only `fcm`. The coordinator decides from the record kind and its
-command whether a record wakes: an assistant message with text other than
-whitespace and a failed execution do, every other record does not, and no
-record of a command whose text input is `quiet` does. A message an agent sends
+command whether a record wakes: a final assistant reply (`note` absent or
+false) with text other than whitespace and a failed execution do, a progress
+note (`note` true) and every other record does not, and no record of a command
+whose text input is `quiet` does. A message an agent sends
 while executing a quiet command is quiet, and so is the answer to it. It marks the wake owed to the
 record's principal in the transaction that appends the record, so the mark is
 durable before the node's events are acknowledged and a retried batch that
@@ -631,14 +635,17 @@ safe: an interrupted model effect can replay inside the same operation, while
 an effect whose outcome is unknown is not repeated.
 
 While the turn runs, the node records each tool start and tool result as it
-happens, and the text of each model response that calls a tool, so attached
-surfaces see progress before the terminal event. Once the kernel settles, the
-node derives assistant and tool records from durable Host history and commits
-the records not already recorded, with the terminal RCP event, in one
-transaction. A tool record is identified by its call id and an assistant record
-by its text, and occurrences are counted per identity: a message the turn
-repeats is recorded again in its place, while a re-driven turn does not repeat
-what the node recorded live.
+happens, and the text of each model response that calls a tool as a normalized
+plain-text `assistant_message` with `note: true` before its tool calls, so
+attached surfaces see progress before the terminal event. A response with no
+tool call is the final reply, recorded later with `note: false` and its text
+unchanged. Once the kernel settles, the node derives assistant and tool records
+from durable Host history by the same rule and commits the records not already
+recorded, with the terminal RCP event, in one transaction. A tool record is
+identified by its call id and an assistant record by its text and note flag,
+and occurrences are counted per identity: a message the turn repeats is
+recorded again in its place, while a re-driven turn does not repeat what the
+node recorded live.
 
 ### Harness adapter boundary
 

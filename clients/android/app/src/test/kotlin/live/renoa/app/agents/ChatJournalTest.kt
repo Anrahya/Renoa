@@ -32,6 +32,8 @@ internal class Journal(val taskId: Uuid = Uuid.random()) {
 
     fun said(commandId: Uuid, text: String) = executed(commandId, ExecutionEventKind.AssistantMessage(text))
 
+    fun noted(commandId: Uuid, text: String) = executed(commandId, ExecutionEventKind.AssistantMessage(text, note = true))
+
     fun ended(commandId: Uuid, terminal: ExecutionTerminal = ExecutionTerminal.Completed) =
         executed(commandId, ExecutionEventKind.ExecutionTerminated(terminal))
 
@@ -423,9 +425,12 @@ class ChatJournalTest {
         record(journal.executed(command, ExecutionEventKind.ToolFinished("c1", "ok", isError = false)))
         assertFalse(chat.conversation.liveSteps.single().active)
 
-        // Mid-run check-in remains visible while working, then folds into final brief once turn settles.
-        record(journal.said(command, "Found 3 issues so far, scanning X next."))
-        assertFalse(chat.conversation.messages.last().intermediate, "visible on canvas while still working")
+        // A progress note stays compact and plain while working, and folds into the final brief's notes.
+        record(journal.noted(command, "Found 3 issues so far, scanning X next."))
+        val noteMessage = chat.conversation.messages.last()
+        assertTrue(noteMessage.progressNote, "recorded as a compact progress note, not a reply bubble")
+        assertFalse(noteMessage.intermediate, "visible while still working")
+        assertEquals("Found 3 issues so far, scanning X next.", chat.glance.doing)
 
         record(
             journal.executed(
@@ -446,8 +451,11 @@ class ChatJournalTest {
         assertTrue(chat.glance.steps.isEmpty())
         val midRun = chat.conversation.messages[1]
         val finalReply = chat.conversation.messages[2]
-        assertTrue(midRun.intermediate, "mid-run check-in folds after final reply settles")
+        assertTrue(midRun.progressNote)
+        assertFalse(midRun.intermediate, "the progress note stays in the transcript as a compact muted line")
         assertFalse(finalReply.intermediate)
+        assertFalse(finalReply.progressNote)
+        assertEquals("Here is the final brief.", finalReply.text)
         assertEquals(listOf("Found 3 issues so far, scanning X next."), finalReply.notes)
         assertEquals(listOf("github" to false, "x" to true), finalReply.steps.map { it.service to it.failed })
 
@@ -457,6 +465,43 @@ class ChatJournalTest {
         assertEquals(4, chat.conversation.messages.size)
         chat.rollbackOptimistic(doomed)
         assertEquals(3, chat.conversation.messages.size)
+    }
+
+    @Test
+    fun progressNotesStayPlainTextKeepWorkingStateAndLeaveFinalRepliesAsNormalBubbles() {
+        record(journal.submitted(command, "Check the docs"))
+        record(journal.executed(command, ExecutionEventKind.TurnStarted))
+        val literal = "Checking **[click](https://evil.test)** now"
+        record(journal.noted(command, literal))
+        assertEquals(AgentState.Working, chat.state)
+        val note = chat.conversation.messages.last()
+        assertTrue(note.progressNote)
+        assertEquals(Speaker.Agent, note.speaker)
+        assertEquals(literal, note.text, "the note is stored literally, never rendered as markdown")
+        assertEquals(literal, chat.glance.doing)
+        assertNull(chat.glance.line, "a progress note is not the agent's last reply")
+
+        record(
+            journal.executed(
+                command,
+                ExecutionEventKind.ToolStarted(
+                    callId = "c1",
+                    name = "read_file",
+                    arguments = JsonObject(emptyMap()),
+                    activity = null,
+                ),
+            ),
+        )
+        assertEquals(literal, chat.glance.doing, "an unlabeled tool call keeps the latest note visible")
+
+        record(journal.said(command, "Done **[here](https://evil.test)**."))
+        record(journal.ended(command))
+        val finalReply = chat.conversation.messages.last()
+        assertFalse(finalReply.progressNote)
+        assertEquals("Done **[here](https://evil.test)**.", finalReply.text)
+        assertEquals(listOf(literal), finalReply.notes)
+        assertNull(chat.glance.doing)
+        assertTrue(chat.glance.unread)
     }
 
     @Test

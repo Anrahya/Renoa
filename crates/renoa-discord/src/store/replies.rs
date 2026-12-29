@@ -74,7 +74,7 @@ impl SurfaceStore {
                         params![command_id, task_id],
                     )?;
                     match &event.kind {
-                        ExecutionEventKind::AssistantMessage { text } => {
+                        ExecutionEventKind::AssistantMessage { text, note: false } => {
                             transaction.execute(
                                 "UPDATE replies SET answer = ?1 WHERE command_id = ?2",
                                 params![text, command_id],
@@ -84,7 +84,13 @@ impl SurfaceStore {
                         ExecutionEventKind::ExecutionTerminated { terminal } => {
                             finish_reply(&transaction, &command_id, &channel_id, terminal)?
                         }
-                        _ => false,
+                        // A progress note is shown in the temporary progress
+                        // message, never as the command's answer.
+                        ExecutionEventKind::AssistantMessage { note: true, .. }
+                        | ExecutionEventKind::ExecutionStarted
+                        | ExecutionEventKind::TurnStarted
+                        | ExecutionEventKind::ToolStarted { .. }
+                        | ExecutionEventKind::ToolFinished { .. } => false,
                     }
                 }
             };

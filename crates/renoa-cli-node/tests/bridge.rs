@@ -290,7 +290,7 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUC
             .expect("submit c1");
         let (ev1, live1) = collect_turn(&mut events, c1).await;
         assert!(ev1.contains(&ExecutionEventKind::AssistantMessage {
-            text: "claude(fresh): Analyze IPO X".to_owned(),
+            text: "claude(fresh): Analyze IPO X".to_owned(), note: false
         }));
         assert!(matches!(
             ev1.last(),
@@ -316,7 +316,7 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUC
             .expect("submit c2");
         let (ev2, _) = collect_turn(&mut events, c2).await;
         assert!(ev2.contains(&ExecutionEventKind::AssistantMessage {
-            text: "claude(claude-sess-1): Check valuation".to_owned(),
+            text: "claude(claude-sess-1): Check valuation".to_owned(), note: false
         }));
 
         let c_reset = CommandId::new();
@@ -327,7 +327,7 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUC
         let (ev_reset, _) = collect_turn(&mut events, c_reset).await;
         assert!(ev_reset.iter().any(|k| matches!(
             k,
-            ExecutionEventKind::AssistantMessage { text } if text.contains("fresh claude_code session")
+            ExecutionEventKind::AssistantMessage { text, note: false } if text.contains("fresh claude_code session")
         )));
 
         let c3 = CommandId::new();
@@ -337,7 +337,7 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUC
             .expect("submit c3");
         let (ev3, _) = collect_turn(&mut events, c3).await;
         assert!(ev3.contains(&ExecutionEventKind::AssistantMessage {
-            text: "claude(fresh): Fresh topic".to_owned(),
+            text: "claude(fresh): Fresh topic".to_owned(), note: false
         }));
 
         // --- Agy target: turn 1 (fresh + leading dash prompt), turn 2 (resumed) ---
@@ -362,7 +362,7 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUC
             .expect("submit g1");
         let (gev1, glive1) = collect_turn(&mut events, g1).await;
         assert!(gev1.contains(&ExecutionEventKind::AssistantMessage {
-            text: "agy(fresh): -summarize macro risks".to_owned(),
+            text: "agy(fresh): -summarize macro risks".to_owned(), note: false
         }));
         assert!(
             glive1
@@ -382,7 +382,7 @@ printf '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUC
             .expect("submit g2");
         let (gev2, _) = collect_turn(&mut events, g2).await;
         assert!(gev2.contains(&ExecutionEventKind::AssistantMessage {
-            text: "agy(agy-conv-1): Follow up".to_owned(),
+            text: "agy(agy-conv-1): Follow up".to_owned(), note: false
         }));
 
         node_shutdown.cancel();
@@ -603,7 +603,7 @@ PY
         let (ev, _) = collect_turn(&mut events, cmd).await;
         assert!(ev.iter().any(|k| matches!(
             k,
-            ExecutionEventKind::AssistantMessage { text }
+            ExecutionEventKind::AssistantMessage { text, note: false }
                 if text.contains("[Output truncated to fit RCP frame limit]")
         )));
         assert!(matches!(
@@ -680,7 +680,7 @@ echo '{{"event":"result","result":{{"conversation_id":"count-1","status":"SUCCES
             .expect("first submit");
         let (ev, _) = collect_turn(&mut events, cmd).await;
         assert!(ev.contains(&ExecutionEventKind::AssistantMessage {
-            text: "done".to_owned(),
+            text: "done".to_owned(), note: false
         }));
 
         // Exact retry of the same command ID converges without spawning again.
@@ -820,6 +820,7 @@ echo '{{"type":"result","is_error":false,"session_id":"lock-1","result":"first b
         let (ev, _) = collect_turn(&mut events, cmd).await;
         assert!(ev.contains(&ExecutionEventKind::AssistantMessage {
             text: "first bridge won".to_owned(),
+            note: false
         }));
         assert!(matches!(
             ev.last(),
@@ -893,6 +894,7 @@ printf '{"type":"result","is_error":false,"session_id":"big-1","result":"bytes=%
         let (ev, _) = collect_turn(&mut events, cmd).await;
         assert!(ev.contains(&ExecutionEventKind::AssistantMessage {
             text: format!("bytes={}", 160 * 1024),
+            note: false
         }));
 
         node_shutdown.cancel();
@@ -1155,7 +1157,7 @@ echo '{{"type":"result","is_error":false,"session_id":"replay-1","result":"repla
                         assert_eq!(id, command_id);
                         let last_seq = events.last().expect("non-empty batch").sequence;
                         for ev in &events {
-                            if let ExecutionEventKind::AssistantMessage { text } = &ev.kind
+                            if let ExecutionEventKind::AssistantMessage { text, note: false } = &ev.kind
                                 && text == "replayed ok"
                             {
                                 saw_assistant = true;

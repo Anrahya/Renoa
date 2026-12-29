@@ -123,6 +123,7 @@ async fn live_progress_is_recorded_once_and_the_final_projection_adds_only_the_r
     let command_id = record.command.command_id;
     let message = |text: &str| ExecutionEventKind::AssistantMessage {
         text: text.to_owned(),
+        note: false,
     };
     let started = ExecutionEventKind::ToolStarted {
         call_id: "read".to_owned(),
@@ -211,6 +212,7 @@ async fn a_message_the_turn_repeats_is_recorded_live_in_its_place() {
         .command_id;
     let checking = ExecutionEventKind::AssistantMessage {
         text: "Checking.".to_owned(),
+        note: false,
     };
     let tool = |call_id: &str| ExecutionEventKind::ToolStarted {
         call_id: call_id.to_owned(),
@@ -415,6 +417,7 @@ async fn oversized_events_are_stored_to_fit_one_message_and_recorded_once() {
     };
     let long = ExecutionEventKind::AssistantMessage {
         text: "\"".repeat(MAX_APPLICATION_MESSAGE_BYTES),
+        note: false,
     };
 
     let mut ledger = store.live_ledger(command_id).await.expect("ledger");
@@ -453,4 +456,76 @@ async fn oversized_events_are_stored_to_fit_one_message_and_recorded_once() {
             event.sequence
         );
     }
+}
+#[tokio::test]
+async fn a_progress_note_never_becomes_the_outcome_answer() {
+    use renoa_protocol::{ExecutionEventKind, ExecutionTerminal};
+
+    let files = tempfile::tempdir().expect("temporary directory");
+    let store = NodeStore::open(files.path().join("node.sqlite")).expect("open node ledger");
+
+    let only_note_task = TaskId::from_uuid(Uuid::from_u128(3));
+    let only_note_command = store
+        .admit(only_note_task, command(10), proposal(100))
+        .await
+        .expect("admit the only-note command")
+        .command
+        .command_id;
+    store
+        .finish(
+            only_note_command,
+            vec![
+                ExecutionEventKind::AssistantMessage {
+                    text: "Checking the shelf.".to_owned(),
+                    note: true,
+                },
+                ExecutionEventKind::ExecutionTerminated {
+                    terminal: ExecutionTerminal::Completed,
+                },
+            ],
+        )
+        .await
+        .expect("finish");
+    let only_note = store
+        .outcome(only_note_command)
+        .await
+        .expect("read outcome")
+        .expect("finished command");
+    assert_eq!(
+        only_note.answer, None,
+        "a lone progress note is not an answer"
+    );
+
+    let trailing_task = TaskId::from_uuid(Uuid::from_u128(4));
+    let trailing_command = store
+        .admit(trailing_task, command(11), proposal(101))
+        .await
+        .expect("admit the trailing-note command")
+        .command
+        .command_id;
+    store
+        .finish(
+            trailing_command,
+            vec![
+                ExecutionEventKind::AssistantMessage {
+                    text: "Done.".to_owned(),
+                    note: false,
+                },
+                ExecutionEventKind::AssistantMessage {
+                    text: "Still checking.".to_owned(),
+                    note: true,
+                },
+                ExecutionEventKind::ExecutionTerminated {
+                    terminal: ExecutionTerminal::Completed,
+                },
+            ],
+        )
+        .await
+        .expect("finish");
+    let trailing = store
+        .outcome(trailing_command)
+        .await
+        .expect("read outcome")
+        .expect("finished command");
+    assert_eq!(trailing.answer.as_deref(), Some("Done."));
 }

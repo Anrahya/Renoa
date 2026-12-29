@@ -108,6 +108,7 @@ async fn replaying_more_than_channel_capacity_does_not_deadlock_concurrent_rpcs(
             recorded_at_ms: i64::try_from(seq).expect("seq fits i64"),
             kind: ExecutionEventKind::AssistantMessage {
                 text: format!("msg-{seq}"),
+                note: false,
             },
         });
     }

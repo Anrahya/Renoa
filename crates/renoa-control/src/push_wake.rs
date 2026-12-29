@@ -56,7 +56,9 @@ pub(crate) fn wake_reason(kind: &TaskEventKind) -> Option<&'static str> {
     match kind {
         TaskEventKind::CommandSubmitted { .. } => None,
         TaskEventKind::ExecutionEvent { event, .. } => match &event.kind {
-            ExecutionEventKind::AssistantMessage { text } if !text.trim().is_empty() => {
+            ExecutionEventKind::AssistantMessage { text, note: false }
+                if !text.trim().is_empty() =>
+            {
                 Some("assistant_message")
             }
             ExecutionEventKind::ExecutionTerminated {
