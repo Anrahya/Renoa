@@ -2,6 +2,7 @@ package live.renoa.app.chat
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -20,6 +21,9 @@ import live.renoa.app.agents.AgentSummary
 import live.renoa.app.agents.Ask
 import live.renoa.app.agents.ChatMessage
 import live.renoa.app.agents.Conversation
+import live.renoa.app.agents.HostArtifactsSnapshot
+import live.renoa.app.agents.HostLiveApp
+import live.renoa.app.agents.HostSite
 import live.renoa.app.agents.Link
 import live.renoa.app.agents.ModelCatalog
 import live.renoa.app.agents.ModelOption
@@ -82,6 +86,9 @@ data class ChatUiState(
     val sending: Boolean = false,
     /** Photos and files waiting in the composer to go with the next message. */
     val files: List<OutgoingFile> = emptyList(),
+    /** Published static sites and live apps known for opening their links in the preview sheet. */
+    val hostSites: List<HostSite> = emptyList(),
+    val hostApps: List<HostLiveApp> = emptyList(),
     /** Live streaming voice dictation state inside this chat's composer. */
     val dictation: DictationUiState = DictationUiState(),
     /** The explicit steer/queue choice while the agent works. */
@@ -132,6 +139,8 @@ class ChatViewModel(
     private val notice = MutableStateFlow<String?>(null)
     private val sendMode = MutableStateFlow(SendMode.Steer)
     private val modelState = MutableStateFlow(ModelUiState())
+    private val hostArtifacts = MutableStateFlow(HostArtifactsSnapshot())
+    private var hostArtifactsGeneration = 0L
 
     /** Sends the repository has not finished with yet. */
     private val inFlight = MutableStateFlow(0)
@@ -153,6 +162,7 @@ class ChatViewModel(
             }
         }
         viewModelScope.launch { readModelChoices() }
+        viewModelScope.launch { refreshHostArtifacts() }
     }
 
     private data class ChatStatus(val notice: String?, val inFlight: Int, val model: ModelUiState, val sendMode: SendMode)
@@ -182,6 +192,8 @@ class ChatViewModel(
                 loaded = conv != null,
                 main = mainAgent(agents)?.id == agentId,
                 link = repository.link.value,
+                hostSites = hostArtifacts.value.sites,
+                hostApps = hostArtifacts.value.apps,
             )
         }
 
@@ -191,8 +203,8 @@ class ChatViewModel(
             conversation(),
             combine(draft, files, dictationController.state, ::Triple),
             combine(notice, inFlight, modelState, sendMode) { notice, inFlight, model, mode -> ChatStatus(notice, inFlight, model, mode) },
-            repository.link,
-        ) { agents, conversation, (draft, files, dictation), status, link ->
+            combine(repository.link, hostArtifacts, ::Pair),
+        ) { agents, conversation, (draft, files, dictation), status, (link, artifacts) ->
             val activeAgent = agents.firstOrNull { it.id == agentId }
             val live = conversation?.liveSteps?.takeIf { it.isNotEmpty() } ?: activeAgent?.glance?.steps.orEmpty()
             ChatUiState(
@@ -209,6 +221,8 @@ class ChatViewModel(
                 link = link,
                 sending = status.inFlight > 0,
                 files = files,
+                hostSites = artifacts.sites,
+                hostApps = artifacts.apps,
                 dictation = dictation,
                 sendMode = status.sendMode,
                 modelCatalog = status.model.catalog,
@@ -412,6 +426,34 @@ class ChatViewModel(
 
     /** A one-time link to the file an agent shared as [share]; see [AgentRepository.shareLink]. */
     suspend fun linkTo(share: Uuid): String = repository.shareLink(share)
+
+    /** Reads the Host's published sites and live apps again; an older slower read never overwrites a newer one. */
+    suspend fun refreshHostArtifacts() {
+        val generation = ++hostArtifactsGeneration
+        try {
+            val sites = repository.hostSites()
+            val apps = repository.hostApps()
+            if (generation == hostArtifactsGeneration) {
+                hostArtifacts.value = HostArtifactsSnapshot(sites, apps, loaded = true)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: RepositoryException) {
+            // Keep the last lists; a later refresh will try again.
+        }
+    }
+
+    suspend fun stopLiveApp(name: String) {
+        hostArtifactsGeneration++
+        repository.stopLiveApp(name)
+        refreshHostArtifacts()
+    }
+
+    suspend fun unpublishSite(name: String) {
+        hostArtifactsGeneration++
+        repository.unpublishSite(name)
+        refreshHostArtifacts()
+    }
 
     fun stop() {
         viewModelScope.launch {

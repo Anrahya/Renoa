@@ -5,10 +5,12 @@ import type { TaskSummary } from "@renoa/rcp-client/browser";
 import { agentHref, agentName, connectionName, displayName, isEarlier, scheduleText } from "./host-presentation";
 import { agentPresence } from "./host-presentation";
 import { taskTitle } from "./task-model";
+import type { HostLiveApp, HostSite } from "./host-artifacts-client";
+import type { PreviewArtifact } from "./artifact-model";
 import type { Theme } from "./theme";
 import { themeName } from "./theme";
 
-type PaletteCategory = "actions" | "agents" | "tasks" | "automations" | "connections";
+type PaletteCategory = "actions" | "agents" | "tasks" | "automations" | "connections" | "artifacts";
 export interface PaletteItem {
   readonly id: string;
   readonly category: PaletteCategory;
@@ -19,11 +21,23 @@ export interface PaletteItem {
 }
 
 const CATEGORY_LABEL: Record<PaletteCategory, string> = {
-  actions: "Action", agents: "Agent", tasks: "Task", automations: "Automation", connections: "Connection",
+  actions: "Action", agents: "Agent", tasks: "Task", automations: "Automation", connections: "Connection", artifacts: "Artifact",
 };
 
 export function isPaletteShortcut(event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "isComposing">): boolean {
   return !event.isComposing && !event.altKey && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k";
+}
+
+/** Consumes Escape in the capture phase so an open palette closes without triggering Underlying shortcuts. */
+export function handlePaletteEscape(
+  event: Pick<KeyboardEvent, "key" | "preventDefault" | "stopImmediatePropagation">,
+  onClose: () => void,
+): boolean {
+  if (event.key !== "Escape") return false;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  onClose();
+  return true;
 }
 
 export function movePaletteSelection(current: number, delta: number, count: number): number {
@@ -47,8 +61,10 @@ export function buildHostPaletteItems(options: {
   readonly toggleTheme: () => void;
   readonly onNewTask?: (() => void) | undefined;
   readonly onRunAutomation?: ((automationId: string) => void) | undefined;
+  readonly artifacts?: { readonly sites: readonly HostSite[] | null; readonly apps: readonly HostLiveApp[] | null } | null | undefined;
+  readonly onPreviewArtifact?: ((id: string) => void) | undefined;
 }): PaletteItem[] {
-  const { snapshot, theme, navigate, toggleTheme, onNewTask, onRunAutomation } = options;
+  const { snapshot, theme, navigate, toggleTheme, onNewTask, onRunAutomation, artifacts, onPreviewArtifact } = options;
   const items: PaletteItem[] = [
     { id: "action-home", category: "actions", label: "Go to Home", keywords: "needs you feed", run: () => navigate("#home") },
     { id: "action-agents", category: "actions", label: "Open Agents", keywords: "directory map", run: () => navigate("#agents") },
@@ -59,6 +75,22 @@ export function buildHostPaletteItems(options: {
   ];
   if (onNewTask) {
     items.push({ id: "action-new-task", category: "actions", label: "New task", keywords: "compose message conversation", run: onNewTask });
+  }
+  for (const site of artifacts?.sites ?? []) {
+    items.push({
+      id: `artifact-site-${site.name}`, category: "artifacts", label: site.name,
+      detail: `Published site${site.url === null ? " · gateway not configured" : ""}`,
+      keywords: `site ${site.path} artifact preview`,
+      run: () => { if (onPreviewArtifact) onPreviewArtifact(`site:${site.name}`); else navigate("#work"); },
+    });
+  }
+  for (const app of (artifacts?.apps ?? []).filter((candidate) => candidate.state === "running")) {
+    items.push({
+      id: `artifact-app-${app.name}`, category: "artifacts", label: app.name,
+      detail: "Live app · running",
+      keywords: `app ${app.path} artifact preview`,
+      run: () => { if (onPreviewArtifact) onPreviewArtifact(`app:${app.name}`); else navigate("#work"); },
+    });
   }
   if (snapshot === null) return items;
   for (const agent of snapshot.agents.filter((candidate) => !isEarlier(candidate))) {
@@ -126,8 +158,10 @@ export function buildTaskPaletteItems(options: {
   readonly toggleTheme: () => void;
   readonly onOpenView?: ((view: "home" | "agents" | "library" | "overview") => void) | undefined;
   readonly onNewTask?: (() => void) | undefined;
+  readonly artifacts?: readonly PreviewArtifact[] | undefined;
+  readonly onPreviewArtifact?: ((id: string) => void) | undefined;
 }): PaletteItem[] {
-  const { tasks, theme, selectTask, toggleTheme, onOpenView, onNewTask } = options;
+  const { tasks, theme, selectTask, toggleTheme, onOpenView, onNewTask, artifacts, onPreviewArtifact } = options;
   const items: PaletteItem[] = [
     { id: "task-action-theme", category: "actions", label: `Switch to ${themeName(theme === "dark" ? "light" : "dark")} theme`, keywords: "toggle paper graphite appearance", run: toggleTheme },
   ];
@@ -145,6 +179,18 @@ export function buildTaskPaletteItems(options: {
       id: `task-${task.taskId}`, category: "tasks", label: taskTitle(task.target),
       detail: `${task.target} · ${task.status}`, keywords: task.taskId,
       run: () => selectTask(task.taskId),
+    });
+  }
+  for (const artifact of artifacts ?? []) {
+    const active = artifact.kind === "site" || (artifact.kind === "app" && artifact.state === "running");
+    if (!active) continue;
+    items.push({
+      id: `task-artifact-${artifact.id}`,
+      category: "artifacts",
+      label: artifact.name,
+      detail: artifact.kind === "site" ? "Published site" : "Live app · running",
+      keywords: `${artifact.kind} ${artifact.path} artifact preview`,
+      run: () => { if (onPreviewArtifact) onPreviewArtifact(artifact.id); },
     });
   }
   return items;
@@ -165,14 +211,12 @@ export function CommandPalette({ open, items, onClose }: {
     setSelected(0);
     const frame = requestAnimationFrame(() => input.current?.focus());
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      onClose();
+      handlePaletteEscape(event, onClose);
     };
-    window.addEventListener("keydown", escape);
+    window.addEventListener("keydown", escape, true);
     return () => {
       cancelAnimationFrame(frame);
-      window.removeEventListener("keydown", escape);
+      window.removeEventListener("keydown", escape, true);
     };
   }, [open, onClose]);
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useReducer, useState } from "react";
 import {
   ArrowClockwise, ArrowRight, CheckCircle, Clock, Code, HardDrives, PaperPlaneTilt, Pulse,
   Stack, TerminalWindow, WarningCircle,
@@ -10,6 +10,12 @@ import { projectTask, taskKind, type TaskState, type TaskView } from "./task-mod
 import { TaskTranscript } from "./task-timeline";
 import { TaskComposer } from "./task-composer";
 import type { ControlRoomController } from "./use-control-room";
+import {
+  extractTaskArtifacts, initialArtifactPanelState, mergeArtifacts, newestTaskArtifactId,
+  reduceArtifactPanel, shareArtifact,
+} from "./artifact-model";
+import { PreviewPanel } from "./preview-panel";
+import { useHostArtifacts } from "./use-host-artifacts";
 
 const taskRoute: HostRoute = { view: "work", agent: null, section: "work" };
 
@@ -35,9 +41,53 @@ export function Workspace({ control, preview = false }: { readonly control: Cont
   const selectedEvents = selected === undefined ? [] : (control.events[selected.taskId] ?? []);
   const live = selected === undefined ? undefined : control.live[selected.taskId];
   const connected = control.connection === "connected";
+  const hostArtifacts = useHostArtifacts(connected);
+  const taskArtifacts = useMemo(() => extractTaskArtifacts(selectedEvents), [selectedEvents]);
+  const artifacts = useMemo(
+    () => mergeArtifacts(taskArtifacts, hostArtifacts.sites, hostArtifacts.apps),
+    [hostArtifacts.apps, hostArtifacts.sites, taskArtifacts],
+  );
+  const newestTaskId = newestTaskArtifactId(taskArtifacts);
+  const [panel, dispatchPanel] = useReducer(
+    reduceArtifactPanel,
+    undefined,
+    () => reduceArtifactPanel(initialArtifactPanelState, {
+      type: "sync", artifacts, newestTaskArtifactId: newestTaskId,
+    }),
+  );
+  const [takeover, setTakeover] = useState(false);
+
+  useEffect(() => {
+    dispatchPanel({ type: "sync", artifacts, newestTaskArtifactId: newestTaskId });
+  }, [artifacts, newestTaskId]);
+
+  useEffect(() => {
+    if (newestTaskId !== null && connected) hostArtifacts.refresh();
+  }, [connected, hostArtifacts.refresh, newestTaskId]);
+
+  useEffect(() => {
+    if (!takeover || !panel.open) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setTakeover(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [panel.open, takeover]);
+
+  useEffect(() => {
+    if (!panel.open) setTakeover(false);
+  }, [panel.open]);
 
   function focusComposer(): void {
     document.getElementById("task-command")?.focus();
+  }
+
+  function openShare(path: string): void {
+    const artifact = shareArtifact(path);
+    if (artifact !== null) dispatchPanel({ type: "select", id: artifact.id });
+  }
+
+  function openArtifact(id: string): void {
+    setTakeover(false);
+    dispatchPanel({ type: "select", id });
   }
 
   return <HostShell
@@ -49,7 +99,13 @@ export function Workspace({ control, preview = false }: { readonly control: Cont
     refresh={() => void control.refresh()}
     logout={() => void control.leave()}
     navigationHref={taskHref}
-    taskPalette={{ tasks: control.tasks, onSelectTask: (taskId) => void control.selectTask(taskId), onNewTask: focusComposer }}
+    taskPalette={{
+      tasks: control.tasks,
+      onSelectTask: (taskId) => void control.selectTask(taskId),
+      onNewTask: focusComposer,
+      artifacts,
+      onPreviewArtifact: openArtifact,
+    }}
     onNewTask={focusComposer}
   >
     {control.error !== null && <div className="workspace-banner workspace-banner-error" role="alert">
@@ -62,7 +118,7 @@ export function Workspace({ control, preview = false }: { readonly control: Cont
       <span>{control.pendingCount} durable command{control.pendingCount === 1 ? "" : "s"} awaiting acknowledgement</span>
       <button onClick={() => void control.retryPending()} disabled={control.busy || !connected}>Retry</button>
     </div>}
-    <main id="host-main" className="workspace-grid">
+    <main id="host-main" className={`workspace-grid ${panel.open ? "with-preview" : ""} ${takeover && panel.open ? "preview-takeover" : ""}`.trim()}>
       <aside className="task-rail" aria-label="Tasks">
         <div className="rail-heading">
           <div><span className="eyebrow">Your work</span><h1>Tasks</h1></div>
@@ -98,13 +154,31 @@ export function Workspace({ control, preview = false }: { readonly control: Cont
           </div>
           <div className="stage-actions">
             <button className="secondary-button" onClick={() => setHistoryOpen(true)}><Pulse size={18} aria-hidden="true" />View history</button>
+            {!panel.open && <button className="secondary-button" onClick={() => dispatchPanel({ type: "open", artifacts })}>
+              <Stack size={18} aria-hidden="true" />Preview{artifacts.length > 0 ? ` (${artifacts.length})` : ""}
+            </button>}
           </div>
-          <TaskTranscript events={selectedEvents} live={live} />
+          <TaskTranscript events={selectedEvents} live={live} onOpenShare={openShare} />
           {connected ? <TaskComposer key={selected.taskId} task={selected} busy={control.busy} connected={connected}
             onSubmit={(text, options) => control.submit(text, options)} />
             : <p className="composer-offline">Reconnect to send a message.</p>}
         </>}
       </section>
+      {panel.open && <PreviewPanel
+        artifacts={artifacts}
+        selectedId={panel.selectedId}
+        takeover={takeover && panel.open}
+        busy={hostArtifacts.busy}
+        loading={hostArtifacts.loading}
+        notice={hostArtifacts.notice}
+        error={hostArtifacts.error}
+        onSelect={(id) => dispatchPanel({ type: "select", id })}
+        onDismiss={() => { setTakeover(false); dispatchPanel({ type: "dismiss" }); }}
+        onTakeover={setTakeover}
+        onRefresh={hostArtifacts.refresh}
+        onUnpublish={(name) => void hostArtifacts.unpublish(name)}
+        onStopApp={(name) => void hostArtifacts.stopApp(name)}
+      />}
     </main>
     <HistoryDrawer events={selectedEvents} open={historyOpen} onClose={() => setHistoryOpen(false)} />
   </HostShell>;

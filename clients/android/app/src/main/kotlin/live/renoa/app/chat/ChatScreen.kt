@@ -47,7 +47,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +71,7 @@ import live.renoa.app.agents.WorkStep
 import live.renoa.app.badge.Badge
 import live.renoa.app.badge.describe
 import live.renoa.app.dictation.DictationStatusLine
+import live.renoa.app.signin.LocalServerOrigin
 import live.renoa.app.theme.LocalReducedMotion
 import live.renoa.app.ui.AskCard
 import live.renoa.app.ui.LinkLine
@@ -130,9 +130,30 @@ fun ChatScreen(
     LaunchedEffect(state.messages.size) { viewModel.seen() }
     QuickWifi()
 
-    var opened by rememberSaveable { mutableStateOf<String?>(null) }
-    val openFile = remember { { share: Uuid -> opened = share.toString() } }
+    val serverOrigin = LocalServerOrigin.current
+    var preview by remember { mutableStateOf<PreviewArtifact?>(null) }
+    val currentPreview =
+        preview?.let { shown ->
+            when (shown) {
+                is PreviewArtifact.LiveApp -> state.hostApps.firstOrNull { it.name == shown.app.name }?.let { PreviewArtifact.LiveApp(it) } ?: shown
+                is PreviewArtifact.Site -> state.hostSites.firstOrNull { it.name == shown.site.name }?.let { PreviewArtifact.Site(it) } ?: shown
+                is PreviewArtifact.Shared -> shown
+            }
+        }
+    val openFile = remember { { share: Uuid -> preview = PreviewArtifact.Shared(share) } }
+    val artifactLinks = remember(state.hostSites, state.hostApps) {
+        ArtifactLinks(state.hostSites, state.hostApps, open = { preview = it })
+    }
     var activityView by remember { mutableStateOf<ActivityView?>(null) }
+    LaunchedEffect(state.loaded, state.link, state.messages.size) {
+        if (state.link == Link.Connected) viewModel.refreshHostArtifacts()
+    }
+    LaunchedEffect(state.hostSites, preview) {
+        val shown = preview
+        if (shown is PreviewArtifact.Site && state.hostSites.none { it.name == shown.site.name }) {
+            preview = null
+        }
+    }
 
     val visualActions =
         remember(viewModel) {
@@ -143,6 +164,7 @@ fun ChatScreen(
         CompositionLocalProvider(
             LocalSharedFiles provides openFile,
             LocalLibraryLinks provides onOpenBoard,
+            LocalArtifacts provides artifactLinks,
             LocalVisualActions provides visualActions,
         ) {
             Column(
@@ -151,7 +173,7 @@ fun ChatScreen(
                     .background(Palette.background)
                     .imePadding()
                     .navigationBarsPadding()
-                    .then(if (opened != null) Modifier.clearAndSetSemantics {} else Modifier),
+                    .then(if (preview != null) Modifier.clearAndSetSemantics {} else Modifier),
             ) {
                 Header(agent, state.main, state.link, state.working, state.streaming != null, onBack, onOpenProfile)
                 Hairline()
@@ -219,9 +241,17 @@ fun ChatScreen(
             roster = state.roster,
             onDismiss = { activityView = null },
         )
-        opened?.let { share ->
-            BackHandler { opened = null }
-            SharedFileView(Uuid.parse(share), from = agent?.name ?: "your agent", viewModel::linkTo, onClose = { opened = null })
+        currentPreview?.let { artifact ->
+            BackHandler { preview = null }
+            ArtifactPreviewSheet(
+                artifact = artifact,
+                origin = serverOrigin,
+                from = agent?.name ?: "your agent",
+                linkTo = viewModel::linkTo,
+                onClose = { preview = null },
+                onStopApp = viewModel::stopLiveApp,
+                onUnpublishSite = viewModel::unpublishSite,
+            )
         }
     }
 }

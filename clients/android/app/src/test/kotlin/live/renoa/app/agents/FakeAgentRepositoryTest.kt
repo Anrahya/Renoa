@@ -439,6 +439,21 @@ class FakeAgentRepositoryTest {
         assertEquals(github, repo.routines.value.first { it.id == "github" }, "back on, it runs as before")
         assertEquals(Problem.NotFound, assertFailsWith<RepositoryException> { repo.setRoutine("nope", on = true, "op-3") }.problem)
     }
+
+    @Test
+    fun hostSitesAndLiveAppsAreListedStoppedAndUnpublishedWithHostAnswers() = runTest {
+        val repo = FakeAgentRepository(backgroundScope, FakeWorld.demo(), wordDelayMs = 0)
+        assertEquals(listOf("demo"), repo.hostSites().map { it.name })
+        assertEquals(listOf("preview"), repo.hostApps().map { it.name })
+        assertEquals(HostAppState.Running, repo.hostApps().single().state)
+        val stopped = repo.stopLiveApp("preview")
+        assertEquals(HostAppState.Stopped, stopped.state)
+        assertEquals(HostAppState.Stopped, repo.hostApps().single().state)
+        assertEquals(true, repo.unpublishSite("demo"))
+        assertEquals(emptyList(), repo.hostSites())
+        assertEquals(false, repo.unpublishSite("demo"))
+        assertFailsWith<RepositoryException> { repo.stopLiveApp("missing") }
+    }
 }
 
 /** Lets every pending delay run. `advanceUntilIdle` would skip them: the fake's work lives in the background scope. */

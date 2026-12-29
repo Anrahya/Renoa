@@ -162,6 +162,7 @@ private fun ReplyStyle(links: ReferenceLinkHandler, diagrams: ReplyDiagrams, arr
         )
     val shared = LocalSharedFiles.current
     val library = LocalLibraryLinks.current
+    val artifacts = LocalArtifacts.current
     val annotator =
         remember(links, inlineCode, markdownColors, shared != null, library != null) {
             val highlight = SpanStyle(color = markdownColors.highlightText, background = markdownColors.highlightBackground)
@@ -174,7 +175,7 @@ private fun ReplyStyle(links: ReferenceLinkHandler, diagrams: ReplyDiagrams, arr
             ).annotator
         }
     val platform = LocalUriHandler.current
-    val web = remember(platform, shared, library) { WebLinks(platform, shared, library) }
+    val web = remember(platform, shared, library, artifacts) { WebLinks(platform, shared, library, artifacts) }
     val padding = markdownPadding(block = 3.dp, list = 2.dp, listItemTop = 2.dp, listItemBottom = 2.dp, listIndent = 12.dp, codeBlock = PaddingValues(horizontal = 12.dp, vertical = 10.dp))
     val dimens = markdownDimens(codeBackgroundCornerSize = RenoaShapes.Control)
     val components = remember(diagrams, arriving) { replyComponents(diagrams, arriving) }

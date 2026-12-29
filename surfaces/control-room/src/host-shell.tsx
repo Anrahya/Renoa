@@ -4,6 +4,8 @@ import {
   SignOut, Stack, Sun,
 } from "@phosphor-icons/react";
 import type { TaskSummary } from "@renoa/rcp-client/browser";
+import type { HostLiveApp, HostSite } from "./host-artifacts-client";
+import type { PreviewArtifact } from "./artifact-model";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -49,14 +51,22 @@ export interface HostShellProps {
     readonly tasks: readonly TaskSummary[];
     readonly onSelectTask: (taskId: string) => void;
     readonly onNewTask?: () => void;
+    readonly artifacts?: readonly PreviewArtifact[];
+    readonly onPreviewArtifact?: ((id: string) => void) | undefined;
   };
   readonly onNewTask?: () => void;
   readonly onRunAutomation?: ((automationId: string) => void) | undefined;
+  readonly hostArtifacts?: {
+    readonly sites: readonly HostSite[] | null;
+    readonly apps: readonly HostLiveApp[] | null;
+  };
+  readonly onPreviewArtifact?: ((id: string) => void) | undefined;
 }
 
 export function HostShell({
   route, snapshot, status, preview, designPreview = false, receivedAt, refresh, logout, children,
   navigationHref = (view) => `#${view}`, taskPalette, onNewTask, onRunAutomation,
+  hostArtifacts, onPreviewArtifact,
 }: HostShellProps) {
   const savedConfiguration = useSavedPreviewConfiguration();
   const { theme, toggle } = useTheme();
@@ -81,13 +91,18 @@ export function HostShell({
     else window.location.hash = href.replace(/^#/, "");
   }, []);
   const paletteItems = useMemo(() => snapshot !== null
-    ? buildHostPaletteItems({ snapshot, theme, navigate: go, toggleTheme: toggle, onNewTask, onRunAutomation })
+    ? buildHostPaletteItems({
+      snapshot, theme, navigate: go, toggleTheme: toggle, onNewTask, onRunAutomation,
+      artifacts: hostArtifacts ?? null, onPreviewArtifact,
+    })
     : buildTaskPaletteItems({
       tasks: taskPalette?.tasks ?? [], theme, toggleTheme: toggle,
       selectTask: taskPalette?.onSelectTask ?? (() => undefined),
       onOpenView: (view) => go(navigationHref(view)),
       onNewTask: taskPalette?.onNewTask ?? onNewTask,
-    }), [snapshot, theme, go, toggle, onNewTask, onRunAutomation, taskPalette, navigationHref]);
+      artifacts: taskPalette?.artifacts,
+      onPreviewArtifact: taskPalette?.onPreviewArtifact,
+    }), [snapshot, theme, go, toggle, onNewTask, onRunAutomation, hostArtifacts, onPreviewArtifact, taskPalette, navigationHref]);
 
   return <div className={`renoa-ui min-h-svh ${theme === "dark" ? "dark" : ""}`.trim()} data-theme={theme}>
     <a className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-background focus:p-3" href="#host-main" onClick={event => {

@@ -11,6 +11,15 @@
 .workspace-banner-pending { background: var(--muted); color: var(--foreground-soft); }
 
 .workspace-grid { display: grid; grid-template-columns: 300px minmax(0, 1fr); min-height: calc(100svh - 56px); }
+.workspace-grid.with-preview { grid-template-columns: 300px minmax(0, 1fr) minmax(360px, 42vw); }
+.workspace-grid.with-preview .task-stage { width: min(760px, calc(100% - 32px)); }
+.workspace-grid.preview-takeover { grid-template-columns: minmax(0, 1fr); }
+.workspace-grid.preview-takeover > .task-rail,
+.workspace-grid.preview-takeover > .task-stage { display: none; }
+.workspace-grid.preview-takeover > .preview-panel { border-left: 0; }
+.preview-panel.preview-takeover .preview-body { min-height: calc(100svh - 270px); }
+.preview-panel.preview-takeover .artifact-frame,
+.preview-panel.preview-takeover .preview-body .artifact-guidance { min-height: calc(100svh - 300px); }
 .task-rail { padding: 24px 16px; border-right: 1px solid var(--border); background: var(--sidebar); }
 .rail-heading, .stage-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .rail-heading { padding: 0 6px 16px; }

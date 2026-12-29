@@ -21,8 +21,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import live.renoa.app.dictation.DictationToken
-import live.renoa.app.dictation.HostDictation
-import live.renoa.app.library.HostLibrary
 import live.renoa.app.library.LibraryDelete
 import live.renoa.app.library.LibraryItem
 import live.renoa.app.library.LibraryPage
@@ -87,17 +85,7 @@ class RcpAgentRepository(
             shown = { taskId -> synchronized(lock) { rooms.values.any { it.taskId == taskId && it.attached } } },
             dropped = { taskId, change -> synchronized(lock) { rooms.values.firstOrNull { it.taskId == taskId } }?.let { update(it, change) } },
         )
-    private val hostClient = HostClient(surface)
-    private val host = HostAgents(hostClient)
-    private val modelCatalog = ModelCatalogCache(host::options)
-    private val profiles = HostProfiles(host)
-    private val owner = HostOwner(hostClient)
-    private val uploads = HostUploads(hostClient)
-    private val heldRoutines = HeldRoutines(HostRoutines(hostClient), changed = ::publish)
-    private val hostFeed = HostFeed(hostClient)
-    private val heldFeed = HeldFeed(hostFeed, changed = ::publish)
-    private val hostLibrary = HostLibrary(hostClient)
-    private val hostDictation = HostDictation(hostClient)
+    private val services = HostServices(surface, ::publish)
     private val libraryChanges = MutableStateFlow(0L)
     override val libraryVersion: StateFlow<Long> = libraryChanges.asStateFlow()
 
@@ -149,7 +137,7 @@ class RcpAgentRepository(
                         nudges.tryReceive()
                     }
                     refusals = 0
-                    RcpSync.refreshHost(::readObservation, heldFeed::read, ::readProfiles)
+                    RcpSync.refreshHost(::readObservation, services.heldFeed::read, ::readProfiles)
                     // Only a connection that got this far resets the wait, so one that fails at once backs off.
                     attempt = 0
                     coroutineScope {
@@ -160,7 +148,7 @@ class RcpAgentRepository(
                                     delay(rosterEvery)
                                     unsent.send()
                                     follow(surface.listTargets())
-                                    RcpSync.refreshHost(::readObservation, heldFeed::read, ::readProfiles)
+                                    RcpSync.refreshHost(::readObservation, services.heldFeed::read, ::readProfiles)
                                 }
                             }
                         surface.awaitDisconnect()
@@ -193,7 +181,7 @@ class RcpAgentRepository(
         val connected = synchronized(lock) { (linkState.value == Link.Connected).also { if (!it) nudges.trySend(Unit) } }
         if (!connected) return
         scope.launch { runCatching { surface.probe() } }
-        scope.launch { heldFeed.read() }
+        scope.launch { services.heldFeed.read() }
     }
 
     private suspend fun follow(targets: List<TargetSummary>) = following.withLock {
@@ -254,30 +242,30 @@ class RcpAgentRepository(
         synchronized(lock) {
             publishCount++
             // Read under the lock too, so a publish holding an ask the owner has since answered never lands last.
-            val asks = heldFeed.asks()
+            val asks = services.heldFeed.asks()
             roster.value =
                 rooms.filterValues { it.attached }.map { (id, room) ->
                     val hostId = hostAgentId(id)
                     val ask = hostId?.let { asks[it.toString()] }?.ask
                     val state = if (ask != null && room.journal.state.homeRank > AgentState.Wants.homeRank) AgentState.Wants else room.journal.state
                     AgentSummary(
-                        id, room.target.name, purpose = hostId?.let(profiles::purpose).orEmpty(), state = state,
+                        id, room.target.name, purpose = hostId?.let(services.profiles::purpose).orEmpty(), state = state,
                         glance = room.journal.glance.copy(ask = ask),
-                        look = hostId?.let(profiles::look) ?: fallbackLookForTarget(room.target.target),
+                        look = hostId?.let(services.profiles::look) ?: fallbackLookForTarget(room.target.target),
                     )
                 }
             val named = main?.id
             shown.show(rooms.keys, roster.value, main?.let { { id: String -> named != null && hostAgentId(id) == named } })
             val rosterId = { agent: String -> rooms.entries.firstOrNull { (_, room) -> room.attached && room.target.target == "$AGENT_TARGET$agent" }?.key }
-            heldRoutines.shown(rosterId, here())?.let { shown.routines.value = it }
-            heldFeed.shown(rosterId)?.let { shownFeed.value = it }
+            services.heldRoutines.shown(rosterId, here())?.let { shown.routines.value = it }
+            services.heldFeed.shown(rosterId)?.let { shownFeed.value = it }
         }
     }
 
     /** Reads what each followed Host agent is for and how it looks, as [HostProfiles] says. */
     private suspend fun readProfiles() {
         val agents = synchronized(lock) { rooms.filterValues { it.attached }.keys.mapNotNull(::hostAgentId) }
-        profiles.read(agents, ::publish)
+        services.profiles.read(agents, ::publish)
     }
 
     /**
@@ -285,42 +273,50 @@ class RcpAgentRepository(
      * be read, or names its main agent by something that is not an id, the last answer stands.
      */
     private suspend fun readObservation() {
-        val observed = heldRoutines.read() ?: return
+        val observed = services.heldRoutines.read() ?: return
         val named = observed.mainAgent
         val id = if (named == null) null else Uuid.parseOrNull(named.id) ?: return
         synchronized(lock) { main = MainAnswer(id) }
         publish()
     }
 
-    override suspend fun hasAgents(): Boolean = owner.hasAgents()
+    override suspend fun hasAgents(): Boolean = services.owner.hasAgents()
 
-    override suspend fun ownerProfile(): OwnerProfile = owner.profile()
+    override suspend fun ownerProfile(): OwnerProfile = services.owner.profile()
 
-    override suspend fun saveOwnerProfile(expectedRevision: String, content: String): OwnerProfile = owner.saveProfile(expectedRevision, content)
+    override suspend fun saveOwnerProfile(expectedRevision: String, content: String): OwnerProfile = services.owner.saveProfile(expectedRevision, content)
 
-    override suspend fun setRoutine(routineId: String, on: Boolean, operationId: String) = heldRoutines.set(routineId, on, operationId)
+    override suspend fun setRoutine(routineId: String, on: Boolean, operationId: String) = services.heldRoutines.set(routineId, on, operationId)
 
-    override suspend fun runRoutine(routineId: String, operationId: String) = hostFeed.runNow(routineId, operationId)
+    override suspend fun runRoutine(routineId: String, operationId: String) = services.hostFeed.runNow(routineId, operationId)
 
-    override suspend fun memory(): OwnerMemory = owner.memory()
+    override suspend fun memory(): OwnerMemory = services.owner.memory()
 
-    override suspend fun apps(agentId: String): List<AgentApp> = host.apps(onHost(agentId))
+    override suspend fun apps(agentId: String): List<AgentApp> = services.host.apps(onHost(agentId))
 
-    override suspend fun setApp(agentId: String, connection: String, on: Boolean): List<AgentApp> = host.setApp(onHost(agentId), connection, on)
+    override suspend fun setApp(agentId: String, connection: String, on: Boolean): List<AgentApp> = services.host.setApp(onHost(agentId), connection, on)
 
-    override suspend fun libraryList(cursor: String?): LibraryPage = hostLibrary.list(cursor)
+    override suspend fun libraryList(cursor: String?): LibraryPage = services.hostLibrary.list(cursor)
 
-    override suspend fun libraryBoard(slug: String): LibraryItem = hostLibrary.get(slug)
+    override suspend fun libraryBoard(slug: String): LibraryItem = services.hostLibrary.get(slug)
 
     override suspend fun patchLibrary(slug: String, patch: LibraryPatch): LibraryItem =
-        hostLibrary.patch(slug, patch).also { libraryChanges.update { v -> v + 1L } }
+        services.hostLibrary.patch(slug, patch).also { libraryChanges.update { v -> v + 1L } }
 
     override suspend fun deleteLibrary(slug: String, delete: LibraryDelete) {
-        hostLibrary.delete(slug, delete)
+        services.hostLibrary.delete(slug, delete)
         libraryChanges.update { v -> v + 1L }
     }
 
-    override suspend fun dictationToken(): DictationToken = hostDictation.mint()
+    override suspend fun dictationToken(): DictationToken = services.hostDictation.mint()
+
+    override suspend fun hostSites(): List<HostSite> = services.hostArtifacts.sites()
+
+    override suspend fun hostApps(): List<HostLiveApp> = services.hostArtifacts.apps()
+
+    override suspend fun unpublishSite(name: String): Boolean = services.hostArtifacts.unpublish(name)
+
+    override suspend fun stopLiveApp(name: String): HostLiveApp = services.hostArtifacts.stop(name)
 
     private fun onHost(agentId: String): Uuid = hostAgentId(agentId) ?: throw RepositoryException(Problem.NotFound, "$agentId is not an agent on the Host")
 
@@ -348,7 +344,7 @@ class RcpAgentRepository(
         val room = room(agentId)
         val trimmed = text.trim()
         if (trimmed.isEmpty() && files.isEmpty()) throw RepositoryException(Problem.Invalid, "A message needs some words in it.")
-        val attachments = files.map { uploads.upload(it) }
+        val attachments = files.map { services.uploads.upload(it) }
         val localId =
             if (files.isEmpty() && linkState.value == Link.Connected) {
                 Uuid.random().also { id -> updateConversationOnly(room) { sendingOptimistic(id, trimmed) } }
@@ -418,12 +414,12 @@ class RcpAgentRepository(
 
     override suspend fun answer(agentId: String, choice: String) {
         val room = room(agentId)
-        heldFeed.answer(hostAgentId(agentId)?.let { heldFeed.asks()[it.toString()] }, room.taskId, choice) { send(agentId, it) }
+        services.heldFeed.answer(hostAgentId(agentId)?.let { services.heldFeed.asks()[it.toString()] }, room.taskId, choice) { send(agentId, it) }
     }
 
-    override suspend fun dismiss(noteId: String) = heldFeed.dismiss(noteId)
+    override suspend fun dismiss(noteId: String) = services.heldFeed.dismiss(noteId)
 
-    override suspend fun runAgain(noteId: String) = heldFeed.runAgain(noteId, Uuid.random().toString())
+    override suspend fun runAgain(noteId: String) = services.heldFeed.runAgain(noteId, Uuid.random().toString())
 
     override suspend fun markSeen(agentId: String) {
         val room = room(agentId)
@@ -442,19 +438,19 @@ class RcpAgentRepository(
 
     override suspend fun approveComputer(code: String): String = reaching { surface.approveDevice(code) }.label
 
-    override suspend fun profile(agentId: String): AgentProfile = host.definition(onHost(agentId)).toProfile(agentId)
+    override suspend fun profile(agentId: String): AgentProfile = services.host.definition(onHost(agentId)).toProfile(agentId)
 
     override suspend fun starterAbilities(): List<AbilitySwitch> = emptyList()
 
-    override suspend fun modelOptions(): ModelCatalog = modelCatalog.get()
+    override suspend fun modelOptions(): ModelCatalog = services.modelCatalog.get()
 
-    override suspend fun heartbeat(agentId: String): Int = host.heartbeat(onHost(agentId))
+    override suspend fun heartbeat(agentId: String): Int = services.host.heartbeat(onHost(agentId))
 
-    override suspend fun setHeartbeat(agentId: String, hours: Int, operationId: String): Int = host.setHeartbeat(onHost(agentId), hours, operationId)
+    override suspend fun setHeartbeat(agentId: String, hours: Int, operationId: String): Int = services.host.setHeartbeat(onHost(agentId), hours, operationId)
 
     override suspend fun create(request: CreateAgent): AgentProfile {
         if (request.litAbilities.isNotEmpty()) throw RepositoryException(Problem.Invalid, "the Host cannot switch abilities yet")
-        val record = host.create(request.operationId, request.name, request.purpose.trim().ifEmpty { null })
+        val record = services.host.create(request.operationId, request.name, request.purpose.trim().ifEmpty { null })
         readObservation()
         val target = "$AGENT_TARGET${record.id}"
         val joined =
@@ -464,9 +460,9 @@ class RcpAgentRepository(
             throw RepositoryException(Problem.Unavailable, "agent ${record.id} was made, but its chat could not be opened")
         }
         val made = Uuid.parse(record.id)
-        profiles.learned(made, record.operational.purpose.orEmpty())
+        services.profiles.learned(made, record.operational.purpose.orEmpty())
         publish()
-        profiles.read(listOf(made), ::publish)
+        services.profiles.read(listOf(made), ::publish)
         return record.toProfile(agentId(joined))
     }
 

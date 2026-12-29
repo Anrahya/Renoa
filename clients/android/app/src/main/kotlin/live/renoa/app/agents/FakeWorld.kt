@@ -120,6 +120,17 @@ object FakeWorld {
             AgentApp("exa", "exa", "https://mcp.exa.ai/mcp", on = false),
         )
 
+    /** The Host's demo published sites and live apps. */
+    fun sites(): List<HostSite> =
+        listOf(
+            HostSite("demo", idFor("Renoa"), "dist", 3, 128, 1_786_137_600_000L, "/sites/demo/"),
+        )
+
+    fun liveApps(): List<HostLiveApp> =
+        listOf(
+            HostLiveApp("preview", idFor("Renoa"), "app", "python3 server.py", 20001, HostAppState.Running, null, 1_786_137_600_000L, 1_786_137_600_000L, "/apps/preview/"),
+        )
+
     /** The owner's own day: food, posting, new projects, groceries and deals. No meetings, no flights. */
     fun demo(): List<AgentSeed> =
         listOf(
