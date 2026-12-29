@@ -1,11 +1,18 @@
-//! The apps an agent can use, listed and switched by the owner. Switching one
-//! off takes its tools away and keeps its sign-in; switching it on again needs
-//! none.
+//! The apps an agent can use, listed, switched and re-authorized by the owner.
+//! Switching one off takes its tools away and keeps its sign-in; switching it
+//! on again needs none.
 
-use renoa_local::{AgentApp, LocalHost, LocalHostError, McpHostError};
+use std::sync::Arc;
+
+use renoa_local::{
+    AgentApp, AppAuthorizationStatus, LocalHost, LocalHostError, McpHostError, PluginError,
+};
 use serde::Deserialize;
 
-use super::reply::{CONFLICT, NOT_FOUND, Reply, UNAVAILABLE, UNPROCESSABLE, agent_id, log};
+use super::{
+    owner_authorize::OwnerAuthorizations,
+    reply::{CONFLICT, NOT_FOUND, Reply, UNAVAILABLE, UNPROCESSABLE, agent_id, log},
+};
 
 /// The state asked for. Asking twice is the same as asking once.
 #[derive(Deserialize)]
@@ -28,6 +35,50 @@ pub(super) async fn set(host: &LocalHost, id: &str, connection: &str, switch: Sw
     }
 }
 
+/// Starts or resumes the connection's own authorization flow at the owner's
+/// request, returning the setup link the person must open or an already
+/// authorized outcome.
+pub(super) async fn authorize(
+    host: Arc<LocalHost>,
+    watches: &OwnerAuthorizations,
+    id: &str,
+    connection: &str,
+) -> Reply {
+    let agent = match agent_id(id) {
+        Ok(agent) => agent,
+        Err(reply) => return reply,
+    };
+    if let Err(error) = host
+        .validate_agent_app_authorization(agent, connection)
+        .await
+    {
+        return failure(&error);
+    }
+    // A retry replaces any pending watch and waits for it to clean up the
+    // abandoned flow before the new flow starts.
+    watches.replace(connection).await;
+    let operation_id = format!("host-authorize.{}", uuid::Uuid::new_v4());
+    match host
+        .authorize_agent_app(agent, connection, &operation_id)
+        .await
+    {
+        Ok(authorization) => {
+            if authorization.status == AppAuthorizationStatus::SetupRequired {
+                watches
+                    .watch(
+                        Arc::clone(&host),
+                        agent,
+                        connection.to_owned(),
+                        operation_id,
+                    )
+                    .await;
+            }
+            Reply::json(&authorization)
+        }
+        Err(error) => failure(&error),
+    }
+}
+
 fn answer(outcome: Result<Vec<AgentApp>, LocalHostError>) -> Reply {
     #[derive(serde::Serialize)]
     struct Apps {
@@ -35,32 +86,43 @@ fn answer(outcome: Result<Vec<AgentApp>, LocalHostError>) -> Reply {
     }
     match outcome {
         Ok(apps) => Reply::json(&Apps { apps }),
-        Err(LocalHostError::AgentNotFound(_)) => {
+        Err(error) => failure(&error),
+    }
+}
+
+fn failure(error: &LocalHostError) -> Reply {
+    match error {
+        LocalHostError::AgentNotFound(_) => {
             Reply::failure(NOT_FOUND, "not_found", "This agent no longer exists.")
         }
-        // An unknown connection, or one whose sign-in never finished.
-        Err(LocalHostError::Mcp(McpHostError::NotFound(_))) => Reply::failure(
-            NOT_FOUND,
-            "app_not_found",
-            "This app is not set up any more. Ask an agent to connect it again.",
-        ),
-        Err(LocalHostError::Mcp(McpHostError::Invalid(reason))) => {
-            Reply::failure(UNPROCESSABLE, "invalid_app", &reason)
+        LocalHostError::Mcp(mcp) | LocalHostError::Plugin(PluginError::Mcp(mcp)) => match mcp {
+            // An unknown connection, or one whose sign-in never finished.
+            McpHostError::NotFound(_) => Reply::failure(
+                NOT_FOUND,
+                "app_not_found",
+                "This app is not set up any more. Ask an agent to connect it again.",
+            ),
+            McpHostError::Invalid(reason) => Reply::failure(UNPROCESSABLE, "invalid_app", reason),
+            // The plugin that serves it is switched off, replaced or not
+            // admitted for this agent.
+            McpHostError::Conflict(reason) => Reply::failure(CONFLICT, "app_unavailable", reason),
+            _ => unavailable(error),
+        },
+        LocalHostError::Plugin(PluginError::Invalid(reason)) => {
+            Reply::failure(UNPROCESSABLE, "invalid_app", reason)
         }
-        // The plugin that serves it is switched off, replaced or not admitted
-        // for this agent.
-        Err(LocalHostError::Mcp(McpHostError::Conflict(_))) => Reply::failure(
-            CONFLICT,
-            "app_unavailable",
-            "This app can't be turned on from here. Ask the agent to set it up again.",
-        ),
-        Err(error) => {
-            log("apps", &error.to_string());
-            Reply::failure(
-                UNAVAILABLE,
-                "host_unavailable",
-                "The apps could not be read or changed. Retry the same request.",
-            )
+        LocalHostError::Plugin(PluginError::Conflict(reason)) => {
+            Reply::failure(CONFLICT, "app_unavailable", reason)
         }
+        _ => unavailable(error),
     }
+}
+
+fn unavailable(error: &LocalHostError) -> Reply {
+    log("apps", &error.to_string());
+    Reply::failure(
+        UNAVAILABLE,
+        "host_unavailable",
+        "The apps could not be read or changed. Retry the same request.",
+    )
 }

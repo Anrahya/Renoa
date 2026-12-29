@@ -55,7 +55,7 @@ impl PluginManager {
         .await?
     }
 
-    pub(super) async fn preflight_account(
+    pub(crate) async fn preflight_account(
         &self,
         agent: &renoa_kernel::AgentId,
         account: &str,

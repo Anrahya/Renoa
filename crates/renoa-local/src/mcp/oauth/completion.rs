@@ -1,9 +1,12 @@
+use std::time::Duration;
+
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    OAuthCoordinator, process,
+    OAuthCoordinator, adapter_may_have_dispatched, process,
     process::OAuthResult,
+    relay_http::relay_unavailable,
     resolution::{ensure_local_state_unchanged, unknown},
     secret_store::OAuthSecretBundle,
     store::{OAuthFlow, OAuthPhase, OAuthReceipt},
@@ -352,4 +355,142 @@ impl OAuthCoordinator {
         }
         Ok(())
     }
+}
+
+/// How long cleanup waits for a relay acknowledgement before leaving the
+/// reservation to expire; the local flow row and secret bundle are removed
+/// before this request starts.
+const CLEANUP_ACK_BOUND: Duration = Duration::from_secs(2);
+
+impl OAuthCoordinator {
+    /// Removes a saved flow, its pending secret bundle and its relay
+    /// reservation when it is waiting on a person. A flow whose exchange may
+    /// have dispatched is kept unless `include_dispatched` is true (an explicit
+    /// restart abandons it).
+    pub(super) async fn abandon_saved_flow(
+        &self,
+        connection_id: &str,
+        operation_id: &str,
+        credential_id: Option<&str>,
+        include_dispatched: bool,
+    ) -> Result<(), McpHostError> {
+        let Some(flow) = self.flows.load(connection_id).await? else {
+            return Ok(());
+        };
+        if flow.operation_id != operation_id {
+            return Ok(());
+        }
+        if !include_dispatched
+            && !matches!(
+                flow.phase,
+                OAuthPhase::BeginInFlight
+                    | OAuthPhase::AwaitingCallback
+                    | OAuthPhase::CallbackReady
+            )
+        {
+            return Ok(());
+        }
+        let mut first_error = self.flows.delete(&flow.connection_id).await.err();
+        if let Some(credential_id) = credential_id
+            && let Err(error) = self.secrets.delete(credential_id).await
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        let token = CancellationToken::new();
+        let acknowledged = match tokio::time::timeout(
+            CLEANUP_ACK_BOUND,
+            self.acknowledge_relay_callback(&flow, &token),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(relay_unavailable(
+                "callback acknowledgement timed out during cleanup",
+            )),
+        };
+        if first_error.is_none()
+            && let Err(error) = acknowledged
+        {
+            first_error = Some(error);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Logs cleanup trouble for a flow that failed before any callback could
+    /// be used, keeping the original failure as the answer.
+    pub(super) async fn cleanup_failed_flow(&self, flow: &OAuthFlow, credential_id: Option<&str>) {
+        if let Err(error) = self.flows.delete(&flow.connection_id).await {
+            cleanup_warning("flow cleanup delete failed", &error);
+        }
+        if let Some(credential_id) = credential_id
+            && let Err(error) = self.secrets.delete(credential_id).await
+        {
+            cleanup_warning("flow cleanup secret delete failed", &error);
+        }
+        self.acknowledge_unused_callback(flow).await;
+    }
+
+    /// Handles an adapter `oauth_begin` failure: one that may have dispatched
+    /// marks the flow unknown (never retried blindly), while an early failure
+    /// removes the flow row and relay reservation; either way the relay
+    /// reservation is released.
+    pub(super) async fn fail_begin(
+        &self,
+        flow: &OAuthFlow,
+        credential_id: Option<&str>,
+        error: McpAdapterError,
+    ) -> Result<McpHostError, McpHostError> {
+        if !adapter_may_have_dispatched(&error) {
+            self.cleanup_failed_flow(flow, credential_id).await;
+            return Ok(error.into());
+        }
+        self.mark_unknown(&flow.connection_id, &flow.operation_id)
+            .await?;
+        self.acknowledge_unused_callback(flow).await;
+        Ok(unknown(&flow.connection_id, &error.to_string()))
+    }
+
+    /// Marks a begin that returned an impossible refresh-only result unknown
+    /// and releases its relay reservation.
+    pub(super) async fn fail_refresh_only(
+        &self,
+        flow: &OAuthFlow,
+    ) -> Result<McpHostError, McpHostError> {
+        self.mark_unknown(&flow.connection_id, &flow.operation_id)
+            .await?;
+        self.acknowledge_unused_callback(flow).await;
+        Ok(unknown(
+            &flow.connection_id,
+            "OAuth begin returned an impossible refresh-only result",
+        ))
+    }
+
+    /// Releases the relay reservation of a flow that completed or failed in
+    /// the adapter before any person was asked to answer it.
+    pub(super) async fn acknowledge_unused_callback(&self, flow: &OAuthFlow) {
+        let token = CancellationToken::new();
+        match tokio::time::timeout(
+            CLEANUP_ACK_BOUND,
+            self.acknowledge_relay_callback(flow, &token),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => cleanup_warning("unused callback acknowledgement failed", &error),
+            Err(_) => cleanup_warning(
+                "unused callback acknowledgement timed out",
+                &relay_unavailable("timed out"),
+            ),
+        }
+    }
+}
+
+fn cleanup_warning(reason: &str, error: &McpHostError) {
+    renoa_telemetry::event(
+        "renoa.host",
+        "warn",
+        "oauth_flow_cleanup_failed",
+        &serde_json::json!({ "reason": reason, "error": error.to_string() }),
+    );
 }

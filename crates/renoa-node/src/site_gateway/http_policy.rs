@@ -258,3 +258,193 @@ pub(super) fn is_hop_by_hop(name: &str) -> bool {
             | "upgrade"
     )
 }
+
+/// The `frame-ancestors` source list preview responses carry: the coordinator's
+/// own origin, derived strictly from the node's configured WebSocket endpoint,
+/// or `'none`' when that endpoint is absent or not a strict `ws(s)` authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PreviewPolicy(HeaderValue);
+
+impl PreviewPolicy {
+    pub(super) fn from_endpoint(endpoint: &str) -> Self {
+        let value = coordinator_origin(endpoint).map_or_else(
+            || "frame-ancestors 'none'".to_owned(),
+            |origin| format!("frame-ancestors {origin}"),
+        );
+        let header = HeaderValue::from_str(&value)
+            .unwrap_or_else(|_| HeaderValue::from_static("frame-ancestors 'none'"));
+        Self(header)
+    }
+
+    /// Adds the policy as its own CSP header, beside any CSP an upstream app
+    /// already set, so browsers enforce the intersection and the app's own CSP
+    /// is never modified or weakened.
+    pub(super) fn append(&self, response: &mut Response) {
+        response
+            .headers_mut()
+            .append(header::CONTENT_SECURITY_POLICY, self.0.clone());
+    }
+}
+
+/// Derives the coordinator origin a preview may be framed by from the node's
+/// configured WebSocket endpoint. Only `ws://`/`wss://` with a strict bare
+/// authority is accepted; any other value yields `None`.
+pub(super) fn coordinator_origin(endpoint: &str) -> Option<String> {
+    if !endpoint.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return None;
+    }
+    let (scheme, rest) = endpoint.split_once("://")?;
+    let origin_scheme = if scheme.eq_ignore_ascii_case("wss") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("ws") {
+        "http"
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !valid_authority(authority) {
+        return None;
+    }
+    Some(format!(
+        "{origin_scheme}://{}",
+        authority.to_ascii_lowercase()
+    ))
+}
+
+fn valid_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.len() > 255 {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        return host.parse::<std::net::Ipv6Addr>().is_ok()
+            && (tail.is_empty() || valid_port_suffix(tail));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if !valid_host(host) {
+        return false;
+    }
+    port.is_none_or(|port| valid_port_suffix(&format!(":{port}")))
+}
+
+/// A bare host is a valid IPv4 literal or a DNS name whose labels are each
+/// non-empty, at most 63 bytes, begin and end with an ASCII letter or digit,
+/// and contain only ASCII letters, digits or hyphens inside.
+fn valid_host(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && label
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && label
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+    })
+}
+
+fn valid_port_suffix(suffix: &str) -> bool {
+    let Some(port) = suffix.strip_prefix(':') else {
+        return false;
+    };
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PreviewPolicy, coordinator_origin};
+
+    #[test]
+    fn a_valid_websocket_endpoint_derives_a_bare_coordinator_origin() {
+        assert_eq!(
+            coordinator_origin("wss://renoa.live/ws").as_deref(),
+            Some("https://renoa.live")
+        );
+        assert_eq!(
+            coordinator_origin("ws://127.0.0.1:8787/connect?x=1").as_deref(),
+            Some("http://127.0.0.1:8787")
+        );
+        assert_eq!(
+            coordinator_origin("wss://[::1]:8443/ws").as_deref(),
+            Some("https://[::1]:8443")
+        );
+        assert_eq!(
+            coordinator_origin("WSS://Renoa.Live:443/ws").as_deref(),
+            Some("https://renoa.live:443")
+        );
+        assert_eq!(
+            coordinator_origin("WS://Example.COM:8787/connect").as_deref(),
+            Some("http://example.com:8787")
+        );
+    }
+
+    #[test]
+    fn malformed_host_labels_are_rejected() {
+        for endpoint in [
+            "wss://./ws",
+            "wss://-foo/ws",
+            "wss://foo-/ws",
+            "wss://a..b/ws",
+        ] {
+            assert_eq!(coordinator_origin(endpoint), None, "{endpoint}");
+            assert_eq!(
+                PreviewPolicy::from_endpoint(endpoint).0,
+                "frame-ancestors 'none'",
+                "{endpoint}"
+            );
+        }
+        assert_eq!(
+            coordinator_origin("wss://8.8.8.8/ws").as_deref(),
+            Some("https://8.8.8.8")
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_endpoint_falls_back_to_none() {
+        for endpoint in [
+            "",
+            "renoa.live",
+            "https://renoa.live/ws",
+            "wss://",
+            "wss:///ws",
+            "wss://renoa.live:0/ws",
+            "wss://renoa.live:notaport/ws",
+            "wss://renoa live/ws",
+            "wss://renoa.live;frame-ancestors*/ws",
+            "wss://*.renoa.live/ws",
+            "wss://user@renoa.live/ws",
+            "wss://renoa.live/ws\r\n",
+            "wss://renoa.live:70000/ws",
+            "wss://./ws",
+            "wss://-foo/ws",
+            "wss://foo-/ws",
+            "wss://a..b/ws",
+            "wss://[not-ipv6]/ws",
+        ] {
+            assert_eq!(coordinator_origin(endpoint), None, "{endpoint:?}");
+            assert_eq!(
+                PreviewPolicy::from_endpoint(endpoint).0,
+                "frame-ancestors 'none'",
+                "{endpoint:?}"
+            );
+        }
+    }
+}

@@ -33,12 +33,15 @@ use crate::{
 /// How a shared file may run: scripts only, in an opaque origin, never the
 /// coordinator's, so it reaches neither the sign-in cookie nor `/v1/host`. No
 /// forms, popups or dialogs: a page under this address must not pass for one
-/// of Renoa's own that asks for a secret.
-pub(crate) const SANDBOX: &str = "sandbox allow-scripts; frame-ancestors 'none'";
+/// of Renoa's own that asks for a secret. Only the coordinator's own origin
+/// frames it, so the panel's split-pane preview can show it while a foreign
+/// page cannot.
+pub(crate) const SANDBOX: &str = "sandbox allow-scripts; frame-ancestors 'self'";
 
 /// A PDF is shown by the browser's own viewer, which refuses a sandboxed
-/// document; it runs no script of the page's.
-pub(crate) const PDF: &str = "frame-ancestors 'none'";
+/// document; it runs no script of the page's. Like any share, only the
+/// coordinator's own origin frames it.
+pub(crate) const PDF: &str = "frame-ancestors 'self'";
 
 const NOT_SHARED: &str = "Nothing is shared at this address any more.";
 const SIGN_IN: &str = "Sign in to Renoa in this browser, then open the file again from Renoa.";
@@ -215,12 +218,7 @@ async fn serve(
     )) {
         headers.insert(header::CONTENT_DISPOSITION, disposition);
     }
-    let policy = if described.media_type == "application/pdf" {
-        PDF
-    } else {
-        SANDBOX
-    };
-    protect(headers, policy);
+    protect(headers, content_policy(&described.media_type));
     if let Some(cookie) = cookie {
         headers.insert(header::SET_COOKIE, cookie);
     }
@@ -368,6 +366,15 @@ fn media_type(named: &str) -> HeaderValue {
         named.to_owned()
     };
     HeaderValue::from_str(&named).unwrap_or(HeaderValue::from_static("application/octet-stream"))
+}
+
+/// The Content-Security-Policy a shared file of `media_type` is served under.
+fn content_policy(media_type: &str) -> &'static str {
+    if media_type == "application/pdf" {
+        PDF
+    } else {
+        SANDBOX
+    }
 }
 
 /// `name` as an RFC 5987 value: every byte but the unreserved ones escaped.

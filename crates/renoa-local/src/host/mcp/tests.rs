@@ -196,7 +196,7 @@ process.stdout.write(JSON.stringify({
             },
             crate::PluginInvocation {
                 operation_id: "stdio-refresh-add",
-                updates: None,
+                sink: None,
                 cancellation: tokio_util::sync::CancellationToken::new(),
             },
         )

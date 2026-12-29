@@ -357,6 +357,17 @@ impl LocalHost {
     pub async fn shutdown_background_streams(&self) {
         self.config.upstox_stream.shutdown().await;
     }
+
+    /// The origin of the node's site gateway, which published sites and live
+    /// apps are linked under, with no trailing slash; `None` while the owner
+    /// has not turned the gateway on.
+    #[must_use]
+    pub fn site_origin(&self) -> Option<&str> {
+        self.config
+            .site_origin
+            .as_deref()
+            .map(|origin| origin.trim_end_matches('/'))
+    }
 }
 
 fn validate_providers(

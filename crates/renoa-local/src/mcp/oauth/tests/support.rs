@@ -13,7 +13,7 @@ pub(super) const CONNECTION: &str = "oauth-fixture";
 pub(super) const ENDPOINT: &str = "https://mcp.example.test/mcp";
 
 pub(super) struct Fixture {
-    pub(super) _directory: TempDir,
+    pub(super) directory: TempDir,
     pub(super) store: McpCatalogStore,
     pub(super) resolver: McpAuthorizationResolver,
     pub(super) auth: McpConnectionAuth,
@@ -49,7 +49,7 @@ impl Fixture {
         let mut resolver = McpAuthorizationResolver::new(&store, Some(adapter), credentials);
         resolver.oauth.browser = no_op;
         Self {
-            _directory: directory,
+            directory,
             store,
             resolver,
             auth,

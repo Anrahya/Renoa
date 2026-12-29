@@ -164,6 +164,9 @@ impl RenoaNode {
         let mut tasks = JoinSet::new();
         let mut running_tasks = RunningTasks::default();
         schedule_pending(Arc::clone(&self.runtime), &mut tasks, &mut running_tasks).await?;
+        self.runtime
+            .host_control
+            .attach_watch_lifecycle(shutdown.clone(), self.drain.clone());
         let mut commits = self.runtime.commits.subscribe();
         let wakes = tokio::spawn(owner_wakes::run(
             self.feed.clone(),
@@ -228,6 +231,7 @@ impl RenoaNode {
         }
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+        self.runtime.host_control.stop_owner_authorizations().await;
         result
     }
 

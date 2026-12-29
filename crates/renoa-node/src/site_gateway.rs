@@ -13,6 +13,7 @@ use axum::{
     body::Body,
     extract::{Path, Request, State},
     http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse as _, Redirect, Response},
     routing::get,
 };
@@ -34,12 +35,6 @@ struct GatewayState {
     proxy: proxy::ProxyClient,
 }
 
-impl axum::extract::FromRef<GatewayState> for Sites {
-    fn from_ref(state: &GatewayState) -> Self {
-        state.sites.clone()
-    }
-}
-
 /// Serves static published sites under `/sites/<name>/` and reverse-proxies
 /// supervised live apps under `/apps/<name>/` until `shutdown` fires.
 ///
@@ -50,9 +45,11 @@ pub async fn serve_site_gateway(
     listener: TcpListener,
     sites: Sites,
     apps: renoa_local::Apps,
+    coordinator_endpoint: &str,
     shutdown: CancellationToken,
 ) -> std::io::Result<()> {
     let proxy = proxy::ProxyClient::new().map_err(std::io::Error::other)?;
+    let policy = http_policy::PreviewPolicy::from_endpoint(coordinator_endpoint);
     let state = GatewayState {
         sites,
         apps: apps.clone(),
@@ -89,6 +86,10 @@ pub async fn serve_site_gateway(
         .route("/apps/{name}", axum::routing::any(app_bare))
         .route("/apps/{name}/", axum::routing::any(app_root))
         .route("/apps/{name}/{*path}", axum::routing::any(app_file))
+        .layer(middleware::from_fn_with_state(
+            policy,
+            attach_preview_policy,
+        ))
         .with_state(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown.cancelled_owned())
@@ -101,25 +102,26 @@ async fn app_bare(
     uri: axum::http::Uri,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    if uri.path() != format!("/apps/{name}") {
-        return http_policy::error_response(
-            StatusCode::NOT_FOUND,
-            "No live app is registered at this address.",
-        );
-    }
-    match state.apps.exists(&name).await {
-        Ok(true) => {
-            let location = match uri.query() {
-                Some(q) => format!("/apps/{name}/?{q}"),
-                None => format!("/apps/{name}/"),
-            };
-            Redirect::permanent(&location).into_response()
+    if uri.path() == format!("/apps/{name}") {
+        match state.apps.exists(&name).await {
+            Ok(true) => {
+                let location = match uri.query() {
+                    Some(q) => format!("/apps/{name}/?{q}"),
+                    None => format!("/apps/{name}/"),
+                };
+                Redirect::permanent(&location).into_response()
+            }
+            Ok(false) => http_policy::error_response(
+                StatusCode::NOT_FOUND,
+                "No live app is registered at this address.",
+            ),
+            Err(_) => http_policy::error_response(StatusCode::INTERNAL_SERVER_ERROR, ""),
         }
-        Ok(false) => http_policy::error_response(
+    } else {
+        http_policy::error_response(
             StatusCode::NOT_FOUND,
             "No live app is registered at this address.",
-        ),
-        Err(_) => http_policy::error_response(StatusCode::INTERNAL_SERVER_ERROR, ""),
+        )
     }
 }
 
@@ -140,23 +142,40 @@ async fn app_file(
 }
 
 /// A site's bare name goes to its root, so relative links resolve inside it.
-async fn bare(State(sites): State<Sites>, Path(name): Path<String>) -> Response {
-    match sites.entry(&name, "").await {
+async fn bare(State(state): State<GatewayState>, Path(name): Path<String>) -> Response {
+    match state.sites.entry(&name, "").await {
         Ok(_) => Redirect::permanent(&format!("/sites/{name}/")).into_response(),
         Err(error) => failure(&error),
     }
 }
 
-async fn root(State(sites): State<Sites>, Path(name): Path<String>, request: Request) -> Response {
-    serve(&sites, &name, "", request).await
+async fn root(
+    State(state): State<GatewayState>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    serve(&state.sites, &name, "", request).await
 }
 
 async fn file(
-    State(sites): State<Sites>,
+    State(state): State<GatewayState>,
     Path((name, path)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    serve(&sites, &name, &path, request).await
+    serve(&state.sites, &name, &path, request).await
+}
+
+/// Gives every gateway response, including router-generated `405` and `404`,
+/// its own `frame-ancestors` CSP header without touching any CSP the upstream
+/// app set.
+async fn attach_preview_policy(
+    State(policy): State<http_policy::PreviewPolicy>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    policy.append(&mut response);
+    response
 }
 
 async fn serve(sites: &Sites, name: &str, path: &str, request: Request) -> Response {

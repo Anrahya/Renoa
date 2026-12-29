@@ -20,7 +20,6 @@ mod tests;
 
 use std::{path::PathBuf, time::Duration};
 
-use renoa_agent::ToolUpdates;
 use renoa_kernel::{CommandId, SessionId};
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +28,7 @@ use super::{
     McpCredentialResolver, McpHostError, McpOAuthError, McpOAuthRegistration,
     credential_setup::CredentialSetupCoordinator,
 };
+use crate::plugins::api::SetupLinkSink;
 use relay::OAuthRelayClient;
 use secret_store::OAuthSecretStore;
 pub(super) use sensitive::SensitiveString;
@@ -55,7 +55,7 @@ pub(crate) struct McpOAuthAuthorizationRequest<'a> {
     pub(crate) operation_id: &'a str,
     pub(crate) restart: bool,
     pub(crate) requested_scope: Option<&'a str>,
-    pub(crate) updates: Option<&'a ToolUpdates>,
+    pub(crate) sink: Option<&'a SetupLinkSink>,
 }
 
 #[derive(Clone)]
@@ -142,14 +142,14 @@ impl McpAuthorizationResolver {
         &self,
         reference: &McpConnectionAuth,
         operation_id: &str,
-        updates: Option<&ToolUpdates>,
+        sink: Option<&SetupLinkSink>,
         cancellation: CancellationToken,
     ) -> Result<(), McpHostError> {
         let Some(setup) = &self.credential_setup else {
             return Ok(());
         };
         setup
-            .ensure(reference, operation_id, updates, cancellation)
+            .ensure(reference, operation_id, sink, cancellation)
             .await
     }
 
@@ -160,7 +160,7 @@ impl McpAuthorizationResolver {
         &self,
         reference: &McpConnectionAuth,
         operation_id: &str,
-        updates: Option<&ToolUpdates>,
+        sink: Option<&SetupLinkSink>,
         cancellation: CancellationToken,
     ) -> Result<(), McpHostError> {
         let Some(setup) = &self.credential_setup else {
@@ -169,7 +169,7 @@ impl McpAuthorizationResolver {
             ));
         };
         setup
-            .replace(reference, operation_id, updates, cancellation)
+            .replace(reference, operation_id, sink, cancellation)
             .await
     }
 
@@ -210,6 +210,45 @@ impl McpAuthorizationResolver {
             .await
             .map_err(McpAdapterError::from)
             .map_err(McpHostError::from)
+    }
+
+    /// Whether this Host has a remote OAuth relay, the only way an
+    /// owner-initiated browser sign-in can finish without a local browser.
+    pub(crate) fn has_oauth_relay(&self) -> bool {
+        self.oauth.relay.is_some()
+    }
+
+    /// Whether an OAuth connection's pre-registered client is already stored.
+    /// An owner-initiated reconnect cannot show a credential-setup link and
+    /// resume sign-in later, so callers refuse before starting a dead-end.
+    pub(crate) async fn oauth_client_ready(
+        &self,
+        reference: &McpConnectionAuth,
+        cancellation: CancellationToken,
+    ) -> Result<bool, McpHostError> {
+        let Some(McpOAuthRegistration::PreRegistered { credential_id, .. }) =
+            reference.oauth_registration()
+        else {
+            return Ok(true);
+        };
+        self.oauth
+            .secrets
+            .has_pre_registered_client(credential_id, cancellation)
+            .await
+    }
+
+    /// Removes a waiting interactive flow, its pending bundle and its relay
+    /// reservation. A flow whose exchange may have dispatched stays so its
+    /// uncertain outcome is never erased.
+    pub(crate) async fn abandon_interactive_flow(
+        &self,
+        connection_id: &str,
+        operation_id: &str,
+        credential_id: Option<&str>,
+    ) -> Result<(), McpHostError> {
+        self.oauth
+            .abandon_saved_flow(connection_id, operation_id, credential_id, false)
+            .await
     }
 
     /// Whether `operation_id` showed a sign-in link for `connection_id` that

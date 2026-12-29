@@ -18,6 +18,7 @@ mod library;
 mod live_apps;
 mod main_agent;
 mod memory;
+mod owner_authorize;
 mod profile;
 mod reply;
 mod shares;
@@ -25,6 +26,8 @@ mod sites;
 mod uploads;
 
 use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
 
 use renoa_discord::DiscordControl;
 use renoa_local::{HostObserver, Library, LocalHost, Shares, Sites, Uploads};
@@ -35,6 +38,14 @@ use crate::{bridge::NodeError, node_store::NodeStore};
 use reply::{METHOD_NOT_ALLOWED, NOT_FOUND, UNAVAILABLE, decode, log};
 
 pub(crate) use reply::Reply;
+
+/// Builds the full gateway link `<origin><path>` for one published site or
+/// live app, trimming any trailing slash from `origin` so the join never
+/// doubles it; `None` when no non-empty origin is configured.
+pub(super) fn gateway_link(origin: Option<&str>, path: &str) -> Option<String> {
+    let origin = origin?.trim_end_matches('/');
+    (!origin.is_empty()).then(|| format!("{origin}{path}"))
+}
 
 /// Most operations take a short JSON object.
 const BODY_LIMIT: usize = 4096;
@@ -53,6 +64,7 @@ pub(crate) struct HostControl {
     sites: Sites,
     apps: renoa_local::Apps,
     library: Library,
+    owner_authorizations: owner_authorize::OwnerAuthorizations,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,6 +80,7 @@ enum Operation {
     HeartbeatSet(String),
     AppsList(String),
     AppSet(String, String),
+    AppAuthorize(String, String),
     ProfileRead,
     ProfileReplace,
     MemoryRead,
@@ -121,6 +134,10 @@ fn operations_at(segments: &[&str]) -> Vec<(HostMethod, Operation)> {
         ["agents", id, "apps", connection, "enabled"] => {
             vec![(Post, Op::AppSet((*id).to_owned(), (*connection).to_owned()))]
         }
+        ["agents", id, "apps", connection, "authorize"] => vec![(
+            Post,
+            Op::AppAuthorize((*id).to_owned(), (*connection).to_owned()),
+        )],
         ["profile"] => vec![(Get, Op::ProfileRead), (Put, Op::ProfileReplace)],
         ["memory"] => vec![(Get, Op::MemoryRead)],
         ["dictation", "token"] => vec![(Post, Op::DictationToken)],
@@ -225,7 +242,23 @@ impl HostControl {
             sites,
             apps,
             library,
+            owner_authorizations: owner_authorize::OwnerAuthorizations::default(),
         })
+    }
+
+    /// Ties owner-initiated authorization watches to this node's shutdown and
+    /// drain signals.
+    pub(crate) fn attach_watch_lifecycle(
+        &self,
+        shutdown: CancellationToken,
+        drain: CancellationToken,
+    ) {
+        self.owner_authorizations.set_lifecycle(shutdown, drain);
+    }
+
+    /// Cancels and joins every pending owner-initiated authorization watch.
+    pub(crate) async fn stop_owner_authorizations(&self) {
+        self.owner_authorizations.stop().await;
     }
 
     /// Answers one relayed call. `principal` is the owner the coordinator
@@ -306,6 +339,15 @@ impl HostControl {
                 )?;
                 apps::set(host, &id, &connection, switch).await
             }
+            Operation::AppAuthorize(id, connection) => {
+                apps::authorize(
+                    Arc::clone(&self.host),
+                    &self.owner_authorizations,
+                    &id,
+                    &connection,
+                )
+                .await
+            }
             Operation::ProfileRead => profile::read(host, principal).await,
             Operation::MemoryRead => memory::read(host, principal).await,
             Operation::DictationToken => dictation::token(&self.dictation).await,
@@ -363,10 +405,14 @@ impl HostControl {
             }
             Operation::ShareDescribe(id) => shares::describe(&self.shares, principal, &id).await,
             Operation::SharePart(id, n) => shares::part(&self.shares, principal, &id, &n).await,
-            Operation::SitesList => sites::list(&self.sites, principal).await,
+            Operation::SitesList => sites::list(&self.sites, principal, host.site_origin()).await,
             Operation::SiteUnpublish(name) => sites::unpublish(&self.sites, principal, &name).await,
-            Operation::LiveAppsList => live_apps::list(&self.apps, principal).await,
-            Operation::LiveAppStop(name) => live_apps::stop(&self.apps, principal, &name).await,
+            Operation::LiveAppsList => {
+                live_apps::list(&self.apps, principal, host.site_origin()).await
+            }
+            Operation::LiveAppStop(name) => {
+                live_apps::stop(&self.apps, principal, &name, host.site_origin()).await
+            }
             Operation::LibraryList(cursor) => {
                 library::list(&self.library, principal, cursor.as_deref()).await
             }

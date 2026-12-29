@@ -58,7 +58,7 @@ async fn invoke(
             request,
             PluginInvocation {
                 operation_id: "fixture-plugin-api",
-                updates: None,
+                sink: None,
                 cancellation: tokio_util::sync::CancellationToken::new(),
             },
         )

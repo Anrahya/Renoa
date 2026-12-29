@@ -20,7 +20,7 @@ pub(super) async fn act(
             request,
             PluginInvocation {
                 operation_id: operation,
-                updates: None,
+                sink: None,
                 cancellation: CancellationToken::new(),
             },
         )

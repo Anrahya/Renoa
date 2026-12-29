@@ -88,6 +88,17 @@ impl OAuthSecretStore {
         Ok(Some(bundle))
     }
 
+    /// Removes a stored bundle when a waiting flow is abandoned before it
+    /// yields a credential. The Secret Service store has no delete command, so
+    /// a later flow overwrites that bundle instead.
+    pub(super) async fn delete(&self, credential_id: &str) -> Result<(), McpHostError> {
+        validate_identity("credential", credential_id)?;
+        match self {
+            Self::Service(_) => Ok(()),
+            Self::Private(store) => store.delete(credential_id).await,
+        }
+    }
+
     pub(super) async fn store(
         &self,
         credential_id: &str,

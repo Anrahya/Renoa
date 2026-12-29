@@ -4,6 +4,7 @@ mod registry;
 use std::path::PathBuf;
 
 pub(crate) use connection_commit::McpConnectionCandidate;
+pub(crate) use registry::McpConnectionAuthKind;
 pub use registry::McpConnectionStatus;
 
 use super::{

@@ -470,7 +470,10 @@ tool is safe to replay. Its result gives the link the model puts in its reply,
 `[name](/s/{share})`, relative so each surface opens it against the Renoa it
 signed in to: the coordinator serves `/s/{share}` to a browser signed in to the
 Host, and an app opens it with a one-time link from `share_link`
-(`rcp-json-ws-v0.md`, "Shared files"). `stop_sharing` takes the same `path`, also for a file already
+(`rcp-json-ws-v0.md`, "Shared files"). A shared page is served under
+`Content-Security-Policy: sandbox allow-scripts; frame-ancestors 'self'` and a
+shared PDF under `frame-ancestors 'self'`, so a share scripts only in an opaque
+origin and only the coordinator's own origin may frame it. `stop_sharing` takes the same `path`, also for a file already
 gone, and removes the row; a later share of that file gets a new link.
 
 `site_manage` accepts `action` (`publish`, `list`, or `unpublish`), plus
@@ -515,7 +518,16 @@ and returning sanitized `502` responses without internal paths or logs). The gat
 coordinator's origin and sets no credential, so a site's or app's scripts reach
 nothing of Renoa's while nothing on the same tailnet hostname signs the owner in
 to Renoa (cookies are not kept apart by port); sites and live apps share the
-gateway's one origin with each other.
+gateway's one origin with each other. `/sites/` and `/apps/` responses carry a
+dedicated `Content-Security-Policy: frame-ancestors <origin>` header on every
+gateway response (including redirects, errors and router-generated `405`
+refusals), where `<origin>` is derived strictly from the node's configured
+coordinator endpoint (`wss://` becomes `https://`, `ws://` becomes `http://`,
+bare lowercased authority with valid host labels or IP literals only); an
+absent or invalid endpoint falls back to `frame-ancestors 'none'`. The header
+is appended beside any `Content-Security-Policy` an upstream app already set,
+so browsers enforce the intersection and the app's own policy is never modified
+or weakened.
 
 `app_manage` accepts `action` (`start`, `stop`, `restart`, `status`, or `logs`),
 `name` (same rules as `site_manage`), `folder` (workspace-relative real subdirectory inside
@@ -695,6 +707,28 @@ needs no new sign-in; the plugin's skills stay. A malformed connection id return
 422 `invalid_app`. An unknown connection, or turning on one whose catalog is not
 complete, returns 404 `app_not_found`; turning on one whose plugin is switched
 off, replaced or not admitted for the agent returns 409 `app_unavailable`.
+`POST /v1/host/agents/{id}/apps/{connection}/authorize` starts the connection's
+existing plugin authorization flow for an owner-initiated reconnect and returns
+`{connection, status, setup_url?, expires_at_ms?}`: `status` is
+`setup_required` with the validated setup link when the owner must open one, or
+`authorized` when an existing credential resolves without a new sign-in or the
+flow completed without a link. The agent, the connection, its OAuth
+authorization kind, the plugin's eligibility and the Host's configured OAuth
+relay are checked before any flow state is saved, so a refusal leaves no row,
+file, setup or relay reservation behind. An unknown agent returns 404
+`not_found`, an unknown connection 404 `app_not_found`, a malformed connection
+id or a connection that does not sign in with OAuth 422 `invalid_app`, and a
+Host with no OAuth relay, a plugin that is switched off, replaced or not
+admitted, or a pre-registered OAuth client whose stored client credential is
+missing 409 `app_unavailable`. The initial stored-credential resolution check
+uses its own operation identity, separate from the interactive authorization,
+so a failed refresh cannot replay as the new sign-in. The node never opens a
+local browser from this route. While the owner answers the relay, one owned watch per connection waits
+on the same saved flow, exchanges the credential, refreshes the connection's
+catalog and removes the flow; a retry cancels and joins the previous watch and
+acknowledges its relay reservation before starting a new flow, and node drain
+or shutdown stops the watch and removes a still-waiting flow and reservation.
+Setup links are returned only to the signed-in owner and are never logged.
 
 Every agent has a look: one choice of each part, `hair_front`, `hair_back`,
 `hair_colour`, `skin`, `eyes`, `cheeks`, `wear` and `tile`, and a `tuft` on or
@@ -753,15 +787,19 @@ file grown past 25 MiB 413 `share_too_large`, and a malformed id or part number
 
 `GET /v1/host/sites` lists published static sites reachable by the signed-in
 person (`{sites: [{name, agent_id, source_folder, file_count, total_bytes,
-published_at_ms, path}]}`, `path` under the site gateway's origin).
-`POST /v1/host/sites/{name}/unpublish` removes a reachable published site and
-its snapshot directory (`{name, unpublished}`); an invalid name returns 400
-`invalid_request`.
+published_at_ms, path, url?}]}`, `path` under the site gateway's origin).
+`url` is the full gateway link `<origin><path>` with no doubled slash (for
+example `https://sites.example.com/sites/demo/`) and is omitted while the node
+runs no site gateway. `POST /v1/host/sites/{name}/unpublish` removes a reachable
+published site and its snapshot directory (`{name, unpublished}`); an invalid
+name returns 400 `invalid_request`.
 `GET /v1/host/apps` lists supervised live apps reachable by the signed-in person
 (`{apps: [{name, agent_id, source_folder, command, port, state, failure_reason?,
-updated_at_ms, last_active_ms, path}]}`, `path` `/apps/{name}/`).
-`POST /v1/host/apps/{name}/stop` stops a reachable live app and returns its
-updated record; an invalid name returns 400 `invalid_request`.
+updated_at_ms, last_active_ms, path, url?}]}`, `path` `/apps/{name}/`). `url` is
+the full gateway link `<origin><path>` when the site gateway's origin is
+configured and is omitted otherwise. `POST /v1/host/apps/{name}/stop` stops a
+reachable live app and returns its updated record with the same `path` and
+`url?` fields; an invalid name returns 400 `invalid_request`.
 
 A command whose text input carries `attachments` (`rcp-json-ws-v0.md`) names
 completed uploads. The node copies each into the agent's workspace under
@@ -883,7 +921,13 @@ one process, and a second data root is not implicitly part of the same Host.
 `snapshot` reads agent identities, the main agent and its revision, ordinary session operation summaries, automations
 with their run statuses, the automation scheduler's heartbeat,
 shared connection selections, recorded plugin/skill revisions, and the shared
-plugin registry binding with its failing synchronization, if any.
+plugin registry binding with its failing synchronization, if any. Each observed
+connection is `{id, catalog_available, tool_count, selected_by_agents, name?,
+auth}`, where `name` is the installed plugin that serves it when one does and
+`auth` groups the stored MCP authorization as `none`, `oauth`, `credentials`
+(CLI or stored secret-service credential) or `unknown` for a stored value this
+Host does not recognize; it is read from durable configuration and is never a
+connection health probe.
 `renoa-host inspect <data-directory>` is the first consumer. It requires
 OS read access, not a launch configuration, model provider, adapter or credentials.
 It neither initializes/migrates a Host nor repairs or imports legacy records.

@@ -14,7 +14,7 @@ mod tests;
 
 use super::{
     PluginManager,
-    api::{PLUGIN_API_REVISION, PluginInvocation, PluginOutcome, PluginRequest},
+    api::{PLUGIN_API_REVISION, PluginInvocation, PluginOutcome, PluginRequest, SetupLinkSink},
 };
 use crate::mcp::oauth_operation_id;
 use serde::Deserialize as _;
@@ -102,6 +102,7 @@ impl Tool for ManageTool {
             let operation_id = oauth_operation_id(self.session_id, self.command_id, &call.id);
             let request = parse(&call.arguments)?;
             let mutating = mutates(&request);
+            let sink = SetupLinkSink::Turn(updates);
             let outcome = invoke(
                 &self.manager,
                 self.agent_id,
@@ -109,7 +110,7 @@ impl Tool for ManageTool {
                 request,
                 &operation_id,
                 cancellation.clone(),
-                Some(&updates),
+                Some(&sink),
             )
             .await;
             // A call that showed the person a setup link ends the turn there.
@@ -231,7 +232,7 @@ async fn invoke(
     request: PluginRequest,
     operation_id: &str,
     cancellation: CancellationToken,
-    updates: Option<&ToolUpdates>,
+    sink: Option<&SetupLinkSink>,
 ) -> Result<PluginOutcome, super::PluginError> {
     manager
         .invoke(
@@ -240,7 +241,7 @@ async fn invoke(
             request,
             PluginInvocation {
                 operation_id,
-                updates,
+                sink,
                 cancellation,
             },
         )
