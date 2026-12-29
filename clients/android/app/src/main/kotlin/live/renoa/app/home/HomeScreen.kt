@@ -66,6 +66,9 @@ import live.renoa.design.tonalSurface
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import live.renoa.app.agents.Routine
+import live.renoa.app.chat.ArtifactPreviewSheet
+import live.renoa.app.chat.PreviewArtifact
+import live.renoa.app.signin.LocalServerOrigin
 import java.time.ZonedDateTime
 
 /** Home's four tabs: the agents, the Library, Renoa's own pages, and this phone's settings. */
@@ -93,7 +96,24 @@ fun HomeScreen(
     onNotificationsChanged: () -> Unit = {},
 ) {
     val state by viewModel.state.collectAsState()
+    val origin = LocalServerOrigin.current
+    var previewArtifact by remember { mutableStateOf<PreviewArtifact?>(null) }
+    val currentPreview =
+        previewArtifact?.let { shown ->
+            when (shown) {
+                is PreviewArtifact.LiveApp -> state.artifacts?.apps?.firstOrNull { it.name == shown.app.name }?.let { PreviewArtifact.LiveApp(it) } ?: shown
+                is PreviewArtifact.Site -> state.artifacts?.sites?.firstOrNull { it.name == shown.site.name }?.let { PreviewArtifact.Site(it) } ?: shown
+                is PreviewArtifact.Shared -> shown
+            }
+        }
     val libraryVm = libraryViewModel ?: remember(viewModel) { LibraryListViewModel(viewModel.repository) }
+    LaunchedEffect(state.artifacts, previewArtifact) {
+        val shown = previewArtifact
+        val snapshot = state.artifacts
+        if (shown is PreviewArtifact.Site && snapshot != null && snapshot.loaded && snapshot.sites.none { it.name == shown.site.name }) {
+            previewArtifact = null
+        }
+    }
     LaunchedEffect(state.signUp) { if (state.signUp) onSignUp() }
     val time by produceState(now()) {
         while (true) {
@@ -166,7 +186,12 @@ fun HomeScreen(
                     HomeTab.Renoa -> {
                         val renoa =
                             remember(viewModel, onOpenChat) {
-                                RenoaActions(viewModel::open, viewModel::read, viewModel::switch, viewModel::run, viewModel::switchAgentApp, onOpenChat)
+                                RenoaActions(
+                                    viewModel::open, viewModel::read, viewModel::switch, viewModel::run, viewModel::switchAgentApp, onOpenChat,
+                                    preview = { previewArtifact = it },
+                                    stopApp = viewModel::stopArtifactApp,
+                                    unpublishSite = viewModel::unpublishArtifactSite,
+                                )
                             }
                         RenoaTab(state, time, state.page ?: HomePage.Routines, renoa, bottom = 16.dp)
                     }
@@ -177,6 +202,17 @@ fun HomeScreen(
         }
         state.notice?.let {
             Text(it, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), style = Type.footnote, color = Palette.danger, textAlign = TextAlign.Center)
+        }
+        currentPreview?.let { artifact ->
+            ArtifactPreviewSheet(
+                artifact = artifact,
+                origin = origin,
+                from = state.main?.name.orEmpty(),
+                linkTo = viewModel::linkTo,
+                onClose = { previewArtifact = null },
+                onStopApp = viewModel::stopArtifactApp,
+                onUnpublishSite = viewModel::unpublishArtifactSite,
+            )
         }
         if (state.known) {
             DockedTabBar(

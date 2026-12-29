@@ -10,6 +10,7 @@ import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.SocketEffect
 import okhttp3.MediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
 import okio.Buffer
@@ -26,6 +27,7 @@ import java.io.File
 import java.io.IOException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -145,4 +147,35 @@ class SharedFileViewTest {
         assertFailsWith<IOException> { fetchShared(http, server.url("/s/x").toString(), dir()) }
         assertTrue(dir().list().isNullOrEmpty(), "no part of a file is kept: ${dir().list()?.toList()}")
     }
+    @Test
+    fun aPreviewPageStaysInsideItsArtifactAndRejectsEveryOtherScheme() {
+        val opened = mutableListOf<String>()
+        val browser = object : UriHandler { override fun openUri(uri: String) { opened += uri } }
+        val page = ArtifactPage(browser, "https://sites.example.com/apps/demo/".toHttpUrlOrNull(), onGone = {})
+        val view = WebView(ApplicationProvider.getApplicationContext())
+        assertEquals(false, page.shouldOverrideUrlLoading(view, request("https://sites.example.com/apps/demo/room")), "same app path stays inside")
+        assertEquals(false, page.shouldOverrideUrlLoading(view, request("https://sites.example.com/apps/demo/?x=1", gesture = false)), "a script on the same app stays inside")
+        assertTrue(page.shouldOverrideUrlLoading(view, request("https://example.com/away", redirect = true)), "a redirect away is blocked")
+        assertTrue(page.shouldOverrideUrlLoading(view, request("https://sites.example.com/sites/demo/", gesture = false)), "an off-artifact move without a tap is blocked")
+        assertEquals(emptyList(), opened, "off-artifact navigation is blocked, not sent out")
+        assertTrue(page.shouldOverrideUrlLoading(view, request("https://example.com/page")))
+        assertEquals(listOf("https://example.com/page"), opened, "a tapped external link opens in the browser")
+        for (unsafe in listOf("javascript:alert(1)", "file:///sdcard/a", "content://media/1", "intent://scan#Intent;end", "data:text/html,hi")) {
+            assertTrue(page.shouldOverrideUrlLoading(view, request(unsafe)), unsafe)
+            assertTrue(page.shouldOverrideUrlLoading(view, request(unsafe, main = false)), "subframe $unsafe is blocked too")
+        }
+        assertEquals(listOf("https://example.com/page"), opened, "unsafe schemes never leave the view")
+    }
+
+    @Test
+    fun theArtifactWebViewKeepsItsIsolationSettingsWhileAllowingNetworkPages() {
+        val view = artifactWebView(ApplicationProvider.getApplicationContext(), object : UriHandler { override fun openUri(uri: String) = Unit }, onGone = {})
+        assertFalse(view.settings.allowFileAccess)
+        assertFalse(view.settings.allowContentAccess)
+        assertFalse(view.settings.javaScriptCanOpenWindowsAutomatically)
+        assertFalse(view.settings.supportMultipleWindows())
+        assertFalse(view.settings.blockNetworkLoads, "sites and live apps load over the network")
+        assertEquals(true, view.settings.javaScriptEnabled)
+    }
+
 }

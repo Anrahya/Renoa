@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HostSnapshot } from "./host-contract";
+import paletteSource from "./host-command-palette.tsx?raw";
 import {
-  CommandPalette, buildHostPaletteItems, filterPaletteItems, isPaletteShortcut, movePaletteSelection,
-  type PaletteItem,
+  CommandPalette, buildHostPaletteItems, buildTaskPaletteItems, filterPaletteItems, handlePaletteEscape,
+  isPaletteShortcut, movePaletteSelection, type PaletteItem,
 } from "./host-command-palette";
 
 const snapshot: HostSnapshot = {
@@ -59,6 +60,23 @@ describe("⌘K command palette", () => {
     expect(run).toHaveBeenCalledWith("00000000-0000-0000-0000-000000000030");
   });
 
+  it("consumes Escape in the capture phase so closing the palette never also exits Takeover", () => {
+    const calls: string[] = [];
+    let closed = 0;
+    const event = {
+      key: "Escape",
+      preventDefault: () => { calls.push("prevent"); },
+      stopImmediatePropagation: () => { calls.push("stop"); },
+    };
+    expect(handlePaletteEscape(event, () => { closed++; calls.push("close"); })).toBe(true);
+    expect(calls).toEqual(["prevent", "stop", "close"]);
+    expect(closed).toBe(1);
+    expect(handlePaletteEscape({ ...event, key: "k" }, () => { closed++; })).toBe(false);
+    expect(closed).toBe(1);
+    expect(paletteSource).toContain('addEventListener("keydown", escape, true)');
+    expect(paletteSource).toContain("stopImmediatePropagation()");
+  });
+
   it("wraps keyboard selection in both directions", () => {
     expect(movePaletteSelection(0, 1, 3)).toBe(1);
     expect(movePaletteSelection(2, 1, 3)).toBe(0);
@@ -80,5 +98,48 @@ describe("⌘K command palette", () => {
     expect(html).toContain('aria-selected="true"');
     expect(html).toContain("Go to Home");
     expect(html).toContain("Open Work");
+  });
+});
+
+describe("artifact palette items", () => {
+  const site = {
+    name: "demo", agent_id: "agent-1", source_folder: "dist", file_count: 1, total_bytes: 1,
+    published_at_ms: 1, path: "/sites/demo/", url: "https://sites.example.com/sites/demo/",
+  };
+  const app = {
+    name: "live", agent_id: "agent-1", source_folder: "app", command: "python3 app.py", port: 20001,
+    state: "running" as const, failure_reason: null, updated_at_ms: 1, last_active_ms: 1,
+    path: "/apps/live/", url: "https://sites.example.com/apps/live/",
+  };
+  const stopped = { ...app, name: "asleep", state: "stopped" as const, path: "/apps/asleep/" };
+
+  it("adds active published sites and running live apps to the Host palette and jumps to preview", () => {
+    const preview = vi.fn();
+    const items = buildHostPaletteItems({
+      snapshot, theme: "light", navigate: () => undefined, toggleTheme: () => undefined,
+      artifacts: { sites: [site], apps: [app, stopped] }, onPreviewArtifact: preview,
+    });
+    const labels = items.filter((item) => item.category === "artifacts");
+    expect(labels.map((item) => item.label)).toEqual(["demo", "live"]);
+    labels[0]?.run();
+    labels[1]?.run();
+    expect(preview).toHaveBeenCalledWith("site:demo");
+    expect(preview).toHaveBeenCalledWith("app:live");
+  });
+
+  it("adds active task artifacts to the task palette and opens them directly", () => {
+    const preview = vi.fn();
+    const items = buildTaskPaletteItems({
+      tasks: [], theme: "light", selectTask: () => undefined, toggleTheme: () => undefined,
+      artifacts: [
+        { id: "site:demo", kind: "site", origin: "host", name: "demo", path: "/sites/demo/", url: site.url, fileCount: 1, totalBytes: 1, publishedAtMs: 1, eventId: null },
+        { id: "app:live", kind: "app", origin: "host", name: "live", path: "/apps/live/", url: app.url, state: "running", failureReason: null, eventId: null },
+        { id: "app:asleep", kind: "app", origin: "host", name: "asleep", path: "/apps/asleep/", url: null, state: "stopped", failureReason: null, eventId: null },
+      ],
+      onPreviewArtifact: preview,
+    });
+    expect(items.filter((item) => item.category === "artifacts").map((item) => item.label)).toEqual(["demo", "live"]);
+    items.find((item) => item.label === "demo")?.run();
+    expect(preview).toHaveBeenCalledWith("site:demo");
   });
 });

@@ -1,0 +1,98 @@
+.preview-panel {
+  display: flex; flex-direction: column; min-width: 0; min-height: calc(100svh - 56px);
+  border-left: 1px solid var(--border); background: var(--card);
+}
+.preview-header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 18px 18px 12px; border-bottom: 1px solid var(--border);
+}
+.preview-header > div:first-of-type { min-width: 0; }
+.preview-header h2 { margin: 2px 0 0; font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.preview-header-actions { display: flex; gap: 6px; }
+.preview-header .icon-button { width: 30px; height: 30px; }
+
+.artifact-bar {
+  display: flex; gap: 6px; padding: 10px 14px; overflow-x: auto;
+  border-bottom: 1px solid var(--border); background: var(--background);
+}
+.artifact-tab {
+  display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  min-height: 32px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--card); color: var(--foreground-soft); font-size: 12px;
+}
+.artifact-tab small { color: var(--muted-foreground); font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
+.artifact-tab strong { font-weight: 550; }
+.artifact-tab.selected { border-color: var(--foreground); color: var(--foreground); box-shadow: inset 0 0 0 1px var(--foreground); }
+
+.artifact-kind, .artifact-state {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--muted); font-size: 11px; font-weight: 600;
+}
+.artifact-kind.site { color: var(--foreground); }
+.artifact-kind.app { color: var(--state-running); }
+.artifact-kind.share { color: var(--state-idle); }
+.artifact-state.running { color: var(--state-running); }
+.artifact-state.failed { color: var(--state-failed); }
+.artifact-state.stopped { color: var(--muted-foreground); }
+
+.preview-feedback { margin: 10px 14px 0; padding: 8px 10px; border-radius: 7px; background: var(--muted); font-size: 12px; color: var(--foreground-soft); }
+.preview-feedback-error { border: 1px solid color-mix(in oklab, var(--state-failed) 40%, var(--border)); background: var(--state-failed-wash); color: var(--state-failed); }
+
+.preview-toolbar {
+  display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.preview-toolbar-copy { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-height: 22px; }
+.preview-detail { font-size: 11px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.preview-failure { color: var(--state-failed); }
+.preview-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.preview-actions .secondary-button { min-height: 32px; padding: 0 10px; font-size: 12px; text-decoration: none; }
+.danger-button { color: var(--state-failed); border-color: color-mix(in oklab, var(--state-failed) 40%, var(--border)); }
+.danger-button:hover:not(:disabled) { background: var(--state-failed-wash); }
+
+.preview-body { flex: 1; min-height: 360px; display: flex; padding: 12px; background: var(--background); }
+.artifact-frame { flex: 1; width: 100%; min-height: 360px; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
+.artifact-guidance {
+  display: flex; flex: 1; flex-direction: column; justify-content: center; align-items: center; gap: 8px;
+  margin: 0; padding: 28px 22px; border: 1px dashed var(--border); border-radius: 10px;
+  background: var(--card); color: var(--muted-foreground); text-align: center;
+}
+.artifact-guidance strong { color: var(--foreground); font-size: 14px; }
+.artifact-guidance span { max-width: 42ch; font-size: 12.5px; line-height: 1.5; }
+.preview-feedback + .preview-toolbar { border-top: 0; }
+.preview-panel > .artifact-guidance { margin: 14px; }
+
+@media (max-width: 1180px) {
+  .workspace-grid.with-preview .preview-panel:not(.preview-takeover) {
+    position: fixed; z-index: 30; right: 0; top: 56px; bottom: 0; width: min(460px, 100vw);
+    border-left: 1px solid var(--border); box-shadow: -12px 0 32px rgba(0, 0, 0, .18);
+  }
+}
+@media (max-width: 720px) {
+  .workspace-grid.with-preview .preview-panel:not(.preview-takeover) {
+    left: 0; top: 56px; width: 100vw; border-left: 0; min-height: 0;
+  }
+}
+
+.host-artifacts-view { display: flex; flex-direction: column; gap: 14px; }
+.host-artifacts-view .preview-feedback { margin: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.artifacts-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.artifact-list { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+.artifact-list-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.artifact-list h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.artifact-list ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.artifact-row {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--background); text-align: left;
+}
+.artifact-row strong { font-size: 13px; font-weight: 550; }
+.artifact-row span { font-size: 11px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.artifact-row.selected { border-color: var(--foreground); box-shadow: inset 3px 0 0 var(--foreground); }
+.artifact-empty { margin: 0; font-size: 12px; color: var(--muted-foreground); }
+.artifact-preview-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--background); }
+.artifact-preview-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.artifact-preview-heading h3 { margin: 2px 0 0; font-size: 15px; font-weight: 600; }
+.artifact-preview-body { display: flex; min-height: 420px; }
+@media (max-width: 760px) {
+  .artifacts-columns { grid-template-columns: minmax(0, 1fr); }
+}

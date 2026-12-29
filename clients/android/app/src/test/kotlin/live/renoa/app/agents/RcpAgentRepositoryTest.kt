@@ -2071,6 +2071,54 @@ class RcpAgentRepositoryTest {
         assertEquals(surface.admitted.last().commandId.toString(), promoted.id)
         assertEquals(optimistic.id, repo.chat(nagisa).stableKeys[promoted.id], "key stays stable across promotion")
     }
+    @Test
+    fun hostArtifactsDecodeTheRustShapeAndUseTheirExactControlRoutes() = runTest {
+        val repo = started()
+        surface.hostCalls.clear()
+        surface.hostAnswer =
+            HostAnswer(
+                200,
+                """{"sites":[{"name":"demo","agent_id":"a1","source_folder":"dist","file_count":3,"total_bytes":12,"published_at_ms":200,"path":"/sites/demo/","url":"https://sites.example.com/sites/demo/"},{"name":"plain","agent_id":"a1","source_folder":"out","file_count":1,"total_bytes":2,"published_at_ms":100,"path":"/sites/plain/"}]}""",
+            )
+        val sites = repo.hostSites()
+        assertEquals(listOf("demo", "plain"), sites.map { it.name })
+        assertEquals(3L, sites[0].fileCount)
+        assertEquals("https://sites.example.com/sites/demo/", sites[0].url)
+        assertNull(sites[1].url, "the Host omits url when no site gateway origin is set")
+
+        surface.hostAnswer = HostAnswer(200, """{"name":"demo","unpublished":true}""")
+        assertEquals(true, repo.unpublishSite("demo"))
+
+        surface.hostAnswer =
+            HostAnswer(
+                200,
+                """{"apps":[{"name":"preview","agent_id":"a1","source_folder":"app","command":"python3 server.py","port":20001,"state":"running","updated_at_ms":300,"last_active_ms":400,"path":"/apps/preview/","url":"https://sites.example.com/apps/preview/"}]}""",
+            )
+        val apps = repo.hostApps()
+        assertEquals("preview", apps.single().name)
+        assertEquals(HostAppState.Running, apps.single().state)
+        assertNull(apps.single().failureReason)
+
+        surface.hostAnswer =
+            HostAnswer(
+                200,
+                """{"name":"preview","agent_id":"a1","source_folder":"app","command":"python3 server.py","port":20001,"state":"stopped","failure_reason":null,"updated_at_ms":500,"last_active_ms":400,"path":"/apps/preview/"}""",
+            )
+        val stopped = repo.stopLiveApp("preview")
+        assertEquals(HostAppState.Stopped, stopped.state)
+        assertEquals(
+            listOf("/v1/host/sites", "/v1/host/sites/demo/unpublish", "/v1/host/apps", "/v1/host/apps/preview/stop"),
+            surface.hostCalls.map { it.second },
+        )
+        assertEquals(
+            listOf(HostMethod.Get, HostMethod.Post, HostMethod.Get, HostMethod.Post),
+            surface.hostCalls.map { it.first },
+        )
+
+        surface.hostAnswer = HostAnswer(404, """{"code":"site_not_found"}""")
+        assertEquals(Problem.NotFound, assertFailsWith<RepositoryException> { repo.unpublishSite("gone") }.problem)
+    }
+
 }
 
 private const val NEXT = 1_793_293_200_000L

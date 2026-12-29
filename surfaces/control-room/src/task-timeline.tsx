@@ -1,14 +1,29 @@
-import { useMemo } from "react";
+import { useMemo, type MouseEvent } from "react";
 import type { TaskEvent } from "@renoa/rcp-client/browser";
 import { CheckCircle, CircleNotch, WarningCircle } from "@phosphor-icons/react";
 import { HostMarkdown } from "./host-markdown";
 import type { LiveTaskState } from "./live-activity";
 import { executionTimeline, jsonBlock, toolDisplayLabel } from "./task-transcript-model";
+import { sharePathFromHref } from "./artifact-model";
 
-export function TaskTranscript({ events, live }: {
+export function TaskTranscript({ events, live, onOpenShare }: {
   readonly events: readonly TaskEvent[];
   readonly live: LiveTaskState | undefined;
+  readonly onOpenShare?: ((path: string) => void) | undefined;
 }) {
+  function handleClick(event: MouseEvent<HTMLDivElement>): void {
+    if (onOpenShare === undefined) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const anchor = target.closest("a[href]");
+    const href = anchor?.getAttribute("href") ?? null;
+    if (href === null) return;
+    const sharePath = sharePathFromHref(href);
+    if (sharePath === null) return;
+    event.preventDefault();
+    onOpenShare(sharePath);
+  }
   const entries = useMemo(() => executionTimeline(events), [events]);
   const draft = live?.draft ?? "";
   const activity = live?.activity ?? null;
@@ -20,7 +35,7 @@ export function TaskTranscript({ events, live }: {
   if (entries.length === 0 && draft === "" && activity === null) {
     return <div className="task-transcript task-transcript-empty"><p>No durable events yet. Send a message to begin.</p></div>;
   }
-  return <div className="task-transcript" aria-label="Conversation transcript">
+  return <div className="task-transcript" aria-label="Conversation transcript" onClick={handleClick}>
     {entries.map((entry) => {
       if (entry.kind === "user") return <article key={entry.id} className="transcript-entry transcript-user">
         <span className="transcript-role">You</span>

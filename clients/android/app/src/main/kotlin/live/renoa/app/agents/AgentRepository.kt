@@ -188,6 +188,18 @@ interface AgentRepository {
     /** Gives [agentId] an app or takes it away, keeping its sign-in. Asking twice is asking once. Returns the apps after. */
     suspend fun setApp(agentId: String, connection: String, on: Boolean): List<AgentApp>
 
+    /** Published static sites on the Host, at `/sites/<name>/`. */
+    suspend fun hostSites(): List<HostSite>
+
+    /** Supervised live apps on the Host, with their current running, stopped or failed state. */
+    suspend fun hostApps(): List<HostLiveApp>
+
+    /** Unpublishes the site named [name]; true when one was removed. */
+    suspend fun unpublishSite(name: String): Boolean
+
+    /** Stops the running app named [name] and returns the Host's updated record. */
+    suspend fun stopLiveApp(name: String): HostLiveApp
+
     /** What the agents do on a schedule, as Renoa last told it. */
     val routines: StateFlow<List<Routine>>
 

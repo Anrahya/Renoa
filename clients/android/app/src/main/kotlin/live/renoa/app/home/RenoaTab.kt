@@ -39,6 +39,7 @@ import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedRectangle
 import live.renoa.app.agents.Routine
 import live.renoa.app.badge.Badge
+import live.renoa.app.chat.PreviewArtifact
 import live.renoa.design.CardSection
 import live.renoa.design.DesignSwitch
 import live.renoa.design.Motion
@@ -81,6 +82,7 @@ internal fun RenoaTab(state: HomeUiState, now: ZonedDateTime, page: HomePage, ac
                         HomePage.Routines -> Routines(state, now, act.switchRoutine, act.runRoutine)
                         HomePage.Memory -> MemoryPage(state) { act.retry(HomePage.Memory) }
                         HomePage.Apps -> AppsPage(state, act.switchApp, act.ask) { act.retry(HomePage.Apps) }
+                        HomePage.Artifacts -> HomeArtifactsPage(state, act)
                     }
                 }
             }
@@ -99,6 +101,9 @@ internal class RenoaActions(
     val runRoutine: (String) -> Unit,
     val switchApp: (String, String, Boolean) -> Unit,
     val ask: (String) -> Unit,
+    val preview: (PreviewArtifact) -> Unit = {},
+    val stopApp: suspend (String) -> Unit = {},
+    val unpublishSite: suspend (String) -> Unit = {},
 )
 
 /** Every routine, soonest first, with what it does next, a button to run it now and a switch to turn it on or off. */

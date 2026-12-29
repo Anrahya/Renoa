@@ -18,6 +18,7 @@ import live.renoa.app.agents.AgentApp
 import live.renoa.app.agents.AgentRepository
 import live.renoa.app.agents.AgentSummary
 import live.renoa.app.agents.Feed
+import live.renoa.app.agents.HostArtifactsSnapshot
 import live.renoa.app.agents.Link
 import live.renoa.app.agents.OwnerMemory
 import live.renoa.app.agents.Problem
@@ -40,6 +41,7 @@ enum class HomePage(val title: String) {
     Routines("Routines"),
     Memory("Memory"),
     Apps("Apps"),
+    Artifacts("Artifacts"),
 }
 
 /** What Home keeps of its own while the owner is in a chat and back. */
@@ -57,6 +59,7 @@ private data class Local(
     val agentAppSwitching: Map<Pair<String, String>, Boolean> = emptyMap(),
     val unread: Set<HomePage> = emptySet(),
     val started: Set<String> = emptySet(),
+    val artifacts: HostArtifactsSnapshot? = null,
 )
 
 /** What the Memory page shows: the owner's profile, which every agent reads, and the notes agents keep. */
@@ -93,6 +96,8 @@ data class HomeUiState(
     val unread: Set<HomePage> = emptySet(),
     /** Routines just asked to run now, shown as started for a moment. */
     val started: Set<String> = emptySet(),
+    /** Published sites and live apps, as read when the Artifacts page last opened; null until then. */
+    val artifacts: HostArtifactsSnapshot? = null,
 ) {
     val main: AgentSummary? get() = mainAgent(roster)
 
@@ -118,7 +123,7 @@ class HomeViewModel(internal val repository: AgentRepository) : ViewModel() {
 
     val state: StateFlow<HomeUiState> =
         combine(repository.agents, repository.feed, repository.routines, local, repository.link.combine(repository.rosterKnown, ::Pair)) { agents, feed, routines, mine, (link, known) ->
-            HomeUiState(agents, feed, routines, mine.notice, mine.switching, mine.page, mine.ownerName, mine.signUp, link, known, mine.memory, mine.apps, mine.agentApps, mine.appSwitching, mine.agentAppSwitching, mine.unread, mine.started)
+            HomeUiState(agents, feed, routines, mine.notice, mine.switching, mine.page, mine.ownerName, mine.signUp, link, known, mine.memory, mine.apps, mine.agentApps, mine.appSwitching, mine.agentAppSwitching, mine.unread, mine.started, mine.artifacts)
         }.stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5_000),
@@ -181,6 +186,10 @@ class HomeViewModel(internal val repository: AgentRepository) : ViewModel() {
                     when (page) {
                         HomePage.Routines -> Unit
                         HomePage.Memory -> Remembered(repository.ownerProfile().content, repository.memory()).let { memory -> local.update { it.copy(memory = memory) } }
+                        HomePage.Artifacts -> {
+                            val artifacts = loadArtifacts()
+                            local.update { it.copy(artifacts = artifacts) }
+                        }
                         HomePage.Apps -> {
                             val roster = repository.agents.value
                             val main = mainAgent(roster) ?: throw RepositoryException(Problem.NotFound, "no main agent yet")
@@ -209,6 +218,26 @@ class HomeViewModel(internal val repository: AgentRepository) : ViewModel() {
                 }
             }
     }
+
+    private suspend fun loadArtifacts(): HostArtifactsSnapshot {
+        val sites = repository.hostSites()
+        val apps = repository.hostApps()
+        return HostArtifactsSnapshot(sites, apps, loaded = true)
+    }
+
+    /** Stops a running live app and refreshes the Artifacts page from the Host. */
+    suspend fun stopArtifactApp(name: String) {
+        repository.stopLiveApp(name)
+        local.update { it.copy(artifacts = loadArtifacts()) }
+    }
+
+    /** Unpublishes a static site and refreshes the Artifacts page from the Host. */
+    suspend fun unpublishArtifactSite(name: String) {
+        repository.unpublishSite(name)
+        local.update { it.copy(artifacts = loadArtifacts()) }
+    }
+
+    suspend fun linkTo(share: kotlin.uuid.Uuid): String = repository.shareLink(share)
 
     /** Says the phone is still signed in because Renoa could not be told it signed out. */
     fun couldNotSignOut() = local.update { it.copy(notice = "Renoa couldn't be reached, so this phone is still signed in. Try again when you're online.") }

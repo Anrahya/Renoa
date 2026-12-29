@@ -3,6 +3,7 @@ import { PreviewWorkProvider } from "./agent-work-preview/work-state";
 import { workDesignPreview } from "./agent-work-preview/mode";
 import { PreviewConfigurationProvider } from "./agent-work-preview/configuration-state";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useHostArtifacts } from "./use-host-artifacts";
 import { ArrowClockwise, SignOut } from "@phosphor-icons/react";
 import { useHost } from "./use-host";
 import { HostLogin } from "./host-login";
@@ -39,6 +40,14 @@ export function HostPanelView({ host, preview = false, previewLabel = "Example d
   const [automationNotice, setAutomationNotice] = useState<string | null>(null);
   const [automationError, setAutomationError] = useState<string | null>(null);
   const [automationRunning, setAutomationRunning] = useState<string | null>(null);
+  const [focusArtifactId, setFocusArtifactId] = useState<string | null>(null);
+  const hostArtifacts = useHostArtifacts(host.status === "connected" && !preview);
+  function previewHostArtifact(id: string): void {
+    setFocusArtifactId(id);
+    if (typeof window !== "undefined" && window.location.hash.replace(/^#/, "").split("/")[0] !== "work") {
+      window.location.hash = "work";
+    }
+  }
   useEffect(() => {
     const update = () => setHash(window.location.hash);
     window.addEventListener("hashchange", update);
@@ -90,11 +99,14 @@ export function HostPanelView({ host, preview = false, previewLabel = "Example d
     const page = <>
       {route.view === "home" && <HomeView host={host.snapshot} controls={controls} refreshKey={host.receivedAt} />}
       {route.view === "overview" && (designPreview && SystemPreview ? <SystemPreview host={host.snapshot} /> : <SystemView host={host.snapshot} live={(!preview || demo) && host.status === "connected"} receivedAt={host.receivedAt} refresh={host.refresh} />)}
-      {route.view === "work" && (designPreview && WorkPreview ? <WorkPreview host={host.snapshot} route={route} /> : <WorkView host={host.snapshot} controls={controls} />)}
+      {route.view === "work" && (designPreview && WorkPreview
+        ? <WorkPreview host={host.snapshot} route={route} />
+        : <WorkView host={host.snapshot} controls={controls} artifacts={hostArtifacts}
+            focusArtifactId={focusArtifactId} onFocusHandled={() => setFocusArtifactId(null)} />)}
       {route.view === "agents" && <AgentsView host={host.snapshot} route={route} controls={controls} />}
       {route.view === "library" && (designPreview && ConnectionsPreview ? <ConnectionsPreview host={host.snapshot} tab={route.tab ?? "plugins"} /> : <ConnectionsView host={host.snapshot} tab={route.tab ?? "plugins"} />)}
     </>;
-    return <PreviewConfigurationProvider key={host.snapshot.host_id}><PreviewWorkProvider><PreviewConnectionProvider><HostShell {...{ route, preview, designPreview }} snapshot={host.snapshot} status={host.status} receivedAt={host.receivedAt} refresh={host.refresh} logout={() => void logout()} onRunAutomation={preview ? undefined : (automationId) => void runAutomation(automationId)}>
+    return <PreviewConfigurationProvider key={host.snapshot.host_id}><PreviewWorkProvider><PreviewConnectionProvider><HostShell {...{ route, preview, designPreview }} snapshot={host.snapshot} status={host.status} receivedAt={host.receivedAt} refresh={host.refresh} logout={() => void logout()} onRunAutomation={preview ? undefined : (automationId) => void runAutomation(automationId)} hostArtifacts={hostArtifacts} onPreviewArtifact={preview ? undefined : previewHostArtifact}>
       {preview && <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-4 py-2 text-xs text-muted-foreground md:px-6">
         <span>{designPreview ? "Example data · 17 Sep, 11:30 · Changes stay in this tab" : <>{previewLabel}{host.receivedAt && !demo && ` · ${timestamp(host.receivedAt)}`}</>}</span>
         <Button asChild size="xs" variant="ghost"><a href={liveHostHref(import.meta.env.DEV)}>Open live Host</a></Button>
