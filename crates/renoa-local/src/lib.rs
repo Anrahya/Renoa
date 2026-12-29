@@ -26,6 +26,7 @@ mod model_catalog;
 mod model_context;
 mod model_stream;
 mod model_worker;
+mod network_secrets;
 mod output;
 mod package_tree;
 mod plugins;
@@ -108,6 +109,10 @@ pub use mcp::{
 };
 pub use model_bridge::{BridgeModel, ModelBridgeError};
 pub use model_catalog::{ModelChoice, ModelProvider, ReasoningLevel, discover_models};
+pub use network_secrets::{
+    CreateNetworkSecret, NetworkSecretAuthFormat, NetworkSecretError, NetworkSecretMeta,
+    NetworkSecrets, RedactedSecret, host_matches_rule,
+};
 pub use plugins::api::{
     HostPluginActivation, InvalidSetupLink, MAX_PLUGIN_PAGE, PLUGIN_API_REVISION,
     PluginAuthentication, PluginAuthorizationRequired, PluginCredentialKind,

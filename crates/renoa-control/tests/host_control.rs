@@ -396,6 +396,47 @@ async fn the_owners_call_reaches_the_node_that_serves_the_host_and_its_answer_re
 }
 
 #[tokio::test]
+async fn delete_host_call_relays_without_a_body_and_refuses_a_body() {
+    let f = Fixture::start().await;
+    let mut node = f.serving_node().await;
+    let path = "/v1/host/secrets/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+    let refused = answer_of(
+        f.caller
+            .client
+            .request(Method::DELETE, format!("{}{path}", f.caller.http))
+            .header("cookie", f.caller.cookie.as_deref().expect("cookie"))
+            .header("origin", ORIGIN)
+            .header("content-type", "application/json")
+            .body("{}"),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.code(), "invalid_request");
+    assert!(
+        hears_nothing(&mut node).await,
+        "body was refused before relay"
+    );
+
+    let delete = spawn_answer(
+        f.caller
+            .client
+            .request(Method::DELETE, format!("{}{path}", f.caller.http))
+            .header("cookie", f.caller.cookie.as_deref().expect("cookie"))
+            .header("origin", ORIGIN),
+    );
+    let (call_id, principal, method, received_path, body) = next_call(&mut node).await;
+    assert_eq!(principal, f.owner);
+    assert_eq!(method, HostMethod::Delete);
+    assert_eq!(received_path, path);
+    assert_eq!(body, None);
+    send(&mut node, &complete(call_id, 200, r#"{"source":"node"}"#)).await;
+    let answer = delete.await.expect("delete task");
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.json(), json!({"source": "node"}));
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn nothing_reaches_the_node_without_the_origin_the_session_and_the_owners_node() {
     let f = Fixture::start().await;
     let mut node = f.serving_node().await;
@@ -450,7 +491,7 @@ async fn nothing_reaches_the_node_without_the_origin_the_session_and_the_owners_
     assert_eq!(foreign.status, StatusCode::FORBIDDEN);
     assert_eq!(foreign.code(), "wrong_owner");
 
-    for method in [Method::DELETE, Method::PATCH] {
+    for method in [Method::PATCH] {
         let refused = answer_of(f.caller.write(method, "/v1/host", &body)).await;
         assert_eq!(refused.status, StatusCode::METHOD_NOT_ALLOWED);
     }

@@ -66,11 +66,12 @@ async fn relay(State(state): State<Arc<CoordinatorState>>, request: Request) -> 
         Method::GET => HostMethod::Get,
         Method::POST => HostMethod::Post,
         Method::PUT => HostMethod::Put,
+        Method::DELETE => HostMethod::Delete,
         _ => {
             return failure(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method_not_allowed",
-                "Use GET, POST or PUT.",
+                "Use GET, POST, PUT or DELETE.",
             );
         }
     };
@@ -135,6 +136,29 @@ async fn read_body(
     body: Body,
 ) -> Result<Option<String>, Box<Response>> {
     if method == HostMethod::Get {
+        return Ok(None);
+    }
+    if method == HostMethod::Delete {
+        let refused = || {
+            Box::new(failure(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "A GET or DELETE call has no body; send body null.",
+            ))
+        };
+        if headers
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .any(|value| value.to_str().map_or(true, |length| length.trim() != "0"))
+        {
+            return Err(refused());
+        }
+        let bytes = to_bytes(body, MAX_BODY_BYTES)
+            .await
+            .map_err(|_| refused())?;
+        if !bytes.is_empty() {
+            return Err(refused());
+        }
         return Ok(None);
     }
     let bytes = to_bytes(body, MAX_BODY_BYTES).await.map_err(|_| {

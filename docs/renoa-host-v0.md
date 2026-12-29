@@ -339,6 +339,107 @@ Host identity is checked inside the mutation transaction, including on replay.
 Owner receipts remain distinct from agent receipts and cannot grant agent tools
 owner authority. Definition editing and delegation remain separate from this operation.
 
+### Network Secrets and the loopback egress proxy
+
+Owners can store write-only Network Secrets through three authenticated Host
+control routes: `GET /v1/host/secrets` returns `{ "secrets": [metadata...] }`;
+`POST /v1/host/secrets` accepts `operation_id`, `name`, `secret_value`,
+`allowed_hosts`, `auth_format`, and `placeholder_env_var` and returns the
+created metadata; `DELETE /v1/host/secrets/{id}` returns `{ "id": "...",
+"deleted": true|false }`. Metadata contains `id`, `name`, `allowed_hosts`,
+`auth_format`, `placeholder_env_var`, `created_at_ms`, and `updated_at_ms`;
+neither `secret_value` nor the generated placeholder value is ever returned by
+any route. Repeating a `POST` with the same `operation_id` and identical
+logical fields returns the existing metadata; reusing that `operation_id` with
+different fields returns 409 `operation_reused`, and another active secret
+with the same `placeholder_env_var` returns 409
+`placeholder_env_var_conflict`. Malformed bodies, unknown fields, malformed
+UUIDs, empty `allowed_hosts`, and invalid or reserved fields return 400 or
+422; wrong methods return 405. The vault is the owner-only
+`credentials/network-secrets.json` file (mode `0600` in the private
+`credentials/` directory), written atomically only after every field and
+uniqueness check passes. A rejected operation writes no vault file or
+temporary file.
+
+`allowed_hosts` is fail-closed: at least one rule and at most 32 are required.
+Each rule is normalized by trimming and ASCII lowercasing and must be an exact
+valid DNS hostname, an exact IPv4 or IPv6 literal, or a single wildcard
+`*.example.com`. A wildcard requires at least two domain labels after `*.` and
+matches only hosts with one or more non-empty labels before that suffix; it
+never matches the bare domain, a look-alike such as `evilexample.com`, another
+wildcard, or an IP literal. A wildcard is a suffix match, not a public-suffix
+check: `*.co.uk` covers every `*.co.uk` host, so scope wildcards to the
+registrable domain you trust, such as `*.example.co.uk`. Schemes, ports, paths,
+whitespace, control characters, empty labels, leading/trailing dots, and
+leading/trailing hyphens are refused. `placeholder_env_var` must match
+`^[A-Z_][A-Z0-9_]{0,127}$` and cannot shadow OS, proxy, CA, build, or `RENOA_*`
+variables. `auth_format` is `bearer`, `basic`, a custom HTTP header (excluding
+framing, proxy, and cookie headers), or a query parameter; the secret value
+cannot contain CR, LF, or NUL.
+
+When at least one secret exists the Host owns one loopback-only proxy bound to
+`127.0.0.1:0` with bounded active connections. Each `bash` and background
+`bash` child receives each secret's generated
+`renoa_secret_<32 lowercase hex>` placeholder in its configured environment
+variable, `HTTP_PROXY`/`HTTPS_PROXY` (and lowercase forms), `NO_PROXY`, and the
+combined CA bundle path in `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
+`REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE`. The real secret value is never
+placed in child environments. A fresh ephemeral P-256 root CA is generated per
+proxy lifetime with a 365-day validity: its private key stays only in process
+memory, while the public combined system-plus-ephemeral CA bundle is written
+atomically to `state/network-secrets-ca-<uuid>.pem` (mode `0644`) and only that
+proxy's own file is removed on shutdown or drop. Leaf certificates are
+short-lived and cached per host; a cached leaf within one hour of expiry is
+regenerated, and a leaf never outlives the root CA. If the system CA file is
+absent or unreadable, the bundle falls back to the compiled-in trusted roots
+plus the ephemeral root.
+
+The proxy is selective and only substitutes secrets on verified TLS. Plain
+HTTP proxy requests must have a valid absolute `http://` target whose host and
+port agree with the single `Host` header, but they are forwarded untouched
+with any placeholder kept as-is; real secret material is never injected over
+cleartext. HTTPS `CONNECT` is decided by the target host: if no configured
+secret lists a matching `allowed_hosts` rule, the proxy opens a raw TCP tunnel
+and copies bytes without terminating TLS, so the client keeps its own
+certificate validation and the placeholder remains useless to that host. Only
+when a secret's `allowed_hosts` matches the `CONNECT` host does the proxy
+terminate TLS with a freshly signed short-lived leaf certificate for that host.
+TLS SNI must match the `CONNECT` host (a DNS `CONNECT` host requires SNI; an IP
+host accepts its standard absent SNI); an SNI mismatch aborts the TLS handshake
+before any HTTP request. Inside the tunnel, every HTTP/1.1 request (including
+keep-alive requests) must carry a `Host` header matching the `CONNECT` host and
+port, and an absolute-form request URI must also name that same host and
+effective port; a mismatch returns HTTP 403 before any swap or upstream
+request. Matching placeholders are then swapped according to `auth_format` on
+the way upstream; placeholders in other headers, query keys, or bodies are not
+swapped.
+
+When at least one placeholder was substituted, the upstream request is sent
+with `Accept-Encoding: identity`, and a response carrying any non-identity
+`Content-Encoding` is refused with HTTP 502 ("refused compressed response for
+secret-injected request") without passing the compressed body on. Upstream
+connections are verified TLS and never follow redirects, so a redirect from an
+allowed host to another host is returned to the client rather than replayed
+with the real secret. Real secret values are scrubbed, in raw, percent-encoded,
+and JSON-escaped forms, from proxy error messages and from upstream response
+headers and bodies before reaching the client; a replacement string is chosen
+only if it does not itself contain an active secret. Foreground `bash` scrubs
+captured stdout and stderr tails before rendering them. Background `bash`
+children also receive only placeholders in their environment, but their
+`.renoa-jobs/*.log` file is written directly by the child process and is not
+live-stream scrubbed; treat a background job log as child-written output.
+
+This is a single-user VPS privilege boundary, not multi-tenant isolation.
+Keeping real values out of child environments and model transcripts prevents
+ordinary commands, curl traces, and prompt-injected output from revealing them,
+and the proxy prevents a placeholder from being swapped for a disallowed host.
+A child process runs as the same Unix user as the Host and could still read an
+owner-only file if it deliberately targeted the vault; full OS-level isolation
+of the vault requires running the proxy/Host under a separate UID or a
+systemd `LoadCredential` boundary. The proxy also only intercepts traffic from
+programs that honor the injected proxy and CA environment; a program that
+bypasses them still has no real secret unless it obtains the vault file.
+
 `HostAutomationControl::run_now` is the owner's `run_now`, and
 `POST /v1/host/automations/{automation_id}/run` adapts it with
 `{operation_id}`: the operation ID becomes the run's identity, so an identical
@@ -1676,6 +1777,7 @@ another writer's files to empty a directory.
   credentials/
     models.sqlite3                default model credential-store location
     discord.json                  owner-only Discord bot connection, set once
+    network-secrets.json          owner-only Network Secrets vault
     oauth-secrets/<sha256>.json    private remote OAuth/API-key secrets
   plugins/<sha256>/                immutable external plugin packages
   agents/<agent-id>/
@@ -1692,6 +1794,7 @@ another writer's files to empty a directory.
     credential-relay-state/        private pending encrypted-intake identities
     shared-registry/               transient package transfers
     surfaces/<surface>/            surface-owned queues and delivery state
+    network-secrets-ca-<uuid>.pem  ephemeral combined CA bundle while active
     node.sqlite3                   node continuity state
     coordinator.sqlite3            coordinator state
     registry/                      private package-registry state

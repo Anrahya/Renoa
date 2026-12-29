@@ -13,6 +13,10 @@ agent-client-protocol = "2.0.0"
 axum = { version = "0.8.9", default-features = false }
 aws-lc-rs = "1.18.0"
 base64 = "0.22.1"
+bytes = "1"
+http-body-util = "0.1.4"
+hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 monty-pool = "=1.7.0"
 monty-types = "=1.7.0"
 futures-util = "0.3.33"
@@ -25,6 +29,7 @@ mnem = { git = "https://github.com/Anrahya/mnem", rev = "4b0f75d6f614d2d60ac0638
 nix = { version = "0.30", features = ["process", "signal", "user"] }
 qrcode = { version = "0.14.1", default-features = false }
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream"] }
+rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "1.1.0", default-features = false, features = ["deserialize"] }
@@ -37,6 +42,7 @@ tar = { version = "0.4.46", default-features = false }
 tempfile = "3.23"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-tungstenite = "0.29.0"
 tokio-util = "0.7"
 tower-http = { version = "0.6.11", default-features = false }
@@ -44,6 +50,8 @@ url = "2.5.8"
 uuid = { version = "1", features = ["serde", "v4"] }
 webauthn-authenticator-rs = { version = "0.5.5", default-features = false }
 webauthn-rs = { version = "0.5.5", default-features = false }
+webpki-roots = "1.0.9"
+webpki-root-certs = "=1.0.9"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

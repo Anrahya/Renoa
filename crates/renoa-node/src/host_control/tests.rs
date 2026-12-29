@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
-use renoa_rcp_wire::HostMethod::{self, Get, Post, Put};
+use renoa_rcp_wire::HostMethod::{self, Delete, Get, Post, Put};
 
-use super::{Operation, resolve};
+use super::{Operation, reject_delete_body, resolve};
 
 /// Exhaustive on purpose: a new operation must be named here and routed below.
 fn name(operation: &Operation) -> &'static str {
@@ -49,6 +49,9 @@ fn name(operation: &Operation) -> &'static str {
         Operation::LibraryUpsert(_) => "library_upsert",
         Operation::LibraryPatch(_) => "library_patch",
         Operation::LibraryDelete(_) => "library_delete",
+        Operation::SecretsList => "secrets_list",
+        Operation::SecretsCreate => "secrets_create",
+        Operation::SecretsDelete(_) => "secrets_delete",
     }
 }
 
@@ -151,6 +154,9 @@ fn routes() -> Vec<(HostMethod, String, &'static str)> {
             "site_unpublish",
         ),
         (Get, "/v1/host/apps".to_owned(), "live_apps_list"),
+        (Get, "/v1/host/secrets".to_owned(), "secrets_list"),
+        (Post, "/v1/host/secrets".to_owned(), "secrets_create"),
+        (Delete, format!("/v1/host/secrets/{id}"), "secrets_delete"),
         (Post, "/v1/host/apps/demo/stop".to_owned(), "live_app_stop"),
     ];
     routes.extend(library_routes());
@@ -232,6 +238,9 @@ fn every_operation_has_a_route_and_every_route_one_operation() {
         "library_upsert",
         "library_patch",
         "library_delete",
+        "secrets_list",
+        "secrets_create",
+        "secrets_delete",
     ]
     .into_iter()
     .collect();
@@ -267,6 +276,18 @@ fn a_known_path_with_another_method_is_refused_and_an_unknown_path_is_not_found(
     assert_eq!(status(Post, "/v1/host/library/recipes"), 405);
     assert_eq!(status(Get, "/v1/host/library/recipes/patch"), 405);
     assert_eq!(status(Get, "/v1/host/library/recipes/delete"), 405);
+    assert_eq!(status(Put, "/v1/host/secrets"), 405);
+    assert_eq!(
+        status(Get, "/v1/host/secrets/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"),
+        405
+    );
+    assert_eq!(
+        status(
+            Post,
+            "/v1/host/secrets/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+        ),
+        405
+    );
     assert_eq!(status(Get, "/v1/host/library/after/patch"), 405);
     assert_eq!(status(Get, "/v1/host/library/after/delete"), 405);
     assert_eq!(status(Post, "/v1/host/library/after/0:0:100:recipes"), 405);
@@ -290,4 +311,14 @@ fn a_known_path_with_another_method_is_refused_and_an_unknown_path_is_not_found(
     ] {
         assert_eq!(status(Get, path), 404, "{path}");
     }
+}
+
+#[test]
+fn delete_with_a_body_is_rejected_with_400_at_the_node() {
+    let reply = reject_delete_body(Delete, Some("{}")).expect_err("DELETE body refused");
+    assert_eq!(reply.status, 400);
+    let body: serde_json::Value = serde_json::from_str(&reply.body).expect("refusal JSON");
+    assert_eq!(body["code"], "invalid_request");
+    assert!(reject_delete_body(Delete, None).is_ok());
+    assert!(reject_delete_body(Delete, Some("")).is_err());
 }

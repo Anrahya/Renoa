@@ -766,12 +766,16 @@ fn json_websocket_v16_encodes_host_control_calls() {
         serde_json::from_value::<ClientMessage>(complete_json).expect("deserialize Host answer"),
         complete
     );
-    for method in ["get", "DELETE", "PATCH"] {
+    for method in ["get", "PATCH", "delete"] {
         assert!(
             serde_json::from_value::<HostMethod>(json!(method)).is_err(),
             "{method} is not a Host control method"
         );
     }
+    assert_eq!(
+        serde_json::from_value::<HostMethod>(json!("DELETE")).expect("DELETE is a Host method"),
+        HostMethod::Delete
+    );
 }
 
 #[test]

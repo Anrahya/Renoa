@@ -109,6 +109,16 @@ class WireTest {
     }
 
     @Test
+    fun hostMethodDeleteIsOnTheWire() {
+        val encoded = wireJson.encodeToJsonElement(HostMethod.serializer(), HostMethod.Delete)
+        assertEquals(Json.parseToJsonElement("\"DELETE\""), encoded)
+        assertEquals(
+            HostMethod.Delete,
+            wireJson.decodeFromJsonElement(HostMethod.serializer(), encoded),
+        )
+    }
+
+    @Test
     fun anEmptyTasksSequenceIsSentAsNullAndKeptAsNull() {
         val task = "00000000-0000-0000-0000-000000000010"
         val frame = """{"type":"task_list","request_id":1,"tasks":[{"taskId":"$task","target":"agent:a","status":"idle","throughSequence":null}]}"""

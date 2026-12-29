@@ -437,10 +437,10 @@ A device that proved its key may call the owner's Host, as a browser does under
 }
 ```
 
-`method` is `GET`, `POST` or `PUT`. `path` is `/v1/host` or a path under it,
-at most 1,024 bytes of visible ASCII, with no query or fragment and no empty,
-`.` or `..` segment. `body` is the request's JSON text, or `null`; a `GET`
-carries `null`. The coordinator relays a call only when the `host_call` frame
+`method` is `GET`, `POST`, `PUT` or `DELETE`. `path` is `/v1/host` or a path
+under it, at most 1,024 bytes of visible ASCII, with no query or fragment and no
+empty, `.` or `..` segment. `body` is the request's JSON text, or `null`; a
+`GET` or `DELETE` carries `null` (no body). The coordinator relays a call only when the `host_call` frame
 that carries it to the node fits one 1 MiB message, and otherwise refuses it
 with `invalid_message`; each Host operation applies its own, smaller limit. The Host's answer,
 a result or its own refusal, returns as its HTTP status and JSON text:
@@ -1281,9 +1281,9 @@ node of that owner that has said so:
 }
 ```
 
-`method` is `GET`, `POST` or `PUT`. `principal_id` is the owner the
+`method` is `GET`, `POST`, `PUT` or `DELETE`. `principal_id` is the owner the
 coordinator authenticated from the browser's session or the surface's
-connection; nothing in `body` can name another. `body` is the request's JSON text, or `null` for a read. The node
+connection; nothing in `body` can name another. `body` is the request's JSON text, or `null` for a read or delete. The node
 decides which paths exist and what each does; the coordinator interprets
 neither. The node answers on the same connection:
 

@@ -1,5 +1,6 @@
 //! Atomic session model and reasoning configuration updates.
 
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -290,7 +291,8 @@ impl AgentSession {
         model: &ModelChoice,
         reasoning: ReasoningLevel,
     ) -> Result<(), LocalHostError> {
-        let workspace = LocalWorkspace::open(&self.workspace)?;
+        let workspace = LocalWorkspace::open(&self.workspace)?
+            .with_network_secrets(Arc::clone(&self.host.network_secrets));
         let definition = self.definition().await?;
         resolve_runtime(
             &self.host,

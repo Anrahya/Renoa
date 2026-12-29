@@ -60,6 +60,9 @@ enum class HostMethod {
 
     @SerialName("PUT")
     Put,
+
+    @SerialName("DELETE")
+    Delete,
 }
 
 /** The Host's answer to a call: its HTTP status and JSON text, a result or its own refusal. */

@@ -39,6 +39,7 @@ pub struct LocalWorkspace {
     root: Arc<PathBuf>,
     binding_id: String,
     ripgrep: Arc<Ripgrep>,
+    network_secrets: Option<Arc<crate::network_secrets::NetworkSecrets>>,
 }
 
 impl LocalWorkspace {
@@ -57,7 +58,16 @@ impl LocalWorkspace {
             binding_id: hex_sha256(root.as_os_str().as_encoded_bytes()),
             root: Arc::new(root),
             ripgrep,
+            network_secrets: None,
         })
+    }
+
+    pub(crate) fn with_network_secrets(
+        mut self,
+        network_secrets: Arc<crate::network_secrets::NetworkSecrets>,
+    ) -> Self {
+        self.network_secrets = Some(network_secrets);
+        self
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -129,7 +139,10 @@ impl LocalWorkspace {
             },
             LocalToolBinding {
                 id: self.tool_binding_id("bash-v3"),
-                tool: Arc::new(Bash::new(Arc::clone(&self.root))),
+                tool: Arc::new(Bash::with_network_secrets(
+                    Arc::clone(&self.root),
+                    self.network_secrets.clone(),
+                )),
                 recovery: LocalRecovery::NeverReplay,
             },
             LocalToolBinding {
