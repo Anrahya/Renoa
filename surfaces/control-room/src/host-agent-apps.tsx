@@ -42,7 +42,7 @@ export function AgentAppsSection({ host, agent, controls }: {
     const controller = new AbortController();
     let active = true;
     setLoading(true);
-    fetchAgentApps(agent.id)
+    fetchAgentApps(agent.id, fetch, controller.signal)
       .then((next) => { if (active) { setApps(mergeAppView(next)); setError(null); } })
       .catch((failure: unknown) => { if (active) setError(failure instanceof Error ? failure.message : String(failure)); })
       .finally(() => { if (active) setLoading(false); });
@@ -74,7 +74,12 @@ export function AgentAppsSection({ host, agent, controls }: {
     setSetup(null);
     try {
       const result = await requestAgentAppAuthorization(agent.id, app.connection, fetch, safeHref);
-      setSetup({ name: appName(app), url: result.url });
+      if (result.kind === "authorized") {
+        setNotice(`${appName(app)} is already authorized.`);
+        controls?.refresh();
+      } else {
+        setSetup({ name: appName(app), url: result.url });
+      }
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Reconnect is not available for this app yet.");
     } finally {

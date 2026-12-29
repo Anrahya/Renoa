@@ -7,10 +7,9 @@ export interface AgentApp {
   readonly on: boolean;
 }
 
-interface AuthorizeResult {
-  readonly kind: "setup_url";
-  readonly url: string;
-}
+type AuthorizeResult =
+  | { readonly kind: "setup_url"; readonly url: string }
+  | { readonly kind: "authorized" };
 
 type RecordValue = Record<string, unknown>;
 const record = (v: unknown): v is RecordValue => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -115,7 +114,9 @@ export async function requestAgentAppAuthorization(
     }
     if (!response.ok) throw new Error(await ownerMessage(response, "Reconnect could not be started."));
     const body: unknown = await response.json();
-    if (!record(body) || !text(body.setup_url)) throw new Error("The Host did not return a sign-in link.");
+    if (!record(body)) throw new Error("The Host did not return a sign-in link.");
+    if (body.status === "authorized") return { kind: "authorized" };
+    if (!text(body.setup_url)) throw new Error("The Host did not return a sign-in link.");
     const url = validate(body.setup_url);
     if (url === null) throw new Error("The Host returned an unsafe sign-in link.");
     return { kind: "setup_url", url };

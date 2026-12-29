@@ -53,6 +53,8 @@ describe("interactive connectors client", () => {
     }
     const conflict = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ message: "App is temporarily unavailable" }, { status: 409 }));
     await expect(requestAgentAppAuthorization("agent-1", "mail", conflict, safeHref)).rejects.toThrow("App is temporarily unavailable");
+    const alreadyAuthorized = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ connection: "mail", status: "authorized" }));
+    expect(await requestAgentAppAuthorization("agent-1", "mail", alreadyAuthorized, safeHref)).toEqual({ kind: "authorized" });
     const unsafe = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ setup_url: "javascript:alert(1)" }));
     await expect(requestAgentAppAuthorization("agent-1", "mail", unsafe, safeHref)).rejects.toThrow(/unsafe sign-in link/);
   });
