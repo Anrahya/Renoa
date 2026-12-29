@@ -1,20 +1,17 @@
-use crate::{PluginAuthorizationRequired, PluginProgress};
-use renoa_agent::{ContentBlock, ToolOutput, ToolUpdates};
+use crate::{PluginAuthorizationRequired, PluginProgress, plugins::api::SetupLinkSink};
+use renoa_agent::{ContentBlock, ToolOutput};
 use serde_json::Value;
 use url::Url;
 
 use crate::mcp::{McpHostError, McpOAuthError, hex_sha256};
 
 pub(super) async fn emit_redirect(
-    updates: Option<&ToolUpdates>,
+    sink: &SetupLinkSink,
     connection_id: &str,
     display_name: Option<&str>,
     authorization_url: &str,
     expires_at_ms: Option<i64>,
 ) {
-    let Some(updates) = updates else {
-        return;
-    };
     let update = PluginProgress::AuthorizationRequired(PluginAuthorizationRequired {
         connection: connection_id.to_owned(),
         display_name: display_name.map(str::to_owned),
@@ -24,14 +21,13 @@ pub(super) async fn emit_redirect(
             .to_owned(),
     });
     if let Ok(encoded) = serde_json::to_string(&update) {
-        updates
-            .emit(ToolOutput {
-                content: vec![ContentBlock::text(encoded)],
-                details: None,
-                is_error: false,
-                closing: None,
-            })
-            .await;
+        sink.deliver(ToolOutput {
+            content: vec![ContentBlock::text(encoded)],
+            details: None,
+            is_error: false,
+            closing: None,
+        })
+        .await;
     }
 }
 

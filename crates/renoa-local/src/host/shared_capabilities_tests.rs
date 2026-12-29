@@ -34,7 +34,7 @@ async fn canonical_plugin_api_binds_one_existing_agent_and_reuses_shared_content
     .expect("skill instructions");
     let invocation = || PluginInvocation {
         operation_id: "host-plugin-fixture",
-        updates: None,
+        sink: None,
         cancellation: CancellationToken::new(),
     };
     let workspace = root.join("workspace");

@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use renoa_agent::ToolUpdates;
 use tokio_util::sync::CancellationToken;
 
 mod bootstrap;
@@ -348,7 +347,7 @@ impl PluginManager {
                     restart: false,
                     requested_scope: None,
                     operation_id: context.operation_id,
-                    updates: context.updates,
+                    sink: context.sink,
                 },
                 cancellation,
             )
@@ -404,7 +403,7 @@ pub(crate) struct AddOperationContext<'a> {
     pub(crate) workspace: &'a std::path::Path,
     pub(crate) agent_id: &'a AgentId,
     pub(crate) operation_id: &'a str,
-    pub(crate) updates: Option<&'a ToolUpdates>,
+    pub(crate) sink: Option<&'a crate::plugins::api::SetupLinkSink>,
 }
 
 struct PreparedExtension {

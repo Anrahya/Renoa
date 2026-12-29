@@ -36,7 +36,7 @@ async fn disabled_retained_plugin_does_not_block_selecting_another_plugin() {
         },
         PluginInvocation {
             operation_id: "disable-first",
-            updates: None,
+            sink: None,
             cancellation: CancellationToken::new(),
         },
     )
@@ -71,7 +71,7 @@ async fn disabled_retained_plugin_does_not_block_selecting_another_plugin() {
         },
         PluginInvocation {
             operation_id: "restore-first",
-            updates: None,
+            sink: None,
             cancellation: CancellationToken::new(),
         },
     )
@@ -169,7 +169,7 @@ async fn an_ability_chosen_for_an_agent_is_not_reported_and_one_it_turns_on_is()
             request,
             PluginInvocation {
                 operation_id: operation,
-                updates: None,
+                sink: None,
                 cancellation: CancellationToken::new(),
             },
         )

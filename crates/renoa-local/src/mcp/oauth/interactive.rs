@@ -1,4 +1,3 @@
-use renoa_agent::ToolUpdates;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -12,6 +11,7 @@ use super::{
     store::{OAuthCallbackIdentity, OAuthFlow, OAuthPhase},
 };
 use crate::mcp::{McpCredentialHeader, McpHostError, McpOAuthError};
+use crate::plugins::api::SetupLinkSink;
 
 mod support;
 
@@ -28,7 +28,7 @@ struct InteractiveAuthorization<'a> {
     operation_id: &'a str,
     restart: bool,
     requested_scope: Option<&'a str>,
-    updates: Option<&'a ToolUpdates>,
+    sink: Option<&'a SetupLinkSink>,
     cancellation: CancellationToken,
 }
 
@@ -65,13 +65,22 @@ impl OAuthCoordinator {
         let mut flow = self.flows.load(request.connection_id).await?;
         // A replay of this restart resumes its own flow; only a new operation
         // may abandon an earlier attempt and issue a new authorization link.
-        if request.restart
-            && flow
-                .as_ref()
-                .is_some_and(|prior| prior.operation_id != request.operation_id)
-        {
-            self.flows.delete(request.connection_id).await?;
+        let prior_operation = if request.restart {
+            flow.as_ref()
+                .filter(|prior| prior.operation_id != request.operation_id)
+                .map(|prior| prior.operation_id.clone())
+        } else {
+            None
+        };
+        if let Some(prior_operation) = prior_operation {
             flow = None;
+            self.abandon_saved_flow(
+                request.connection_id,
+                &prior_operation,
+                request.reference.oauth_credential_id(),
+                true,
+            )
+            .await?;
         }
         let authorization = InteractiveAuthorization {
             connection_id: request.connection_id,
@@ -82,7 +91,7 @@ impl OAuthCoordinator {
             operation_id: request.operation_id,
             restart: request.restart,
             requested_scope: request.requested_scope,
-            updates: request.updates,
+            sink: request.sink,
             cancellation,
         };
         match flow {
@@ -100,6 +109,12 @@ impl OAuthCoordinator {
         force_reauthorization: bool,
         prior: Option<OAuthSecretBundle>,
     ) -> Result<McpCredentialHeader, McpHostError> {
+        // Everything that can fail without side effects is checked before any
+        // flow row or relay reservation exists.
+        let adapter = self.adapter()?;
+        let registration = self
+            .adapter_registration(context.reference, context.cancellation.clone())
+            .await?;
         let csrf_state = random_state()?;
         let receiver = OAuthCallbackReceiver::new(self, &csrf_state, &context.cancellation).await?;
         let redirect_uri = receiver.redirect_uri();
@@ -110,32 +125,31 @@ impl OAuthCoordinator {
             receiver.identity(),
             receiver.expires_at_ms(),
         )?;
-        self.flows.put(&flow).await?;
-        let result = {
-            let registration = self
-                .adapter_registration(context.reference, context.cancellation.clone())
-                .await?;
-            process::begin(
-                self.adapter()?,
-                process::OAuthBegin {
-                    endpoint: context.endpoint,
-                    csrf_state: &csrf_state,
-                    redirect_uri: &redirect_uri,
-                    force_reauthorization,
-                    requested_scope: context.requested_scope,
-                    registration: &registration,
-                    prior: prior.as_ref().map(|bundle| &bundle.adapter_state),
-                },
-                context.cancellation.clone(),
-            )
-            .await
-        };
+        let result = process::begin(
+            adapter,
+            process::OAuthBegin {
+                endpoint: context.endpoint,
+                csrf_state: &csrf_state,
+                redirect_uri: &redirect_uri,
+                force_reauthorization,
+                requested_scope: context.requested_scope,
+                registration: &registration,
+                prior: prior.as_ref().map(|bundle| &bundle.adapter_state),
+            },
+            context.cancellation.clone(),
+        )
+        .await;
         match result {
             Ok(OAuthResult::Redirect {
                 authorization_url,
                 state,
             }) => {
-                validate_state_identity(&state, &csrf_state, &redirect_uri)?;
+                if let Err(error) = validate_state_identity(&state, &csrf_state, &redirect_uri) {
+                    self.cleanup_failed_flow(&flow, context.reference.oauth_credential_id())
+                        .await;
+                    return Err(error);
+                }
+                self.flows.put(&flow).await?;
                 let bundle = OAuthSecretBundle::new(state);
                 if let Err(error) = self
                     .secrets
@@ -144,6 +158,7 @@ impl OAuthCoordinator {
                 {
                     self.mark_unknown(context.connection_id, context.operation_id)
                         .await?;
+                    self.acknowledge_unused_callback(&flow).await;
                     return Err(unknown(context.connection_id, &error.to_string()));
                 }
                 let waiting = flow.with_phase(OAuthPhase::AwaitingCallback)?;
@@ -156,6 +171,7 @@ impl OAuthCoordinator {
                 state,
                 ..
             }) => {
+                self.acknowledge_unused_callback(&flow).await;
                 self.complete_authorized(
                     &flow,
                     context.credential_id,
@@ -167,6 +183,7 @@ impl OAuthCoordinator {
                 .await
             }
             Ok(OAuthResult::Failed { failure, state }) => {
+                self.acknowledge_unused_callback(&flow).await;
                 self.complete_failure(
                     &flow,
                     context.credential_id,
@@ -178,21 +195,14 @@ impl OAuthCoordinator {
                 .await
             }
             Ok(OAuthResult::RefreshRequired { .. }) => {
-                self.mark_unknown(context.connection_id, context.operation_id)
-                    .await?;
-                Err(unknown(
-                    context.connection_id,
-                    "OAuth begin returned an impossible refresh-only result",
-                ))
-            }
-            Err(error) if adapter_may_have_dispatched(&error) => {
-                self.mark_unknown(context.connection_id, context.operation_id)
-                    .await?;
-                Err(unknown(context.connection_id, &error.to_string()))
+                let failure = self.fail_refresh_only(&flow).await?;
+                Err(failure)
             }
             Err(error) => {
-                self.flows.delete(context.connection_id).await?;
-                Err(error.into())
+                let failure = self
+                    .fail_begin(&flow, context.reference.oauth_credential_id(), error)
+                    .await?;
+                Err(failure)
             }
         }
     }
@@ -309,17 +319,19 @@ impl OAuthCoordinator {
         authorization_url: String,
         receiver: OAuthCallbackReceiver,
     ) -> Result<McpCredentialHeader, McpHostError> {
-        emit_redirect(
-            context.updates,
-            &flow.connection_id,
-            context.display_name,
-            &authorization_url,
-            flow.expires_at_ms,
-        )
-        .await;
+        if let Some(sink) = context.sink {
+            emit_redirect(
+                sink,
+                &flow.connection_id,
+                context.display_name,
+                &authorization_url,
+                flow.expires_at_ms,
+            )
+            .await;
+        }
         if receiver.opens_local_browser() {
             browser::open(&self.browser, &authorization_url, &context.cancellation).await?;
-        } else if context.updates.is_some() {
+        } else if context.sink.is_some() {
             // The turn that showed the link ends here; the flow is saved awaiting
             // its callback, and the Host's setup wait resumes it without the turn.
             return Err(McpHostError::AwaitingPerson {

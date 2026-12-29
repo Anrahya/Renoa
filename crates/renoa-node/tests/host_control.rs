@@ -130,10 +130,24 @@ struct Fixture {
 impl Fixture {
     /// The Host, the coordinator and a signed-in owner; no node yet.
     async fn new() -> Self {
+        Self::with_setup(None, None, None).await
+    }
+
+    /// The same fixture with an optional site gateway origin, a remote
+    /// credential/OAuth relay and an MCP adapter executable.
+    async fn with_setup(
+        site_origin: Option<&str>,
+        oauth_relay: Option<(&str, &std::path::Path)>,
+        mcp_adapter: Option<&std::path::Path>,
+    ) -> Self {
         let system = TestSystem::start_with_browsers(ORIGIN).await;
         let root = system.files.path().join("home");
         let bridge = system.files.path().join("model.mjs");
         std::fs::write(&bridge, MODEL).expect("write model bridge");
+        let mut adapters = LocalHostAdapters::new(mcp_adapter).with_site_origin(site_origin);
+        if let Some((origin, credentials)) = oauth_relay {
+            adapters = adapters.with_oauth_relay(origin, credentials);
+        }
         let host = LocalHost::new(
             &root,
             LocalModelConfiguration::new(
@@ -143,7 +157,7 @@ impl Fixture {
                 "fixture-model",
                 root.join("credentials/models.sqlite3"),
             ),
-            LocalHostAdapters::default(),
+            adapters,
         )
         .expect("assemble the Host");
         std::fs::write(root.join("credentials/models.sqlite3"), "").expect("credential file");
@@ -648,6 +662,712 @@ async fn an_agents_apps_are_listed_and_switched_by_the_owner() {
                 refused.status()
             );
         }
+        f.close().await;
+    }))
+    .await;
+}
+
+const OAUTH_ADAPTER_JS: &str = r"
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+const request = JSON.parse(input);
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+if (request.action === 'oauth_begin') {
+  const authorization = new URL('https://accounts.example/authorize');
+  authorization.searchParams.set('state', request.csrf_state);
+  authorization.searchParams.set('redirect_uri', request.redirect_uri);
+  send({
+    wire_version: 10,
+    event: 'oauth_redirect',
+    authorization_url: authorization.href,
+    oauth_state: {
+      schema_version: 1,
+      mcp_endpoint: request.endpoint,
+      csrf_state: request.csrf_state,
+      redirect_uri: request.redirect_uri,
+      authorization_url: authorization.href
+    }
+  });
+  process.exit(0);
+}
+if (request.action === 'oauth_exchange') {
+  if (request.authorization_code !== 'sign-in-code') process.exit(23);
+  send({
+    wire_version: 10,
+    event: 'oauth_authorized',
+    authorization: {scheme: 'bearer', token: 'oauth-access'},
+    oauth_state: {...request.oauth_state, access_token: 'oauth-access'}
+  });
+  process.exit(0);
+}
+if (request.action === 'oauth_token') {
+  if (!request.oauth_state.access_token || request.oauth_state.access_token === 'expired-access') {
+    send({wire_version: 10, event: 'oauth_refresh_required', oauth_state: request.oauth_state});
+    process.exit(0);
+  }
+  send({
+    wire_version: 10,
+    event: 'oauth_authorized',
+    authorization: {scheme: 'bearer', token: request.oauth_state.access_token},
+    oauth_state: request.oauth_state
+  });
+  process.exit(0);
+}
+if (request.action === 'oauth_refresh') {
+  send({
+    wire_version: 10,
+    event: 'oauth_failed',
+    failure: {
+      kind: 'protocol',
+      certainty: 'definite',
+      message: 'fixture refresh token was revoked',
+      partial_changes_possible: false,
+      diagnostic: {code: 'fixture_refresh_revoked', detail: 'revoked refresh token'}
+    },
+    oauth_state: request.oauth_state
+  });
+  process.exit(0);
+}
+if (request.action === 'discover') {
+  if (request.credential?.name !== 'authorization' || request.credential?.prefix !== 'Bearer ' || request.credential?.secret !== 'oauth-access') process.exit(21);
+  send({
+    wire_version: 10,
+    event: 'discovered',
+    catalog: {
+      endpoint: request.endpoint,
+      protocol_version: '2026-07-28',
+      adapter_revision: 'mcp-client-node-v0.12.0',
+      tools: [{
+        name: 'fixture_tool',
+        description: 'Fixture tool.',
+        input_schema: {type: 'object'},
+        model_input_schema: {type: 'object'}
+      }],
+      rejected_tools: []
+    }
+  });
+  process.exit(0);
+}
+process.exit(24);
+";
+
+fn make_private(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("private file");
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn write_oauth_adapter(path: &std::path::Path) {
+    std::fs::write(path, OAUTH_ADAPTER_JS).expect("write oauth adapter");
+}
+
+fn write_relay_credentials(path: &std::path::Path) {
+    let content = json!({
+        "deviceId": Uuid::new_v4(),
+        "credential": "a".repeat(64),
+    });
+    std::fs::write(
+        path,
+        serde_json::to_vec(&content).expect("encode relay credentials"),
+    )
+    .expect("write relay credentials");
+    make_private(path);
+}
+
+#[derive(Clone)]
+struct RelayStubState {
+    relays: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>>,
+    created: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    acknowledged: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    callback_uri: String,
+    expires_at_ms: i64,
+}
+
+struct RelayStub {
+    origin: String,
+    relays: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Value>>>,
+    created: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    acknowledged: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+async fn relay_stub_create(
+    axum::extract::State(state): axum::extract::State<RelayStubState>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    let id = body["relayId"].as_str().expect("relay id").to_owned();
+    state
+        .relays
+        .lock()
+        .expect("relays")
+        .insert(id.clone(), json!({"status": "pending", "version": 1}));
+    state.created.lock().expect("created").push(id.clone());
+    axum::Json(json!({
+        "version": 1,
+        "relayId": id,
+        "redirectUri": state.callback_uri,
+        "expiresAtMs": state.expires_at_ms,
+    }))
+}
+
+async fn relay_stub_status(
+    axum::extract::State(state): axum::extract::State<RelayStubState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let relay = state.relays.lock().expect("relays").get(&id).cloned();
+    match relay {
+        Some(relay) => axum::Json(relay).into_response(),
+        None => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(json!({"code": "not_found", "message": "unknown relay"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn relay_stub_acknowledge(
+    axum::extract::State(state): axum::extract::State<RelayStubState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::Json<Value> {
+    state.acknowledged.lock().expect("acknowledged").push(id);
+    axum::Json(json!({"version": 1}))
+}
+
+impl RelayStub {
+    async fn start() -> Self {
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay stub");
+        let origin = format!("http://{}", listener.local_addr().expect("relay address"));
+        let now_ms = i64::try_from(
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_millis(),
+        )
+        .expect("clock fits");
+        let relays = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let created = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let acknowledged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = RelayStubState {
+            relays: std::sync::Arc::clone(&relays),
+            created: std::sync::Arc::clone(&created),
+            acknowledged: std::sync::Arc::clone(&acknowledged),
+            callback_uri: format!("{origin}/v1/oauth/callback"),
+            expires_at_ms: now_ms + 600_000,
+        };
+        let app = Router::new()
+            .route("/v1/oauth/relays", post(relay_stub_create))
+            .route("/v1/oauth/relays/{id}", get(relay_stub_status))
+            .route(
+                "/v1/oauth/relays/{id}/acknowledge",
+                post(relay_stub_acknowledge),
+            )
+            .with_state(state);
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            origin,
+            relays,
+            created,
+            acknowledged,
+            task,
+        }
+    }
+
+    fn created(&self) -> Vec<String> {
+        self.created.lock().expect("created").clone()
+    }
+
+    fn acknowledged(&self) -> Vec<String> {
+        self.acknowledged.lock().expect("acknowledged").clone()
+    }
+
+    fn complete(&self, relay: &str, code: &str) {
+        self.relays.lock().expect("relays").insert(
+            relay.to_owned(),
+            json!({"status": "authorized", "version": 1, "authorization_code": code}),
+        );
+    }
+
+    fn stop(self) {
+        self.task.abort();
+    }
+}
+
+fn host_database(f: &Fixture) -> rusqlite::Connection {
+    rusqlite::Connection::open(f.root().join("state/host.sqlite3")).expect("open host database")
+}
+
+const OAUTH_CREDENTIAL_ID: &str =
+    "oauth.fb107b64907c38958c0b62a7897cd3c08510b21fb007cb2b764617dedcdf4034";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+fn seed_oauth_connection(f: &Fixture, connection: &str) {
+    let db = host_database(f);
+    let integration = format!("{connection}-integration");
+    db.execute(
+        "INSERT INTO mcp_integrations(integration_id,kind,endpoint,request_headers_json)
+         VALUES (?1,'direct_streamable_http','https://mcp.example/oauth','{}')",
+        [&integration],
+    )
+    .expect("oauth integration");
+    db.execute(
+        "INSERT INTO mcp_connections(connection_id,integration_id,auth_kind,auth_credential_id,oauth_registration_json)
+         VALUES (?1,?2,'oauth',?3,'{\"mode\":\"dynamic\"}')",
+        rusqlite::params![connection, integration, OAUTH_CREDENTIAL_ID],
+    )
+    .expect("oauth connection");
+}
+
+fn seed_stored_oauth_secret(f: &Fixture) {
+    let mut identity = b"renoa private oauth secret v1\0".to_vec();
+    identity.extend_from_slice(OAUTH_CREDENTIAL_ID.as_bytes());
+    let directory = f.root().join("credentials/oauth-secrets");
+    std::fs::create_dir_all(&directory).expect("create private secret directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .expect("private secret directory mode");
+    }
+    let path = directory.join(format!("{}.json", sha256_hex(&identity)));
+    let bundle = json!({
+        "schema_version": 1,
+        "adapter_state": {
+            "schema_version": 1,
+            "mcp_endpoint": "https://mcp.example/oauth",
+            "csrf_state": "stored-state",
+            "redirect_uri": "http://127.0.0.1:9/oauth/callback",
+            "authorization_url": "https://accounts.example/authorize?state=stored-state&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Foauth%2Fcallback",
+            "access_token": "expired-access",
+            "refresh_token": "expired-refresh"
+        }
+    });
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&bundle).expect("encode stored OAuth secret"),
+    )
+    .expect("write stored OAuth secret");
+    make_private(&path);
+}
+
+fn seed_pre_registered_connection(f: &Fixture, connection: &str) {
+    let db = host_database(f);
+    let integration = format!("{connection}-integration");
+    let endpoint = "https://mcp.example/oauth";
+    let registration = r#"{"mode":"pre_registered","credential_id":"fixture.oauth-client","issuer":"https://accounts.example"}"#;
+    let binding = format!("{connection}\0{endpoint}\0{registration}");
+    let auth_credential_id = format!("oauth.{}", sha256_hex(binding.as_bytes()));
+    db.execute(
+        "INSERT INTO mcp_integrations(integration_id,kind,endpoint,request_headers_json)
+         VALUES (?1,'direct_streamable_http',?2,'{}')",
+        rusqlite::params![integration, endpoint],
+    )
+    .expect("pre-registered integration");
+    db.execute(
+        "INSERT INTO mcp_connections(connection_id,integration_id,auth_kind,auth_credential_id,oauth_registration_json)
+         VALUES (?1,?2,'oauth',?3,?4)",
+        rusqlite::params![connection, integration, auth_credential_id, registration],
+    )
+    .expect("pre-registered connection");
+}
+
+fn seed_unconfigured_connection(f: &Fixture, connection: &str) {
+    let db = host_database(f);
+    let integration = format!("{connection}-integration");
+    db.execute(
+        "INSERT INTO mcp_integrations(integration_id,kind,endpoint,request_headers_json)
+         VALUES (?1,'direct_streamable_http','https://mcp.example/none','{}')",
+        [&integration],
+    )
+    .expect("unconfigured integration");
+    db.execute(
+        "INSERT INTO mcp_connections(connection_id,integration_id,auth_kind)
+         VALUES (?1,?2,'none')",
+        rusqlite::params![connection, integration],
+    )
+    .expect("unconfigured connection");
+}
+
+fn seed_blocked_connection(f: &Fixture, connection: &str) {
+    let db = host_database(f);
+    let digest = "b".repeat(64);
+    // `integration_id` is the plugin revision's deterministic identity for
+    // server `server`; the catalog verifies it on open.
+    let integration = format!("plugin.{}.b3eacd33433b31b525235103", &digest[..24]);
+    db.execute(
+        "INSERT INTO mcp_integrations(integration_id,kind,endpoint,request_headers_json)
+         VALUES (?1,'direct_streamable_http','https://mcp.example/blocked','{}')",
+        [&integration],
+    )
+    .expect("blocked integration");
+    db.execute(
+        "INSERT INTO mcp_connections(connection_id,integration_id,auth_kind,auth_credential_id,oauth_registration_json)
+         VALUES (?1,?2,'oauth','oauth.467756913be3e0ae940e6bc4edaa8b7ecf251570227b88be6d31e7c161ed2daa','{\"mode\":\"dynamic\"}')",
+        rusqlite::params![connection, integration],
+    )
+    .expect("blocked connection");
+    db.execute(
+        "INSERT INTO installed_plugins(plugin_digest,name) VALUES (?1,'blocked')",
+        [&digest],
+    )
+    .expect("installed plugin");
+    db.execute(
+        "INSERT INTO plugin_mcp_servers(plugin_digest,server_id,integration_id,transport,endpoint,request_headers_json)
+         VALUES (?1,'server',?2,'streamable_http','https://mcp.example/blocked','{}')",
+        rusqlite::params![digest, integration],
+    )
+    .expect("plugin server");
+}
+
+fn count_oauth_flows(f: &Fixture) -> i64 {
+    host_database(f)
+        .query_row("SELECT count(*) FROM mcp_oauth_flows", [], |row| row.get(0))
+        .expect("count oauth flows")
+}
+
+fn authorization_path(id: &str, connection: &str) -> String {
+    format!("/v1/host/agents/{id}/apps/{connection}/authorize")
+}
+
+async fn assert_app_authorization_refusals(f: &Fixture, agent: &str) {
+    let wrong_method = f
+        .browser
+        .get(&authorization_path(agent, "oauth-conn"))
+        .send()
+        .await
+        .expect("GET");
+    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let malformed_agent = f
+        .browser
+        .post(&authorization_path("not-a-uuid", "oauth-conn"), &json!({}))
+        .await;
+    assert_eq!(malformed_agent.status(), StatusCode::BAD_REQUEST);
+
+    let unknown_agent = f
+        .browser
+        .post(
+            &authorization_path(&Uuid::new_v4().to_string(), "oauth-conn"),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(unknown_agent.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        unknown_agent.json::<Value>().await.expect("body")["code"],
+        "not_found"
+    );
+
+    for (connection, status, code) in [
+        ("missing-conn", StatusCode::NOT_FOUND, "app_not_found"),
+        ("bad%20id", StatusCode::UNPROCESSABLE_ENTITY, "invalid_app"),
+        (
+            "plain-conn",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_app",
+        ),
+        ("blocked-conn", StatusCode::CONFLICT, "app_unavailable"),
+    ] {
+        let response = f
+            .browser
+            .post(&authorization_path(agent, connection), &json!({}))
+            .await;
+        let actual_status = response.status();
+        let body: Value = response.json().await.expect("body");
+        assert_eq!(actual_status, status, "{connection}: {body}");
+        assert_eq!(body["code"], code, "{connection}: {body}");
+    }
+    assert_eq!(
+        count_oauth_flows(f),
+        0,
+        "every refusal leaves no saved authorization flow"
+    );
+}
+
+async fn start_authorization_fixture() -> (Fixture, RelayStub, tempfile::TempDir) {
+    let directory = tempfile::tempdir().expect("temp");
+    let relay_credentials = directory.path().join("relay-device.json");
+    write_relay_credentials(&relay_credentials);
+    let adapter = directory.path().join("oauth-adapter.mjs");
+    write_oauth_adapter(&adapter);
+    let stub = RelayStub::start().await;
+    let mut f = Fixture::with_setup(
+        None,
+        Some((stub.origin.as_str(), relay_credentials.as_path())),
+        Some(adapter.as_path()),
+    )
+    .await;
+    f.start_node().await;
+    (f, stub, directory)
+}
+
+async fn create_authorization_agent(f: &Fixture) -> String {
+    let created = f.browser.post("/v1/host/agents", &creation()).await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let receipt: Value = created.json().await.expect("receipt");
+    receipt["record"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_owned()
+}
+
+async fn assert_authorization_agent_enabled(f: &Fixture, agent: &str, connection: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ready = host_database(f)
+            .query_row(
+                "SELECT count(*) FROM mcp_catalogs AS catalog
+                 JOIN host_agent_enabled_mcp_connections AS binding
+                   ON binding.connection_id = catalog.connection_id
+                 WHERE catalog.connection_id = ?1 AND binding.agent_id = ?2",
+                rusqlite::params![connection, agent],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("enabled catalog count");
+        if ready == 1 && count_oauth_flows(f) == 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the authorization watcher did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_owner_starts_an_apps_authorization_and_refusals_leave_no_state() {
+    within(Box::pin(async {
+        let (f, stub, _directory) = start_authorization_fixture().await;
+        let agent = create_authorization_agent(&f).await;
+        seed_oauth_connection(&f, "oauth-conn");
+        seed_unconfigured_connection(&f, "plain-conn");
+        seed_blocked_connection(&f, "blocked-conn");
+
+        assert_app_authorization_refusals(&f, &agent).await;
+
+        let authorized = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(authorized.status(), StatusCode::OK);
+        let body: Value = authorized.json().await.expect("authorization");
+        assert_eq!(body["connection"], "oauth-conn");
+        assert_eq!(body["status"], "setup_required");
+        let setup_url = body["setup_url"].as_str().expect("setup url");
+        assert!(
+            setup_url.starts_with("https://accounts.example/authorize?"),
+            "{setup_url}"
+        );
+        assert!(body["expires_at_ms"].as_i64().is_some());
+        assert_eq!(count_oauth_flows(&f), 1);
+
+        f.close().await;
+        stub.stop();
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn owner_reconnect_completes_through_the_relay_and_replaces_pending_watches() {
+    within(Box::pin(async {
+        let (f, stub, _directory) = start_authorization_fixture().await;
+        let agent = create_authorization_agent(&f).await;
+        seed_oauth_connection(&f, "oauth-conn");
+
+        let first = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let first: Value = first.json().await.expect("first authorization");
+        assert_eq!(first["status"], "setup_required");
+        let first_relay = stub.created()[0].clone();
+
+        // Retrying while pending cancels the old watch, acknowledges its relay
+        // reservation and starts one fresh flow without leaking work.
+        let second = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(second.status(), StatusCode::OK);
+        let second: Value = second.json().await.expect("second authorization");
+        assert_eq!(second["status"], "setup_required");
+        assert_ne!(second["setup_url"], first["setup_url"]);
+        let relays = stub.created();
+        assert_eq!(relays.len(), 2);
+        assert_eq!(count_oauth_flows(&f), 1);
+        assert!(
+            stub.acknowledged().contains(&first_relay),
+            "the abandoned flow's relay reservation is acknowledged"
+        );
+
+        // The owner finishes the sign-in in Chrome; the node's owned watch
+        // exchanges the code, stores the credential and refreshes the catalog.
+        stub.complete(&relays[1], "sign-in-code");
+        assert_authorization_agent_enabled(&f, &agent, "oauth-conn").await;
+
+        let again = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(again.status(), StatusCode::OK);
+        let again: Value = again.json().await.expect("third authorization");
+        assert_eq!(again["connection"], "oauth-conn");
+        assert_eq!(again["status"], "authorized");
+        assert!(again.get("setup_url").is_none(), "{again}");
+        assert_eq!(stub.created().len(), 2, "no new flow started");
+        assert_eq!(count_oauth_flows(&f), 0);
+
+        f.close().await;
+        stub.stop();
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn stopping_the_node_cancels_an_owner_authorization_watch_and_clears_its_flow() {
+    within(Box::pin(async {
+        let (mut f, stub, _directory) = start_authorization_fixture().await;
+        let agent = create_authorization_agent(&f).await;
+        seed_oauth_connection(&f, "oauth-conn");
+
+        let started = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(started.status(), StatusCode::OK);
+        let started: Value = started.json().await.expect("authorization");
+        assert_eq!(started["status"], "setup_required");
+        let relay = stub.created()[0].clone();
+        assert_eq!(count_oauth_flows(&f), 1);
+
+        f.stop_node().await;
+        assert_eq!(count_oauth_flows(&f), 0);
+        assert!(
+            stub.acknowledged().contains(&relay),
+            "shutdown releases the abandoned relay reservation"
+        );
+        stub.stop();
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn owner_reconnect_starts_a_new_flow_after_a_definite_refresh_failure() {
+    within(Box::pin(async {
+        let (f, stub, _directory) = start_authorization_fixture().await;
+        let agent = create_authorization_agent(&f).await;
+        seed_oauth_connection(&f, "oauth-conn");
+        seed_stored_oauth_secret(&f);
+
+        let started = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(started.status(), StatusCode::OK);
+        let started: Value = started.json().await.expect("authorization");
+        assert_eq!(started["connection"], "oauth-conn");
+        assert_eq!(started["status"], "setup_required", "{started}");
+        let setup_url = started["setup_url"].as_str().expect("setup url");
+        assert!(
+            setup_url.starts_with("https://accounts.example/authorize?"),
+            "{setup_url}"
+        );
+        assert_eq!(count_oauth_flows(&f), 1);
+
+        let relay = stub.created()[0].clone();
+        stub.complete(&relay, "sign-in-code");
+        assert_authorization_agent_enabled(&f, &agent, "oauth-conn").await;
+
+        let again = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(again.status(), StatusCode::OK);
+        let again: Value = again.json().await.expect("authorization");
+        assert_eq!(again["status"], "authorized", "{again}");
+        assert!(again.get("setup_url").is_none(), "{again}");
+        assert_eq!(count_oauth_flows(&f), 0);
+        assert_eq!(stub.created().len(), 1);
+
+        f.close().await;
+        stub.stop();
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn owner_reconnect_refuses_a_pre_registered_oauth_client_that_is_not_set_up() {
+    within(Box::pin(async {
+        let (f, stub, _directory) = start_authorization_fixture().await;
+        let agent = create_authorization_agent(&f).await;
+        seed_pre_registered_connection(&f, "oauth-conn");
+
+        let refused = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let body: Value = refused.json().await.expect("refusal");
+        assert_eq!(body["code"], "app_unavailable", "{body}");
+        let message = body["message"].as_str().expect("message");
+        assert!(message.contains("pre-registered OAuth client"), "{body}");
+        assert!(message.contains("set it up"), "{body}");
+        assert_eq!(count_oauth_flows(&f), 0);
+        assert!(stub.created().is_empty(), "no relay reservation was made");
+
+        f.close().await;
+        stub.stop();
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn owner_reconnect_without_oauth_relay_refuses_and_leaves_no_flow() {
+    within(Box::pin(async {
+        let f = Fixture::serving().await;
+        let agent = create_authorization_agent(&f).await;
+        seed_oauth_connection(&f, "oauth-conn");
+
+        let refused = f
+            .browser
+            .post(&authorization_path(&agent, "oauth-conn"), &json!({}))
+            .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let body: Value = refused.json().await.expect("refusal");
+        assert_eq!(body["code"], "app_unavailable");
+        assert!(
+            body["message"]
+                .as_str()
+                .expect("message")
+                .contains("OAuth relay"),
+            "{body}"
+        );
+        assert_eq!(count_oauth_flows(&f), 0);
+
         f.close().await;
     }))
     .await;
@@ -1439,17 +2159,22 @@ struct Gateway {
 
 impl Gateway {
     async fn start(home: &renoa_local::RenoaHome) -> Self {
+        Self::start_with_endpoint(home, "wss://renoa.live/ws").await
+    }
+
+    async fn start_with_endpoint(home: &renoa_local::RenoaHome, endpoint: &str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind gateway");
         let origin = format!("http://{}", listener.local_addr().expect("address"));
         let stop = CancellationToken::new();
-        let served = tokio::spawn(renoa_node::serve_site_gateway(
-            listener,
-            renoa_local::Sites::open(home),
-            renoa_local::Apps::open(home),
-            stop.clone(),
-        ));
+        let task_stop = stop.clone();
+        let endpoint = endpoint.to_owned();
+        let sites = renoa_local::Sites::open(home);
+        let apps = renoa_local::Apps::open(home);
+        let served = tokio::spawn(async move {
+            renoa_node::serve_site_gateway(listener, sites, apps, &endpoint, task_stop).await
+        });
         Self {
             origin,
             stop,
@@ -1565,6 +2290,69 @@ async fn serves_the_first_snapshot(gateway: &Gateway, clip: &[u8]) {
 }
 
 #[tokio::test]
+async fn gateway_previews_fall_back_to_no_framing_when_the_coordinator_origin_is_unknown() {
+    within(Box::pin(async {
+        let f = Fixture::serving().await;
+        let home = renoa_local::RenoaHome::at(f.root()).expect("home");
+        for endpoint in ["not a websocket endpoint", "wss://*.renoa.live/ws", ""] {
+            let gateway = Gateway::start_with_endpoint(&home, endpoint).await;
+            for path in ["/sites/demo/", "/apps/demo/"] {
+                let response = gateway.get(path).send().await.expect("gateway answers");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "{endpoint} {path}"
+                );
+                assert_eq!(
+                    content_security_policies(&response),
+                    vec!["frame-ancestors 'none'".to_owned()],
+                    "{endpoint} {path}"
+                );
+            }
+            gateway.stop().await;
+        }
+        f.close().await;
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn published_sites_carry_the_full_gateway_url_when_the_gateway_is_configured() {
+    within(Box::pin(async {
+        let mut f = Fixture::with_setup(Some("https://sites.example.com/"), None, None).await;
+        f.start_node().await;
+        let created = f.browser.post("/v1/host/agents", &creation()).await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let receipt: Value = created.json().await.expect("receipt");
+        let agent = AgentId::from_uuid(
+            Uuid::parse_str(receipt["record"]["id"].as_str().expect("agent id")).expect("uuid"),
+        );
+        let workspace = f.host.agent_workspace(agent).await.expect("workspace");
+        std::fs::create_dir_all(workspace.join("dist")).expect("create dist");
+        std::fs::write(workspace.join("dist/index.html"), "<h1>demo</h1>").expect("write index");
+        let home = renoa_local::RenoaHome::at(f.root()).expect("home");
+        renoa_local::Sites::open(&home)
+            .publish(
+                agent,
+                Some(f.owner.as_uuid()),
+                workspace,
+                "demo".to_owned(),
+                "dist".to_owned(),
+            )
+            .await
+            .expect("publish");
+        let listed = f.browser.json_of("/v1/host/sites").await;
+        assert_eq!(listed["sites"][0]["path"], "/sites/demo/");
+        assert_eq!(
+            listed["sites"][0]["url"],
+            "https://sites.example.com/sites/demo/"
+        );
+        f.close().await;
+    }))
+    .await;
+}
+
+#[tokio::test]
 async fn the_gateway_serves_a_published_snapshot_until_it_is_replaced_or_unpublished() {
     within(Box::pin(async {
         let f = Fixture::serving().await;
@@ -1601,8 +2389,29 @@ async fn the_gateway_serves_a_published_snapshot_until_it_is_replaced_or_unpubli
         let listed = f.browser.json_of("/v1/host/sites").await;
         assert_eq!(listed["sites"][0]["name"], "demo");
         assert_eq!(listed["sites"][0]["path"], "/sites/demo/");
+        assert!(
+            listed["sites"][0].get("url").is_none(),
+            "a Host without a site gateway omits url: {listed}"
+        );
 
         let gateway = Gateway::start(&home).await;
+        let framed = gateway.get("/sites/demo/").send().await.expect("site root");
+        assert_eq!(framed.status(), StatusCode::OK);
+        assert_eq!(
+            content_security_policies(&framed),
+            vec!["frame-ancestors https://renoa.live"]
+        );
+        let not_allowed = Client::new()
+            .post(format!("{}/sites/demo/", gateway.origin))
+            .send()
+            .await
+            .expect("method refusal");
+        assert_eq!(not_allowed.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            content_security_policies(&not_allowed),
+            vec!["frame-ancestors https://renoa.live"],
+            "router-generated responses still carry the preview policy"
+        );
         serves_the_first_snapshot(&gateway, &clip).await;
 
         // Editing the workspace changes nothing until the next publish.
@@ -1729,6 +2538,14 @@ class StudioHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
+        elif self.path == "/csp":
+            body = b"<h1>own csp</h1>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'self'")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
             key = self.headers["Sec-WebSocket-Key"]
             accept = base64.b64encode(
@@ -1791,7 +2608,41 @@ fn write_studio_fixture(workspace: &std::path::Path) -> Vec<u8> {
     clip
 }
 
+fn content_security_policies(response: &reqwest::Response) -> Vec<String> {
+    response
+        .headers()
+        .get_all("content-security-policy")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn assert_studio_gateway_framing(gateway: &Gateway) {
+    let bare = gateway.get("/apps/studio").send().await.expect("bare");
+    assert_eq!(
+        content_security_policies(&bare),
+        vec!["frame-ancestors https://renoa.live"]
+    );
+    let index = gateway.get("/apps/studio/").send().await.expect("index");
+    assert_eq!(
+        content_security_policies(&index),
+        vec!["frame-ancestors https://renoa.live"]
+    );
+    let own_csp = gateway.get("/apps/studio/csp").send().await.expect("csp");
+    assert_eq!(own_csp.status(), StatusCode::OK);
+    assert_eq!(
+        content_security_policies(&own_csp),
+        vec![
+            "default-src 'self'".to_owned(),
+            "frame-ancestors https://renoa.live".to_owned()
+        ],
+        "the app's own CSP is preserved beside the frame-ancestors header"
+    );
+}
+
 async fn assert_studio_gateway_serves(gateway: &Gateway, clip: &[u8]) -> String {
+    assert_studio_gateway_framing(gateway).await;
     let bare = gateway.get("/apps/studio").send().await.expect("bare");
     assert_eq!(bare.status(), StatusCode::PERMANENT_REDIRECT);
     assert_eq!(bare.headers()["location"], "/apps/studio/");
@@ -1986,7 +2837,8 @@ async fn assert_failed_studio_returns_sanitized_502(
 #[tokio::test]
 async fn live_studio_app_survives_node_restart_stops_by_owner_and_wakes_on_demand() {
     within(Box::pin(async {
-        let mut f = Fixture::serving().await;
+        let mut f = Fixture::with_setup(Some("https://sites.example.com/"), None, None).await;
+        f.start_node().await;
         let _cleanup = LiveAppCleanup(f.root());
 
         let created = f.browser.post("/v1/host/agents", &creation()).await;
@@ -2021,6 +2873,10 @@ async fn live_studio_app_survives_node_restart_stops_by_owner_and_wakes_on_deman
         assert_eq!(listed["apps"][0]["name"], "studio");
         assert_eq!(listed["apps"][0]["state"], "running");
         assert_eq!(listed["apps"][0]["path"], "/apps/studio/");
+        assert_eq!(
+            listed["apps"][0]["url"], "https://sites.example.com/apps/studio/",
+            "a configured gateway origin attaches the full URL without doubling slashes"
+        );
         assert_eq!(listed["apps"][0]["port"], started.port);
 
         // Restart node and gateway: the supervised app process survives with the same boot_id.
@@ -2051,9 +2907,11 @@ async fn live_studio_app_survives_node_restart_stops_by_owner_and_wakes_on_deman
             .post("/v1/host/apps/studio/stop", &json!({}))
             .await;
         assert_eq!(stopped.status(), StatusCode::OK);
+        let stopped_body: Value = stopped.json().await.expect("stop");
+        assert_eq!(stopped_body["state"], "stopped");
         assert_eq!(
-            stopped.json::<Value>().await.expect("stop")["state"],
-            "stopped"
+            stopped_body["url"],
+            "https://sites.example.com/apps/studio/"
         );
         assert_stopped_studio_rejects_traversal_and_bad_control(&f, &gateway, started.port).await;
 

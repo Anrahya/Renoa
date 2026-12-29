@@ -316,7 +316,7 @@ impl McpCatalogStore {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum McpConnectionAuthKind {
+pub(crate) enum McpConnectionAuthKind {
     None,
     GhCli,
     SecretServiceBearer,
@@ -326,7 +326,7 @@ enum McpConnectionAuthKind {
 }
 
 impl McpConnectionAuthKind {
-    fn from_stored(value: &str) -> Result<Self, McpHostError> {
+    pub(crate) fn from_stored(value: &str) -> Result<Self, McpHostError> {
         match value {
             "none" => Ok(Self::None),
             "gh_cli" => Ok(Self::GhCli),

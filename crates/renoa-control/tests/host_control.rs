@@ -1250,10 +1250,11 @@ async fn a_phones_share_link_opens_the_file_once_sandboxed() {
         "inline; filename*=UTF-8''my%20page.html"
     );
     // Scripts only, in an opaque origin: no same-origin, top navigation,
-    // escaping popups, forms or dialogs.
+    // escaping popups, forms or dialogs. Only the coordinator's own origin
+    // frames it.
     assert_eq!(
         header("content-security-policy"),
-        "sandbox allow-scripts; frame-ancestors 'none'"
+        "sandbox allow-scripts; frame-ancestors 'self'"
     );
     assert_eq!(header("cache-control"), "private, no-store, no-transform");
     assert_eq!(header("x-content-type-options"), "nosniff");

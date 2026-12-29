@@ -1,10 +1,9 @@
 use std::path::Path;
 
-use renoa_agent::ToolUpdates;
 use renoa_kernel::AgentId;
 use tokio_util::sync::CancellationToken;
 
-use super::{PluginRequest, PluginSource, inventory::PluginInventoryPage};
+use super::{PluginRequest, PluginSource, SetupLinkSink, inventory::PluginInventoryPage};
 use crate::mcp::McpCatalogSnapshot;
 use crate::plugins::{
     InstalledPlugin, PluginAddOutcome, PluginConnectionRequest, PluginCredential, PluginError,
@@ -16,7 +15,7 @@ use crate::plugins::{
 /// Reuse `operation_id` when resuming the same interrupted authorization operation.
 pub struct PluginInvocation<'a> {
     pub operation_id: &'a str,
-    pub updates: Option<&'a ToolUpdates>,
+    pub(crate) sink: Option<&'a SetupLinkSink>,
     pub cancellation: CancellationToken,
 }
 
@@ -149,7 +148,7 @@ impl PluginManager {
                             agent_id,
                             workspace,
                             operation_id: invocation.operation_id,
-                            updates: invocation.updates,
+                            sink: invocation.sink,
                         },
                         source,
                         expected_digest,
@@ -237,7 +236,7 @@ impl PluginManager {
                             .replace_credentials(
                                 &auth,
                                 invocation.operation_id,
-                                invocation.updates,
+                                invocation.sink,
                                 invocation.cancellation.clone(),
                             )
                             .await?;
@@ -246,7 +245,7 @@ impl PluginManager {
                             .ensure_credentials(
                                 &auth,
                                 invocation.operation_id,
-                                invocation.updates,
+                                invocation.sink,
                                 invocation.cancellation.clone(),
                             )
                             .await?;
@@ -322,7 +321,7 @@ impl PluginManager {
                             restart,
                             requested_scope: required_scope.as_deref(),
                             operation_id: invocation.operation_id,
-                            updates: invocation.updates,
+                            sink: invocation.sink,
                         },
                         invocation.cancellation,
                     )
@@ -347,7 +346,7 @@ impl PluginManager {
                             operation_id: invocation.operation_id,
                             restart,
                             requested_scope: required_scope.as_deref(),
-                            updates: invocation.updates,
+                            sink: invocation.sink,
                         },
                         invocation.cancellation,
                     )

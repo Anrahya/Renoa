@@ -44,6 +44,23 @@ async fn agent(host: &LocalHost) -> AgentId {
     .id
 }
 
+fn seed_plugin_connection(db: &rusqlite::Connection) {
+    db.execute_batch(
+        "INSERT INTO installed_plugins(plugin_digest,name)
+         VALUES('cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc','fixture-plugin');
+         INSERT INTO mcp_integrations(integration_id,kind,endpoint,request_headers_json)
+         VALUES('plugin.cccccccccccccccccccccccc.b3eacd33433b31b525235103',
+                'direct_streamable_http','https://plugin.example/mcp','{}');
+         INSERT INTO plugin_mcp_servers(plugin_digest,server_id,integration_id,transport,endpoint,request_headers_json)
+         VALUES('cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc','server',
+                'plugin.cccccccccccccccccccccccc.b3eacd33433b31b525235103',
+                'streamable_http','https://plugin.example/mcp','{}');
+         INSERT INTO mcp_connections(connection_id,integration_id,auth_kind)
+         VALUES('z-plugin-api','plugin.cccccccccccccccccccccccc.b3eacd33433b31b525235103','none');",
+    )
+    .expect("record plugin connection");
+}
+
 fn session(root: &Path, agent_id: AgentId) -> (Uuid, Kernel) {
     let id = Uuid::new_v4();
     create_session_storage(
@@ -127,7 +144,9 @@ async fn projects_shared_inventory_and_automation_mutations_without_copying_secr
         VALUES('x','direct_streamable_http','https://example.com/mcp','{\"Authorization\":\"SECRET HEADER\"}');
         INSERT INTO mcp_connections(connection_id,integration_id,auth_kind) VALUES('x-api','x','none');
         INSERT INTO mcp_catalogs(connection_id,endpoint,request_headers_json,protocol_version,adapter_revision,catalog_digest)
-        VALUES('x-api','https://example.com/mcp','{}','2025-03-26','fixture',printf('%064d',0));").expect("record connection without network");
+        VALUES('x-api','https://example.com/mcp','{}','2025-03-26','fixture',printf('%064d',0));
+        ").expect("record connection without network");
+    seed_plugin_connection(&db);
     let bot = host
         .create_agent(
             AgentCreator::Agent { agent_id: creator },
@@ -176,6 +195,15 @@ async fn projects_shared_inventory_and_automation_mutations_without_copying_secr
         vec![bot.id.to_string()]
     );
     assert!(snapshot.connections[0].catalog_available);
+    assert_eq!(snapshot.connections[0].auth, ConnectionAuthKind::None);
+    assert_eq!(snapshot.connections[0].name, None);
+    assert_eq!(snapshot.connections.len(), 2);
+    assert_eq!(
+        snapshot.connections[1].name.as_deref(),
+        Some("fixture-plugin"),
+        "a connection served by a plugin carries that plugin's name"
+    );
+    assert_eq!(snapshot.connections[1].auth, ConnectionAuthKind::None);
     let encoded = serde_json::to_string(&snapshot).expect("json");
     for secret in [
         "SECRET HEADER",

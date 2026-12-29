@@ -78,15 +78,16 @@ pub use host::appearance::{
 pub use host::catalog::HostCatalogError;
 pub use host::definition::{
     AgentApp, AgentAutomation, AgentCreateRequest, AgentDefinitionPage, AgentToolsUpdate,
-    HostMainAgentControl, MAX_AGENT_PAGE, MainAgent, MainAgentChange, MainAgentError, PresetMove,
-    RenameAgent, ResolvedAgentDefinition, derived_agent_id,
+    AppAuthorization, AppAuthorizationStatus, HostMainAgentControl, MAX_AGENT_PAGE, MainAgent,
+    MainAgentChange, MainAgentError, PresetMove, RenameAgent, ResolvedAgentDefinition,
+    derived_agent_id,
 };
 pub use host::history::AgentSessionHistory;
 pub use host::observation::{
-    HostObservation, HostObserver, ObservedAgent, ObservedAutomation, ObservedConnection,
-    ObservedMemoryPasses, ObservedOperation, ObservedOperationState, ObservedPlugin,
-    ObservedRegistryFailure, ObservedRun, ObservedScheduler, ObservedSession, ObservedSessionState,
-    ObservedSharedRegistry, ObservedSkill,
+    ConnectionAuthKind, HostObservation, HostObserver, ObservedAgent, ObservedAutomation,
+    ObservedConnection, ObservedMemoryPasses, ObservedOperation, ObservedOperationState,
+    ObservedPlugin, ObservedRegistryFailure, ObservedRun, ObservedScheduler, ObservedSession,
+    ObservedSessionState, ObservedSharedRegistry, ObservedSkill,
 };
 pub use host::{
     AgentPeers, HostResetReport, LocalHost, LocalHostAdapters, LocalHostError,

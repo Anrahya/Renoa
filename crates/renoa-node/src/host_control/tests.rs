@@ -18,6 +18,7 @@ fn name(operation: &Operation) -> &'static str {
         Operation::HeartbeatSet(_) => "heartbeat_set",
         Operation::AppsList(_) => "apps_list",
         Operation::AppSet(..) => "app_set",
+        Operation::AppAuthorize(..) => "app_authorize",
         Operation::ProfileRead => "profile_read",
         Operation::ProfileReplace => "profile_replace",
         Operation::MemoryRead => "memory_read",
@@ -85,6 +86,11 @@ fn routes() -> Vec<(HostMethod, String, &'static str)> {
             Post,
             format!("/v1/host/agents/{id}/apps/agentmail/enabled"),
             "app_set",
+        ),
+        (
+            Post,
+            format!("/v1/host/agents/{id}/apps/agentmail/authorize"),
+            "app_authorize",
         ),
         (Get, "/v1/host/profile".to_owned(), "profile_read"),
         (Put, "/v1/host/profile".to_owned(), "profile_replace"),
@@ -195,6 +201,7 @@ fn every_operation_has_a_route_and_every_route_one_operation() {
         "heartbeat_set",
         "apps_list",
         "app_set",
+        "app_authorize",
         "profile_read",
         "profile_replace",
         "memory_read",
@@ -248,6 +255,10 @@ fn a_known_path_with_another_method_is_refused_and_an_unknown_path_is_not_found(
     assert_eq!(status(Post, "/v1/host/uploads/a/parts/0"), 405);
     assert_eq!(status(Put, "/v1/host/shares/a"), 405);
     assert_eq!(status(Post, "/v1/host/shares/a/parts/0"), 405);
+    assert_eq!(
+        status(Get, "/v1/host/agents/a/apps/agentmail/authorize"),
+        405
+    );
     assert_eq!(status(Post, "/v1/host/sites"), 405);
     assert_eq!(status(Get, "/v1/host/sites/demo/unpublish"), 405);
     assert_eq!(status(Post, "/v1/host/apps"), 405);

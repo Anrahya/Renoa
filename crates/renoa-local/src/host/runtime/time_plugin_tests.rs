@@ -225,7 +225,7 @@ async fn each_message_keeps_the_time_it_was_admitted_with_in_the_agent_zone() {
             },
             PluginInvocation {
                 operation_id: "list",
-                updates: None,
+                sink: None,
                 cancellation: CancellationToken::new(),
             },
         )

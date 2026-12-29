@@ -5,7 +5,7 @@
 //! one to a person reads it through [`SetupLink::from_update`], and keeps only
 //! its own wording and any rule of its own.
 
-use renoa_agent::{ContentBlock, ToolOutput};
+use renoa_agent::{ContentBlock, ToolOutput, ToolUpdates};
 use url::Url;
 
 use super::{PluginCredentialKind, PluginProgress};
@@ -209,6 +209,63 @@ fn valid_secret_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+/// A slot an owner-facing caller reads a setup link back from, written once by
+/// the authorization flow and read once it returns. The mutex is held only for
+/// that short synchronous write, and poisoned state is recovered.
+#[derive(Clone, Default)]
+pub(crate) struct SetupLinkCapture(std::sync::Arc<std::sync::Mutex<Option<SetupLink>>>);
+
+impl SetupLinkCapture {
+    fn store(&self, link: SetupLink) {
+        let mut slot = match self.0.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = Some(link);
+    }
+
+    /// Reads the link the flow captured, if it showed one.
+    pub(crate) fn take(&self) -> Option<SetupLink> {
+        let mut slot = match self.0.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.take()
+    }
+}
+
+/// Where a plugin setup link is delivered: into a turn's progress channel
+/// (the agent-facing tool path), or into a captured slot that an owner-facing
+/// caller reads back itself. Each flow writes through the same validation
+/// every surface applies; the outer `None` means no one is shown a link.
+#[derive(Clone)]
+pub(crate) enum SetupLinkSink {
+    Turn(ToolUpdates),
+    Capture(SetupLinkCapture),
+}
+
+impl SetupLinkSink {
+    /// A capture slot and the sink that writes into it.
+    pub(crate) fn capture() -> (SetupLinkCapture, Self) {
+        let slot = SetupLinkCapture::default();
+        (slot.clone(), Self::Capture(slot))
+    }
+
+    /// Delivers `output` to a turn, or captures the setup link it carries.
+    pub(crate) async fn deliver(&self, output: ToolOutput) {
+        match self {
+            Self::Turn(updates) => updates.emit(output).await,
+            Self::Capture(slot) => {
+                if let Some(link) =
+                    SetupLink::from_update("plugin_manage", &output).and_then(Result::ok)
+                {
+                    slot.store(link);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

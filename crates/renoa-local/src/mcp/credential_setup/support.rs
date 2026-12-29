@@ -1,8 +1,10 @@
-use crate::{PluginCredentialKind, PluginCredentialRequired, PluginProgress};
-use renoa_agent::{ContentBlock, ToolOutput, ToolUpdates};
+use crate::{
+    PluginCredentialKind, PluginCredentialRequired, PluginProgress, plugins::api::SetupLinkSink,
+};
+use renoa_agent::{ContentBlock, ToolOutput};
 
 pub(super) async fn emit_required(
-    updates: &ToolUpdates,
+    sink: &SetupLinkSink,
     credential_id: &str,
     credential_kind: PluginCredentialKind,
     setup_url: &str,
@@ -16,13 +18,12 @@ pub(super) async fn emit_required(
         message: "Open the secure setup link. The credential is encrypted in the browser and saved only by the requesting Host.".to_owned(),
     });
     if let Ok(encoded) = serde_json::to_string(&update) {
-        updates
-            .emit(ToolOutput {
-                content: vec![ContentBlock::text(encoded)],
-                details: None,
-                is_error: false,
-                closing: None,
-            })
-            .await;
+        sink.deliver(ToolOutput {
+            content: vec![ContentBlock::text(encoded)],
+            details: None,
+            is_error: false,
+            closing: None,
+        })
+        .await;
     }
 }

@@ -30,7 +30,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub use apps::AgentApp;
+pub use apps::{AgentApp, AppAuthorization, AppAuthorizationStatus};
 pub(crate) use main_agent::current as main_agent;
 pub use main_agent::{HostMainAgentControl, MainAgent, MainAgentChange, MainAgentError};
 pub(crate) use manage::binding as agent_manage_binding;

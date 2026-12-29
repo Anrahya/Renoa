@@ -9,6 +9,7 @@ use super::{
 };
 use crate::mcp::{
     McpAdapterError, McpConnectionAuth, McpHostError, McpOAuthAuthorizationRequest, McpOAuthError,
+    McpOAuthRegistration,
 };
 
 #[path = "tests/registration.rs"]
@@ -342,6 +343,114 @@ async fn begin_recovery_rejects_secret_state_for_a_different_callback() {
     );
 }
 
+async fn assert_no_saved_flow(fixture: &Fixture, reason: &str) {
+    assert!(
+        fixture
+            .resolver
+            .oauth
+            .flows
+            .load(CONNECTION)
+            .await
+            .expect("load flow")
+            .is_none(),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn missing_adapter_or_oauth_client_fails_before_a_flow_row_is_written() {
+    let fixture = Fixture::new();
+    let working_adapter = fixture.resolver.oauth.adapter.clone();
+    let mut fixture = fixture;
+    fixture.resolver.oauth.adapter = None;
+    let Err(error) = fixture
+        .resolver
+        .authorize(
+            authorization_request(&fixture.auth, "session/no-adapter", false),
+            CancellationToken::new(),
+        )
+        .await
+    else {
+        panic!("a missing adapter must fail before any flow row is written");
+    };
+    assert!(
+        matches!(error, McpHostError::Adapter(_)),
+        "unexpected error: {error}"
+    );
+    assert_no_saved_flow(&fixture, "no flow row survives a missing adapter").await;
+
+    fixture.resolver.oauth.adapter = working_adapter;
+    let missing_client = McpConnectionAuth::oauth(
+        CONNECTION,
+        ENDPOINT,
+        McpOAuthRegistration::pre_registered("oauth-client-missing").expect("registration"),
+    )
+    .expect("OAuth reference");
+    let Err(error) = fixture
+        .resolver
+        .authorize(
+            authorization_request(&missing_client, "session/no-client", false),
+            CancellationToken::new(),
+        )
+        .await
+    else {
+        panic!("a missing pre-registered client must fail before any flow row is written");
+    };
+    assert!(
+        error.to_string().contains("oauth-client-missing"),
+        "unexpected error: {error}"
+    );
+    assert_no_saved_flow(
+        &fixture,
+        "no flow row survives a failed registration lookup",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn adapter_state_mismatch_leaves_no_flow_row() {
+    let mut fixture = Fixture::new();
+    let wrong_state = fixture.directory.path().join("wrong-state-adapter.mjs");
+    std::fs::write(
+        &wrong_state,
+        r"
+let input = '';
+for await (const chunk of process.stdin) input += chunk;
+const request = JSON.parse(input);
+const authorization = 'https://accounts.example/authorize?state=wrong&redirect_uri=' + encodeURIComponent(request.redirect_uri);
+process.stdout.write(JSON.stringify({
+  wire_version: 10,
+  event: 'oauth_redirect',
+  authorization_url: authorization,
+  oauth_state: {
+    schema_version: 1,
+    mcp_endpoint: request.endpoint,
+    csrf_state: 'wrong',
+    redirect_uri: request.redirect_uri,
+    authorization_url: authorization
+  }
+}) + '\n');
+",
+    )
+    .expect("write wrong-state adapter");
+    fixture.resolver.oauth.adapter = Some(wrong_state);
+    let Err(error) = fixture
+        .resolver
+        .authorize(
+            authorization_request(&fixture.auth, "session/wrong-state", false),
+            CancellationToken::new(),
+        )
+        .await
+    else {
+        panic!("an adapter changing the callback state must be rejected");
+    };
+    assert!(
+        matches!(error, McpHostError::OAuth(McpOAuthError::Invalid(_))),
+        "unexpected error: {error}"
+    );
+    assert_no_saved_flow(&fixture, "no flow row survives a rejected adapter state").await;
+}
+
 async fn authorize(fixture: &mut Fixture) {
     fixture.enable_callback_browser();
     let authorization = fixture
@@ -385,7 +494,7 @@ fn authorization_request<'a>(
         operation_id,
         restart,
         requested_scope: None,
-        updates: None,
+        sink: None,
     }
 }
 

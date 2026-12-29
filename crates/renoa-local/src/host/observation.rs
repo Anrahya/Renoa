@@ -14,8 +14,8 @@ mod sessions;
 mod tests;
 
 pub use inventory::{
-    ObservedAgent, ObservedAutomation, ObservedConnection, ObservedPlugin, ObservedRegistryFailure,
-    ObservedRun, ObservedScheduler, ObservedSharedRegistry, ObservedSkill,
+    ConnectionAuthKind, ObservedAgent, ObservedAutomation, ObservedConnection, ObservedPlugin,
+    ObservedRegistryFailure, ObservedRun, ObservedScheduler, ObservedSharedRegistry, ObservedSkill,
 };
 pub use sessions::{
     ObservedOperation, ObservedOperationState, ObservedSession, ObservedSessionState,

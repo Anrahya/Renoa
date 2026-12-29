@@ -1,10 +1,10 @@
 use std::{path::Path, time::Duration};
 
-use renoa_agent::ToolUpdates;
 use renoa_credential_relay_protocol::{CredentialRelayKind, CredentialRelayStatus};
 use tokio_util::sync::CancellationToken;
 
 use super::{McpConnectionAuth, McpCredentialError, McpHostError, oauth::PrivateSecretStore};
+use crate::plugins::api::SetupLinkSink;
 
 mod client;
 mod crypto;
@@ -48,13 +48,13 @@ impl CredentialSetupCoordinator {
         &self,
         reference: &McpConnectionAuth,
         operation_id: &str,
-        updates: Option<&ToolUpdates>,
+        sink: Option<&SetupLinkSink>,
         cancellation: CancellationToken,
     ) -> Result<(), McpHostError> {
         self.run_setup(
             reference,
             operation_id,
-            updates,
+            sink,
             cancellation,
             SetupMode::Ensure,
         )
@@ -68,13 +68,13 @@ impl CredentialSetupCoordinator {
         &self,
         reference: &McpConnectionAuth,
         operation_id: &str,
-        updates: Option<&ToolUpdates>,
+        sink: Option<&SetupLinkSink>,
         cancellation: CancellationToken,
     ) -> Result<(), McpHostError> {
         self.run_setup(
             reference,
             operation_id,
-            updates,
+            sink,
             cancellation,
             SetupMode::Replace,
         )
@@ -85,7 +85,7 @@ impl CredentialSetupCoordinator {
         &self,
         reference: &McpConnectionAuth,
         operation_id: &str,
-        updates: Option<&ToolUpdates>,
+        sink: Option<&SetupLinkSink>,
         cancellation: CancellationToken,
         mode: SetupMode,
     ) -> Result<(), McpHostError> {
@@ -103,7 +103,7 @@ impl CredentialSetupCoordinator {
         // With no one to show a link to, only a setup this operation already
         // showed is waited for. A replacement cannot silently succeed without
         // either showing a link or resuming an active replacement state.
-        if updates.is_none() && saved_state.is_none() {
+        if sink.is_none() && saved_state.is_none() {
             if mode == SetupMode::Replace {
                 return Err(McpHostError::Invalid(
                     "token rotation requires an interactive credential setup session".to_owned(),
@@ -129,10 +129,10 @@ impl CredentialSetupCoordinator {
             return self.finish_existing(&state_id, &state, cancellation).await;
         }
 
-        if let Some(updates) = updates {
+        if let Some(sink) = sink {
             let setup_url = self.client.setup_url(&state)?;
             support::emit_required(
-                updates,
+                sink,
                 credential_id,
                 kind,
                 setup_url.as_str(),

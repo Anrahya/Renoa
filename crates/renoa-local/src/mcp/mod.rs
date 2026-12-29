@@ -45,7 +45,9 @@ pub use stdio::McpStdioConfig;
 pub(crate) use stdio::is_stdio_endpoint;
 pub(crate) use stdio::{valid_package_stdio_cwd, validate_connection_binding};
 pub use store::McpConnectionStatus;
-pub(crate) use store::{McpCatalogStore, McpConnectionCandidate};
+pub(crate) use store::{
+    McpCatalogStore, McpConnectionAuthKind, McpConnectionCandidate, McpConnectionConfig,
+};
 pub(crate) use tool::{adapter_tool_error, agent_registry_bindings, read_only_execute_tool};
 
 pub(super) const WIRE_VERSION: u32 = 10;

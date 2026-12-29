@@ -56,7 +56,7 @@ pub(crate) async fn serve(
     let device_id = config.credentials.device_id.to_string();
     let home = config.host.home().path().display().to_string();
     let drain = CancellationToken::new();
-    let node = RenoaNode::open(config.endpoint, config.credentials, config.host)?
+    let node = RenoaNode::open(config.endpoint.clone(), config.credentials, config.host)?
         .with_automations(config.automation_credentials)?
         .with_drain(drain.clone());
     let shutdown = CancellationToken::new();
@@ -73,8 +73,12 @@ pub(crate) async fn serve(
     );
     if let Some(listener) = gateway {
         let stop = shutdown.clone();
+        let coordinator_endpoint = config.endpoint;
         tokio::spawn(async move {
-            if let Err(error) = renoa_node::serve_site_gateway(listener, sites, apps, stop).await {
+            if let Err(error) =
+                renoa_node::serve_site_gateway(listener, sites, apps, &coordinator_endpoint, stop)
+                    .await
+            {
                 log::event(
                     "error",
                     "site_gateway_stopped",

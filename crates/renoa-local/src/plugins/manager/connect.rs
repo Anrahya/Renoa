@@ -3,7 +3,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use renoa_agent::ToolUpdates;
 use tokio_util::sync::CancellationToken;
 
 use super::{PluginManager, credential::credential_auth, identity::integration_id};
@@ -15,6 +14,7 @@ use crate::{
         McpHostError, McpOAuthAuthorizationRequest, McpOAuthError, McpRequestHeaders,
         McpStdioConfig, discover_cancellable,
     },
+    plugins::api::SetupLinkSink,
     plugins::{PluginCredential, PluginError},
 };
 
@@ -28,7 +28,7 @@ pub(crate) struct ProfileConnectionRequest<'a> {
     pub(crate) restart: bool,
     pub(crate) requested_scope: Option<&'a str>,
     pub(crate) operation_id: &'a str,
-    pub(crate) updates: Option<&'a ToolUpdates>,
+    pub(crate) sink: Option<&'a SetupLinkSink>,
 }
 
 pub(crate) struct ProfileAuthorizationRequest<'a> {
@@ -37,7 +37,7 @@ pub(crate) struct ProfileAuthorizationRequest<'a> {
     pub(crate) operation_id: &'a str,
     pub(crate) restart: bool,
     pub(crate) requested_scope: Option<&'a str>,
-    pub(crate) updates: Option<&'a ToolUpdates>,
+    pub(crate) sink: Option<&'a SetupLinkSink>,
 }
 
 impl PluginManager {
@@ -62,7 +62,7 @@ impl PluginManager {
                 restart: false,
                 requested_scope: None,
                 operation_id: &operation_id,
-                updates: None,
+                sink: None,
             },
             cancellation,
         )
@@ -88,7 +88,7 @@ impl PluginManager {
             .ensure_credentials(
                 candidate.auth(),
                 request.operation_id,
-                request.updates,
+                request.sink,
                 cancellation.clone(),
             )
             .await?;
@@ -101,7 +101,7 @@ impl PluginManager {
             operation_id: request.operation_id,
             restart: request.restart,
             requested_scope: request.requested_scope,
-            updates: request.updates,
+            sink: request.sink,
         };
         let authorization = if request.restart || request.requested_scope.is_some() {
             Some(self.sign_in(oauth_request(), cancellation.clone()).await?)
@@ -292,7 +292,7 @@ impl PluginManager {
         request: McpOAuthAuthorizationRequest<'_>,
         cancellation: CancellationToken,
     ) -> Result<McpCredentialHeader, McpHostError> {
-        if request.updates.is_none()
+        if request.sink.is_none()
             && !self
                 .authorizations
                 .shown_by(request.connection_id, request.operation_id)
@@ -326,7 +326,7 @@ impl PluginManager {
             .ensure_credentials(
                 &connection.auth,
                 request.operation_id,
-                request.updates,
+                request.sink,
                 cancellation.clone(),
             )
             .await?;
@@ -340,7 +340,7 @@ impl PluginManager {
                     operation_id: request.operation_id,
                     restart: request.restart,
                     requested_scope: request.requested_scope,
-                    updates: request.updates,
+                    sink: request.sink,
                 },
                 cancellation.clone(),
             )

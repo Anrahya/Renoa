@@ -287,7 +287,7 @@ fn request<'a>(
         operation_id: operation,
         restart: false,
         requested_scope: None,
-        updates: None,
+        sink: None,
     }
 }
 

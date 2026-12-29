@@ -16,6 +16,7 @@ pub use inventory::{PluginInventoryItem, PluginInventoryPage};
 pub use progress::{
     PluginAuthorizationRequired, PluginCredentialKind, PluginCredentialRequired, PluginProgress,
 };
+pub(crate) use setup_link::SetupLinkSink;
 pub use setup_link::{InvalidSetupLink, SetupLink, SetupLinkKind};
 
 pub use super::host::state::HostPluginActivation;

@@ -261,7 +261,7 @@ async fn stdio_plugin_package_discovers_and_executes_end_to_end() {
             },
             super::api::PluginInvocation {
                 operation_id: "stdio-bad-cred",
-                updates: None,
+                sink: None,
                 cancellation: CancellationToken::new(),
             },
         )
@@ -289,7 +289,7 @@ async fn stdio_plugin_package_discovers_and_executes_end_to_end() {
             },
             super::api::PluginInvocation {
                 operation_id: "stdio-pkg-add",
-                updates: None,
+                sink: None,
                 cancellation: CancellationToken::new(),
             },
         )
@@ -380,7 +380,7 @@ async fn stdio_plugin_data_dir_is_created_only_on_valid_connect_and_never_on_rej
             },
             super::api::PluginInvocation {
                 operation_id: "stdio-data-add-only",
-                updates: None,
+                sink: None,
                 cancellation: CancellationToken::new(),
             },
         )
@@ -407,7 +407,7 @@ async fn stdio_plugin_data_dir_is_created_only_on_valid_connect_and_never_on_rej
                     restart,
                     requested_scope: scope,
                     operation_id: op,
-                    updates: None,
+                    sink: None,
                 },
                 CancellationToken::new(),
             )
@@ -477,7 +477,7 @@ async fn direct_stdio_mcp_source_adds_and_connects_end_to_end() {
             },
             super::api::PluginInvocation {
                 operation_id: "stdio-direct-add",
-                updates: None,
+                sink: None,
                 cancellation: CancellationToken::new(),
             },
         )
@@ -919,7 +919,7 @@ impl GateFixture {
                 request,
                 super::api::PluginInvocation {
                     operation_id: operation,
-                    updates: None,
+                    sink: None,
                     cancellation: CancellationToken::new(),
                 },
             )
@@ -1108,7 +1108,7 @@ async fn a_stdio_connect_that_fails_removes_the_data_directory_it_made() {
             },
             super::api::PluginInvocation {
                 operation_id: "failing-install",
-                updates: None,
+                sink: None,
                 cancellation: CancellationToken::new(),
             },
         )
@@ -1174,7 +1174,7 @@ async fn plugin_data_survives_replace_plugin() {
                 request,
                 super::api::PluginInvocation {
                     operation_id,
-                    updates: None,
+                    sink: None,
                     cancellation: CancellationToken::new(),
                 },
             )

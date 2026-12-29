@@ -67,6 +67,38 @@ pub struct ObservedScheduler {
     pub heartbeat_ms: i64,
 }
 
+/// How one Host connection is authorized, as the owner's panel reads it from
+/// the stored MCP configuration. A `credentials` value covers stored CLI and
+/// secret-service credentials; `unknown` is an honest label for a stored value
+/// this Host does not recognize, never a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAuthKind {
+    None,
+    #[serde(rename = "oauth")]
+    OAuth,
+    Credentials,
+    Unknown,
+}
+
+/// Groups the stored MCP authorization kind for the owner without revealing
+/// which credential store or secret a connection uses. `McpConnectionAuthKind`
+/// owns the stored vocabulary; every one of its variants is named here so a
+/// future variant cannot silently drift.
+fn auth_kind(value: &str) -> ConnectionAuthKind {
+    use crate::mcp::McpConnectionAuthKind;
+    match McpConnectionAuthKind::from_stored(value) {
+        Ok(McpConnectionAuthKind::None) => ConnectionAuthKind::None,
+        Ok(McpConnectionAuthKind::OAuth) => ConnectionAuthKind::OAuth,
+        Ok(
+            McpConnectionAuthKind::GhCli
+            | McpConnectionAuthKind::SecretServiceBearer
+            | McpConnectionAuthKind::SecretServiceHeader,
+        ) => ConnectionAuthKind::Credentials,
+        Err(_) => ConnectionAuthKind::Unknown,
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ObservedConnection {
     pub id: String,
@@ -74,6 +106,11 @@ pub struct ObservedConnection {
     pub catalog_available: bool,
     pub tool_count: u64,
     pub selected_by_agents: Vec<String>,
+    /// The installed plugin that serves this connection, if one is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How the connection is authorized, from its stored MCP configuration.
+    pub auth: ConnectionAuthKind,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,9 +260,21 @@ pub(super) fn scheduler(db: &Connection) -> Result<Option<ObservedScheduler>, Ho
 
 pub(super) fn connections(db: &Connection) -> Result<Vec<ObservedConnection>, HostCatalogError> {
     // Never select endpoint URLs, headers, OAuth state or credential references.
-    let mut q = db.prepare("SELECT c.connection_id, EXISTS(SELECT 1 FROM mcp_catalogs m WHERE m.connection_id=c.connection_id),
-        (SELECT count(*) FROM mcp_tools t WHERE t.connection_id=c.connection_id)
-        FROM mcp_connections c ORDER BY c.connection_id")?;
+    // At most one plugin serves an integration: `plugin_mcp_servers` keeps
+    // `integration_id` unique, so a connection names at most one plugin.
+    let mut q = db.prepare(
+        "SELECT c.connection_id,
+                EXISTS(SELECT 1 FROM mcp_catalogs m WHERE m.connection_id=c.connection_id),
+                (SELECT count(*) FROM mcp_tools t WHERE t.connection_id=c.connection_id),
+                c.auth_kind,
+                plugin.name
+         FROM mcp_connections c
+         LEFT JOIN plugin_mcp_servers AS server
+           ON server.integration_id = c.integration_id
+         LEFT JOIN installed_plugins AS plugin
+           ON plugin.plugin_digest = server.plugin_digest
+         ORDER BY c.connection_id",
+    )?;
     let mut agents = db.prepare(
         "SELECT agent_id FROM host_agent_mcp_connections WHERE connection_id=?1 ORDER BY agent_id",
     )?;
@@ -241,6 +290,8 @@ pub(super) fn connections(db: &Connection) -> Result<Vec<ObservedConnection>, Ho
             catalog_available: row.get(1)?,
             tool_count: count(row, 2)?,
             selected_by_agents,
+            name: row.get(4)?,
+            auth: auth_kind(&row.get::<_, String>(3)?),
         });
     }
     Ok(items)
@@ -320,4 +371,46 @@ pub(super) fn shared_registry(
         applied_revision,
         failure,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConnectionAuthKind, auth_kind};
+
+    #[test]
+    fn stored_auth_kind_groups_for_the_owner_without_guessing() {
+        assert_eq!(auth_kind("none"), ConnectionAuthKind::None);
+        assert_eq!(auth_kind("oauth"), ConnectionAuthKind::OAuth);
+        for stored in ["gh_cli", "secret_service_bearer", "secret_service_header"] {
+            assert_eq!(
+                auth_kind(stored),
+                ConnectionAuthKind::Credentials,
+                "{stored}"
+            );
+        }
+        assert_eq!(
+            auth_kind("something_unrecognized"),
+            ConnectionAuthKind::Unknown
+        );
+    }
+
+    #[test]
+    fn auth_kind_serializes_in_snake_case() {
+        assert_eq!(
+            serde_json::to_value(ConnectionAuthKind::None).expect("json"),
+            "none"
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionAuthKind::OAuth).expect("json"),
+            "oauth"
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionAuthKind::Credentials).expect("json"),
+            "credentials"
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectionAuthKind::Unknown).expect("json"),
+            "unknown"
+        );
+    }
 }
