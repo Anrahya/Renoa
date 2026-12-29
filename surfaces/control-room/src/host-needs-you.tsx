@@ -58,11 +58,12 @@ export function AskCard({ item, busy, onAnswer, onDismiss }: {
   </article>;
 }
 
-export function NoticeCard({ item, busy, onDismiss, onRetry }: {
+export function NoticeCard({ item, busy, onDismiss, onRetry, openHref }: {
   readonly item: FeedItem;
   readonly busy: boolean;
   readonly onDismiss: (item: FeedItem) => Promise<unknown>;
   readonly onRetry?: ((item: FeedItem) => Promise<unknown>) | undefined;
+  readonly openHref?: string | undefined;
 }) {
   const [localError, setLocalError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
@@ -83,6 +84,7 @@ export function NoticeCard({ item, busy, onDismiss, onRetry }: {
       <button type="button" className="needs-dismiss" aria-label={`Dismiss: ${item.title}`} disabled={busy} onClick={() => void run(() => onDismiss(item))}><X size={16} aria-hidden="true" /></button>
     </header>
     {item.body !== "" && <p className="needs-card-body">{item.body}</p>}
+    {openHref && <a className="desk-link w-fit" href={openHref}>Open agent<ArrowRight size={14} aria-hidden="true" /></a>}
     {item.kind === "problem" && item.action === "retry" && onRetry && <Button size="sm" variant="outline" className="w-fit" disabled={busy || retrying} onClick={() => {
       setRetrying(true);
       void run(() => onRetry(item)).finally(() => setRetrying(false));

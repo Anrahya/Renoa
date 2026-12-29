@@ -200,6 +200,15 @@ interface AgentRepository {
     /** Stops the running app named [name] and returns the Host's updated record. */
     suspend fun stopLiveApp(name: String): HostLiveApp
 
+    /** Metadata for every configured network secret on the Host. Secret values are never returned. */
+    suspend fun networkSecrets(): List<NetworkSecret>
+
+    /** Creates one network secret, idempotent under [CreateNetworkSecret.operationId]. */
+    suspend fun createNetworkSecret(request: CreateNetworkSecret): NetworkSecret
+
+    /** Removes one network secret by id; true when one existed. */
+    suspend fun deleteNetworkSecret(id: String): Boolean
+
     /** What the agents do on a schedule, as Renoa last told it. */
     val routines: StateFlow<List<Routine>>
 

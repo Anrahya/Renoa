@@ -33,6 +33,8 @@ class VocabularyTest {
         "DictationSession.kt" to "wss://",
         "DictationSession.kt" to "ws://127.0.0.1:",
         "DictationSession.kt" to "Bearer \${token.accessToken}",
+        // Network secret wire tag for standard auth; never shown to the owner.
+        "HostSecrets.kt" to "bearer",
         // Owner slash-command syntax sent to the node; never shown to the owner.
         "AgentModel.kt" to "/model \$id",
         "AgentModel.kt" to "/model \$id \$level",

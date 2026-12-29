@@ -2,7 +2,7 @@ import { PreviewConnectionProvider } from "./agent-work-preview/connection-state
 import { PreviewWorkProvider } from "./agent-work-preview/work-state";
 import { workDesignPreview } from "./agent-work-preview/mode";
 import { PreviewConfigurationProvider } from "./agent-work-preview/configuration-state";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useHostArtifacts } from "./use-host-artifacts";
 import { ArrowClockwise, SignOut } from "@phosphor-icons/react";
 import { useHost } from "./use-host";
@@ -41,7 +41,13 @@ export function HostPanelView({ host, preview = false, previewLabel = "Example d
   const [automationError, setAutomationError] = useState<string | null>(null);
   const [automationRunning, setAutomationRunning] = useState<string | null>(null);
   const [focusArtifactId, setFocusArtifactId] = useState<string | null>(null);
+  const [secretCreateSignal, setSecretCreateSignal] = useState(0);
   const hostArtifacts = useHostArtifacts(host.status === "connected" && !preview);
+  const consumeSecretCreateSignal = useCallback(() => setSecretCreateSignal(0), []);
+  function openAddNetworkSecret(): void {
+    setSecretCreateSignal((value) => value + 1);
+    if (window.location.hash.replace(/^#/, "") !== "library/secrets") window.location.hash = "library/secrets";
+  }
   function previewHostArtifact(id: string): void {
     setFocusArtifactId(id);
     if (typeof window !== "undefined" && window.location.hash.replace(/^#/, "").split("/")[0] !== "work") {
@@ -104,9 +110,9 @@ export function HostPanelView({ host, preview = false, previewLabel = "Example d
         : <WorkView host={host.snapshot} controls={controls} artifacts={hostArtifacts}
             focusArtifactId={focusArtifactId} onFocusHandled={() => setFocusArtifactId(null)} />)}
       {route.view === "agents" && <AgentsView host={host.snapshot} route={route} controls={controls} />}
-      {route.view === "library" && (designPreview && ConnectionsPreview ? <ConnectionsPreview host={host.snapshot} tab={route.tab ?? "plugins"} /> : <ConnectionsView host={host.snapshot} tab={route.tab ?? "plugins"} />)}
+      {route.view === "library" && (designPreview && ConnectionsPreview ? <ConnectionsPreview host={host.snapshot} tab={route.tab ?? "plugins"} /> : <ConnectionsView host={host.snapshot} tab={route.tab ?? "plugins"} controls={controls} openCreateSignal={secretCreateSignal} onCreateSignalConsumed={consumeSecretCreateSignal} />)}
     </>;
-    return <PreviewConfigurationProvider key={host.snapshot.host_id}><PreviewWorkProvider><PreviewConnectionProvider><HostShell {...{ route, preview, designPreview }} snapshot={host.snapshot} status={host.status} receivedAt={host.receivedAt} refresh={host.refresh} logout={() => void logout()} onRunAutomation={preview ? undefined : (automationId) => void runAutomation(automationId)} hostArtifacts={hostArtifacts} onPreviewArtifact={preview ? undefined : previewHostArtifact}>
+    return <PreviewConfigurationProvider key={host.snapshot.host_id}><PreviewWorkProvider><PreviewConnectionProvider><HostShell {...{ route, preview, designPreview }} snapshot={host.snapshot} status={host.status} receivedAt={host.receivedAt} refresh={host.refresh} logout={() => void logout()} onRunAutomation={preview ? undefined : (automationId) => void runAutomation(automationId)} hostArtifacts={hostArtifacts} onPreviewArtifact={preview ? undefined : previewHostArtifact} onAddNetworkSecret={preview || host.status !== "connected" ? undefined : openAddNetworkSecret}>
       {preview && <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-4 py-2 text-xs text-muted-foreground md:px-6">
         <span>{designPreview ? "Example data · 17 Sep, 11:30 · Changes stay in this tab" : <>{previewLabel}{host.receivedAt && !demo && ` · ${timestamp(host.receivedAt)}`}</>}</span>
         <Button asChild size="xs" variant="ghost"><a href={liveHostHref(import.meta.env.DEV)}>Open live Host</a></Button>

@@ -24,9 +24,12 @@ data class Talk(
     val problem: Note?,
     val partner: AgentSummary? = null,
 ) {
-    /** The owner is the one who has to act: a question, or an agent that cannot go on. */
-    val needsOwner: Boolean get() = ask != null || agent.state.needsOwner
+    /** The owner is the one who has to act: a question, an urgent handoff note, or an agent that cannot go on. */
+    val needsOwner: Boolean get() = ask != null || note?.urgent == true || agent.state.needsOwner
 }
+
+/** Whether this row lifts off the hairline roster as a tactile attention card. */
+internal val Talk.attentionCard: Boolean get() = ask != null || note?.urgent == true
 
 /**
  * Home's list. [main] is the main agent, pinned on top with what needs the owner or the day's
@@ -53,7 +56,7 @@ private fun talk(agent: AgentSummary, feed: Feed, today: String?, partner: Agent
     val notes = mine.filter { it.kind != NoteKind.Problem }
     val problem = mine.firstOrNull { it.kind == NoteKind.Problem }
     val glance = agent.glance
-    val note = notes.firstOrNull()?.takeIf { glance.ask == null }
+    val note = (notes.firstOrNull { it.urgent } ?: notes.firstOrNull())?.takeIf { glance.ask == null }
     val line =
         glance.ask?.question
             ?: note?.words
@@ -61,7 +64,7 @@ private fun talk(agent: AgentSummary, feed: Feed, today: String?, partner: Agent
             ?: today
             ?: (if (agent.state == AgentState.Working) working(glance.doing, partner) else null)
             ?: glance.line
-    val at = listOfNotNull(glance.ask?.at, notes.firstOrNull()?.at).maxOrNull()
+    val at = listOfNotNull(glance.ask?.at, note?.at ?: notes.firstOrNull()?.at).maxOrNull()
     return Talk(agent, line, at, glance.ask, note, problem, partner)
 }
 

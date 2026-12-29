@@ -13,7 +13,8 @@ export function feedGroups(page: OwnerFeedPage | null) {
   return {
     asks: open.filter((item) => item.kind === "ask"),
     problems: open.filter((item) => item.kind === "problem"),
-    updates: open.filter((item) => item.kind === "update"),
+    urgentUpdates: open.filter((item) => item.kind === "update" && item.urgency === "now"),
+    updates: open.filter((item) => item.kind === "update" && item.urgency !== "now"),
     results: open.filter((item) => item.kind === "result" || item.kind === "ability"),
   };
 }

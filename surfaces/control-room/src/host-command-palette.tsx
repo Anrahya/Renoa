@@ -63,18 +63,23 @@ export function buildHostPaletteItems(options: {
   readonly onRunAutomation?: ((automationId: string) => void) | undefined;
   readonly artifacts?: { readonly sites: readonly HostSite[] | null; readonly apps: readonly HostLiveApp[] | null } | null | undefined;
   readonly onPreviewArtifact?: ((id: string) => void) | undefined;
+  readonly onAddNetworkSecret?: (() => void) | undefined;
 }): PaletteItem[] {
-  const { snapshot, theme, navigate, toggleTheme, onNewTask, onRunAutomation, artifacts, onPreviewArtifact } = options;
+  const { snapshot, theme, navigate, toggleTheme, onNewTask, onRunAutomation, artifacts, onPreviewArtifact, onAddNetworkSecret } = options;
   const items: PaletteItem[] = [
     { id: "action-home", category: "actions", label: "Go to Home", keywords: "needs you feed", run: () => navigate("#home") },
     { id: "action-agents", category: "actions", label: "Open Agents", keywords: "directory map", run: () => navigate("#agents") },
     { id: "action-work", category: "actions", label: "Open Work", keywords: "tasks activity automations", run: () => navigate("#work") },
     { id: "action-connections", category: "actions", label: "Open Connections", keywords: "plugins apps library", run: () => navigate("#library") },
+    { id: "action-secrets", category: "actions", label: "Open Network Secrets", keywords: "secrets vault proxy hosts environment", run: () => navigate("#library/secrets") },
     { id: "action-system", category: "actions", label: "Open System", keywords: "health diagnostics", run: () => navigate("#overview") },
     { id: "action-theme", category: "actions", label: `Switch to ${themeName(theme === "dark" ? "light" : "dark")} theme`, keywords: "toggle paper graphite dark light appearance theme", run: toggleTheme },
   ];
   if (onNewTask) {
     items.push({ id: "action-new-task", category: "actions", label: "New task", keywords: "compose message conversation", run: onNewTask });
+  }
+  if (onAddNetworkSecret) {
+    items.push({ id: "action-add-secret", category: "actions", label: "Add network secret", keywords: "secrets vault proxy hosts environment", run: onAddNetworkSecret });
   }
   for (const site of artifacts?.sites ?? []) {
     items.push({

@@ -77,6 +77,18 @@ class TalksTest {
     }
 
     @Test
+    fun anUrgentHandoffPrefersTheUrgentNoteAndNeedsTheOwner() {
+        val urgent = Note("handoff", "optimus", NoteKind.Update, "Sign in to finish", "The site is waiting on a sign-in.", evening.minusSeconds(600), urgent = true)
+        val ordinary = note("later", "optimus", minutesAgo = 1)
+        val handoff = talks(roster, Feed("Quiet day.", listOf(ordinary, urgent))).talking.first { it.agent.id == "optimus" }
+        assertEquals("handoff", handoff.note?.id, "an urgent handoff wins over a newer ordinary note")
+        assertEquals(urgent.at, handoff.at, "the row shows the timestamp of the note it actually displays")
+        assertEquals(true, handoff.note?.urgent)
+        assertEquals(true, handoff.needsOwner)
+        assertEquals(true, handoff.attentionCard)
+    }
+
+    @Test
     fun workingLineNormalizesTrailingEllipsisAndBlankDoing() {
         val dotted = listOf(
             agent("renoa", primary = true),

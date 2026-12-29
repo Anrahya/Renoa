@@ -36,6 +36,8 @@ data class Note(
     val at: Instant,
     /** Whether a [NoteKind.Problem] offers "Run again" (false for auto-paused checked watches). */
     val canRetry: Boolean = kind == NoteKind.Problem,
+    /** An update the agent marked as needing the owner now, such as a live handoff. */
+    val urgent: Boolean = false,
 ) {
     /**
      * What Home shows of it in one line: an update's own words, else its title, which names the
@@ -64,6 +66,7 @@ internal data class FeedItem(
     @SerialName("subject_id") val subjectId: String,
     val action: String? = null,
     val choices: List<String>? = null,
+    val urgency: String? = null,
 )
 
 /** One page of the feed, newest first; [nextBefore] starts the next, older page, or is null on the last. */
@@ -238,7 +241,8 @@ internal class HeldFeed(private val host: HostFeed, private val changed: () -> U
             open().mapNotNull { item ->
                 val kind = NoteKind.entries.firstOrNull { it.wire == item.kind } ?: return@mapNotNull null
                 val canRetry = kind == NoteKind.Problem && item.action != "open"
-                Note(item.id, rosterId(item.agent.id), kind, item.title, item.body, Instant.ofEpochMilli(item.atMs), canRetry)
+                val urgent = kind == NoteKind.Update && item.urgency == "now"
+                Note(item.id, rosterId(item.agent.id), kind, item.title, item.body, Instant.ofEpochMilli(item.atMs), canRetry, urgent)
             }
         return Feed(today, notes)
     }

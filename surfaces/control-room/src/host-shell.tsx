@@ -61,12 +61,13 @@ export interface HostShellProps {
     readonly apps: readonly HostLiveApp[] | null;
   };
   readonly onPreviewArtifact?: ((id: string) => void) | undefined;
+  readonly onAddNetworkSecret?: (() => void) | undefined;
 }
 
 export function HostShell({
   route, snapshot, status, preview, designPreview = false, receivedAt, refresh, logout, children,
   navigationHref = (view) => `#${view}`, taskPalette, onNewTask, onRunAutomation,
-  hostArtifacts, onPreviewArtifact,
+  hostArtifacts, onPreviewArtifact, onAddNetworkSecret,
 }: HostShellProps) {
   const savedConfiguration = useSavedPreviewConfiguration();
   const { theme, toggle } = useTheme();
@@ -93,7 +94,7 @@ export function HostShell({
   const paletteItems = useMemo(() => snapshot !== null
     ? buildHostPaletteItems({
       snapshot, theme, navigate: go, toggleTheme: toggle, onNewTask, onRunAutomation,
-      artifacts: hostArtifacts ?? null, onPreviewArtifact,
+      artifacts: hostArtifacts ?? null, onPreviewArtifact, onAddNetworkSecret,
     })
     : buildTaskPaletteItems({
       tasks: taskPalette?.tasks ?? [], theme, toggleTheme: toggle,
@@ -102,7 +103,7 @@ export function HostShell({
       onNewTask: taskPalette?.onNewTask ?? onNewTask,
       artifacts: taskPalette?.artifacts,
       onPreviewArtifact: taskPalette?.onPreviewArtifact,
-    }), [snapshot, theme, go, toggle, onNewTask, onRunAutomation, hostArtifacts, onPreviewArtifact, taskPalette, navigationHref]);
+    }), [snapshot, theme, go, toggle, onNewTask, onRunAutomation, hostArtifacts, onPreviewArtifact, onAddNetworkSecret, taskPalette, navigationHref]);
 
   return <div className={`renoa-ui min-h-svh ${theme === "dark" ? "dark" : ""}`.trim()} data-theme={theme}>
     <a className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-background focus:p-3" href="#host-main" onClick={event => {

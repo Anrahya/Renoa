@@ -59,6 +59,11 @@ describe("Host navigation and rendered controls", () => {
       expect(html).not.toContain("1 agents");
     }
   });
+  it("opens the read-only Secrets tab in the design preview instead of rendering a blank page", () => {
+    const html = render("#library/secrets", host, true, "?preview");
+    expect(html).toContain(">Secrets</button>");
+    expect(html).toContain("Network secrets are available on your live Host. Secrets stay write-only and are injected by the Host proxy only on allowed hosts.");
+  });
   it("keeps System terminology aligned with the runtime boundaries", () => {
     const html = render("#overview", host, true, "?preview");
     expect(html).toContain("RCP coordinator");

@@ -48,6 +48,24 @@ describe("⌘K command palette", () => {
     expect(filterPaletteItems(items, "nothing matches this")).toEqual([]);
   });
 
+  it("offers Network Secrets navigation and live Add network secret actions", () => {
+    const navigate = vi.fn();
+    const add = vi.fn();
+    const items = buildHostPaletteItems({
+      snapshot, theme: "light", navigate, toggleTheme: () => undefined, onAddNetworkSecret: add,
+    });
+    expect(items.find((item) => item.id === "action-secrets")?.label).toBe("Open Network Secrets");
+    expect(filterPaletteItems(items, "network secrets").map((item) => item.id)).toEqual(
+      expect.arrayContaining(["action-secrets", "action-add-secret"]),
+    );
+    items.find((item) => item.id === "action-secrets")?.run();
+    expect(navigate).toHaveBeenCalledWith("#library/secrets");
+    items.find((item) => item.id === "action-add-secret")?.run();
+    expect(add).toHaveBeenCalledOnce();
+    const offline = buildHostPaletteItems({ snapshot, theme: "light", navigate, toggleTheme: () => undefined });
+    expect(offline.some((item) => item.id === "action-add-secret")).toBe(false);
+  });
+
   it("executes the Run now action exposed to the palette", () => {
     const run = vi.fn();
     const items = buildHostPaletteItems({

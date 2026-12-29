@@ -9,10 +9,19 @@ import "./styles/host-connections-preview.css";
 import type { ConnectionAuthorization, HostSnapshot } from "./host-contract";
 import { agentHref, connectionName, displayName } from "./host-presentation";
 import { PartPalette, TonePill } from "./host-part-pill";
+import type { Controls } from "./host-controls";
+import { NetworkSecretsPanel } from "./host-secrets-panel";
 
-export function ConnectionsView({ host, tab = "plugins" }: { host: HostSnapshot; tab?: string }) {
+export function ConnectionsView({ host, tab = "plugins", controls, openCreateSignal, onCreateSignalConsumed }: {
+  host: HostSnapshot;
+  tab?: string;
+  controls?: Controls;
+  openCreateSignal?: number | undefined;
+  onCreateSignalConsumed?: (() => void) | undefined;
+}) {
   const [query, setQuery] = useState("");
-  const section = tab === "accounts" ? "accounts" : "plugins";
+  const section = tab === "accounts" ? "accounts" : tab === "secrets" ? "secrets" : "plugins";
+  const effectiveControls = controls ?? { hostId: host.host_id, refresh: () => undefined, available: false, preview: true };
   const term = query.trim().toLocaleLowerCase();
   const plugins = host.plugins.filter(plugin => `${plugin.name} ${plugin.version ?? ""}`.toLocaleLowerCase().includes(term));
   const skills = host.skills.filter(skill => skill.name.toLocaleLowerCase().includes(term));
@@ -21,8 +30,8 @@ export function ConnectionsView({ host, tab = "plugins" }: { host: HostSnapshot;
     <PageHeading title="Connections" description="The capabilities your agents share, and the access they use." />
     <div className="mb-5"><PartPalette /></div>
     <Tabs value={section} onValueChange={value => { setQuery(""); window.location.hash = `#library/${value}`; }} className="gap-6">
-      <div className="desk-toolbar"><TabsList variant="line" aria-label="Connections sections"><TabsTrigger value="plugins">Plugins <Badge variant="secondary">{host.plugins.length}</Badge></TabsTrigger><TabsTrigger value="accounts">Accounts <Badge variant="secondary">{host.connections.length}</Badge></TabsTrigger></TabsList>
-        <div className="desk-search"><InputGroup><InputGroupAddon><MagnifyingGlass /></InputGroupAddon><InputGroupInput type="search" aria-label={`Search ${section}`} placeholder={section === "plugins" ? "Find a plugin or skill…" : "Find a connection…"} value={query} onChange={event => setQuery(event.target.value)} /></InputGroup></div>
+      <div className="desk-toolbar"><TabsList variant="line" aria-label="Connections sections"><TabsTrigger value="plugins">Plugins <Badge variant="secondary">{host.plugins.length}</Badge></TabsTrigger><TabsTrigger value="accounts">Accounts <Badge variant="secondary">{host.connections.length}</Badge></TabsTrigger><TabsTrigger value="secrets">Secrets</TabsTrigger></TabsList>
+        {section !== "secrets" && <div className="desk-search"><InputGroup><InputGroupAddon><MagnifyingGlass /></InputGroupAddon><InputGroupInput type="search" aria-label={`Search ${section}`} placeholder={section === "plugins" ? "Find a plugin or skill…" : "Find a connection…"} value={query} onChange={event => setQuery(event.target.value)} /></InputGroup></div>}
       </div>
       <TabsContent value="plugins">
         <div className="library-explainer"><Cube size={20} /><p><strong>Your shared capability library</strong><span>Installed plugin revisions and skills. Agent selections and account access stay separate.</span></p></div>
@@ -40,6 +49,7 @@ export function ConnectionsView({ host, tab = "plugins" }: { host: HostSnapshot;
         })}
         {!connections.length && <NoResults title={term ? "No matching connections" : "No connections installed"} clear={term ? () => setQuery("") : undefined} />}
       </TabsContent>
+      <TabsContent value="secrets"><NetworkSecretsPanel controls={effectiveControls} openCreateSignal={openCreateSignal} onCreateSignalConsumed={onCreateSignalConsumed} /></TabsContent>
     </Tabs>
   </main>;
 }

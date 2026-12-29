@@ -39,7 +39,7 @@ export function HomeContent({ host, controls, feed, feedEnabled }: {
   const records = attentionRecords(host);
   const needs = records.filter((record) => record.state !== "working");
   const active = records.filter((record) => record.state === "working");
-  const needsCount = groups.asks.length + groups.problems.length + needs.length;
+  const needsCount = groups.asks.length + groups.problems.length + groups.urgentUpdates.length + needs.length;
   const quiet = canShowAllQuiet({
     feedEnabled, loading: feed.loading, error: feed.error, page: feed.page, needsCount,
   });
@@ -89,6 +89,9 @@ export function HomeContent({ host, controls, feed, feedEnabled }: {
       </div>
       {groups.asks.map((item) => <AskCard key={item.id} item={item} busy={feed.busyId === item.id}
         onAnswer={(ask, text) => feed.answer(ask, text)} onDismiss={(ask) => feed.dismiss(ask)} />)}
+      {groups.urgentUpdates.map((item) => <NoticeCard key={item.id} item={item} busy={feed.busyId === item.id}
+        openHref={agentHref(item.agent.id, "activity")}
+        onDismiss={(notice) => feed.dismiss(notice)} />)}
       {groups.problems.map((item) => <NoticeCard key={item.id} item={item} busy={feed.busyId === item.id}
         onDismiss={(notice) => feed.dismiss(notice)}
         onRetry={item.action === "retry" ? retryAutomation : undefined} />)}

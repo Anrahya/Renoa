@@ -84,6 +84,7 @@ internal fun SettingsPage(
     onNotificationsChanged: () -> Unit,
     approveComputer: suspend (String) -> String,
     bottomInset: Dp,
+    onOpenSecrets: () -> Unit = {},
 ) {
     var confirmSignOut by remember { mutableStateOf(false) }
     var computerOpen by remember { mutableStateOf(false) }
@@ -103,6 +104,9 @@ internal fun SettingsPage(
         NotificationsSection(onNotificationsChanged)
         CardSection(footer = "Use Renoa on your computer as you.") {
             row { ComputerRow { computerOpen = true } }
+        }
+        CardSection(footer = "Keep service keys out of your environment; the proxy injects them only on requests to allowed hosts.") {
+            row { NetworkSecretsRow(onOpenSecrets) }
         }
         AppVersionSection()
         CardSection {
@@ -172,6 +176,19 @@ private fun ComputerRow(onClick: () -> Unit) {
     ) {
         Symbol("laptopcomputer", size = 20.dp, tint = Palette.text)
         Text("Sign in a computer", Modifier.weight(1f), style = Type.body, color = Palette.text)
+        Symbol("chevron.right", size = 13.dp, tint = Palette.secondary)
+    }
+}
+
+@Composable
+private fun NetworkSecretsRow(onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().plainButton(action = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Symbol("key.fill", size = 20.dp, tint = Palette.text)
+        Text("Network secrets", Modifier.weight(1f), style = Type.body, color = Palette.text)
         Symbol("chevron.right", size = 13.dp, tint = Palette.secondary)
     }
 }
