@@ -43,6 +43,7 @@ class FakeAgentRepository(
     librarySeeds: List<LibraryItem> = demoLibraryBoards(),
     siteSeeds: List<HostSite> = FakeWorld.sites(),
     liveAppSeeds: List<HostLiveApp> = FakeWorld.liveApps(),
+    secretSeeds: List<NetworkSecret> = emptyList(),
 ) : AgentRepository {
     private class Room(val conversation: MutableStateFlow<Conversation>, val doing: String) {
         val queue = ArrayDeque<String>()
@@ -106,6 +107,14 @@ class FakeAgentRepository(
 
     private val savedSites = siteSeeds.toMutableList()
     private val savedLiveApps = liveAppSeeds.toMutableList()
+
+    private val secretStore = FakeSecrets({ now().toInstant().toEpochMilli() }, secretSeeds)
+
+    override suspend fun networkSecrets(): List<NetworkSecret> = secretStore.list()
+
+    override suspend fun createNetworkSecret(request: CreateNetworkSecret): NetworkSecret = secretStore.create(request)
+
+    override suspend fun deleteNetworkSecret(id: String): Boolean = secretStore.delete(id)
 
     override suspend fun libraryList(cursor: String?): LibraryPage = libraryStore.list()
 

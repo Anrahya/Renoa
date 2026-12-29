@@ -22,8 +22,8 @@ export function ConnectionsPreview({ host, tab }: { host: HostSnapshot; tab: str
   return <main id="host-main" className="host-desk">
     <PageHeading title="Connections" description="The capabilities your agents share, and the accounts that power them." />
     <Tabs value={tab} onValueChange={value => { setQuery(""); window.location.hash = `#library/${value}`; }} className="gap-6">
-      <div className="desk-toolbar"><TabsList variant="line" aria-label="Connections sections"><TabsTrigger value="plugins">Plugins <Badge variant="secondary">{capabilityPlugins.length}</Badge></TabsTrigger><TabsTrigger value="accounts">Accounts <Badge variant="secondary">{accountExamples.length}</Badge></TabsTrigger></TabsList>
-        <div className="desk-search"><InputGroup><InputGroupAddon><MagnifyingGlass /></InputGroupAddon><InputGroupInput type="search" aria-label={`Search ${tab}`} placeholder={tab === "plugins" ? "Find plugins, tools or skills…" : "Find an account…"} value={query} onChange={event => setQuery(event.target.value)} /></InputGroup></div>
+      <div className="desk-toolbar"><TabsList variant="line" aria-label="Connections sections"><TabsTrigger value="plugins">Plugins <Badge variant="secondary">{capabilityPlugins.length}</Badge></TabsTrigger><TabsTrigger value="accounts">Accounts <Badge variant="secondary">{accountExamples.length}</Badge></TabsTrigger><TabsTrigger value="secrets">Secrets</TabsTrigger></TabsList>
+        {tab !== "secrets" && <div className="desk-search"><InputGroup><InputGroupAddon><MagnifyingGlass /></InputGroupAddon><InputGroupInput type="search" aria-label={`Search ${tab}`} placeholder={tab === "plugins" ? "Find plugins, tools or skills…" : "Find an account…"} value={query} onChange={event => setQuery(event.target.value)} /></InputGroup></div>}
       </div>
       <TabsContent value="plugins">
         <div className="library-explainer"><Cube size={20} /><p><strong>One plugin. Any mix of capabilities.</strong><span>Tools, MCP servers, APIs and skills live inside a plugin. Each agent chooses what it can use.</span></p></div>
@@ -43,6 +43,9 @@ export function ConnectionsPreview({ host, tab }: { host: HostSnapshot; tab: str
         })}
         {!accounts.length && <NoResults clear={() => setQuery("")} />}
         {notice && <Alert className="mt-5"><AlertDescription role="status">{notice}</AlertDescription></Alert>}
+      </TabsContent>
+      <TabsContent value="secrets">
+        <div className="library-explainer"><Key size={20} /><p><strong>Network secrets stay write-only</strong><span>Network secrets are available on your live Host. Secrets stay write-only and are injected by the Host proxy only on allowed hosts.</span></p></div>
       </TabsContent>
     </Tabs>
   </main>;

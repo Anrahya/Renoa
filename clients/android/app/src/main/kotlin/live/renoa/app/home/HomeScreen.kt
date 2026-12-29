@@ -123,6 +123,7 @@ fun HomeScreen(
     }
     var libraryOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    var secretsOpen by remember { mutableStateOf(false) }
     LaunchedEffect(state.page) {
         if (state.page != null) {
             libraryOpen = false
@@ -196,7 +197,11 @@ fun HomeScreen(
                         RenoaTab(state, time, state.page ?: HomePage.Routines, renoa, bottom = 16.dp)
                     }
                     HomeTab.Settings ->
-                        SettingsPage(state, appearance, onAppearance, onSignOut, onNotificationsChanged, viewModel::approveComputer, bottomInset = 16.dp)
+                        SettingsPage(
+                            state, appearance, onAppearance, onSignOut, onNotificationsChanged, viewModel::approveComputer,
+                            bottomInset = 16.dp,
+                            onOpenSecrets = { secretsOpen = true },
+                        )
                 }
             }
         }
@@ -214,6 +219,11 @@ fun HomeScreen(
                 onUnpublishSite = viewModel::unpublishArtifactSite,
             )
         }
+        NetworkSecretsSheet(
+            open = secretsOpen,
+            onDismiss = { secretsOpen = false },
+            repository = viewModel.repository,
+        )
         if (state.known) {
             DockedTabBar(
                 tab,
@@ -283,8 +293,8 @@ private fun AgentsBoard(
                         }
                     else -> {
                         itemsIndexed(ordered, key = { _, talk -> talk.agent.id }) { index, talk ->
-                            val isCard = talk.ask != null
-                            val prevCard = index > 0 && ordered[index - 1].ask != null
+                            val isCard = talk.attentionCard
+                            val prevCard = index > 0 && ordered[index - 1].attentionCard
                             if (index > 0 && !isCard && !prevCard) {
                                 Hairline(Modifier.padding(start = 58.dp))
                             }

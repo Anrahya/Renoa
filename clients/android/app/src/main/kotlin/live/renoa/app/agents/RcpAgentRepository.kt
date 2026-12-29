@@ -318,6 +318,12 @@ class RcpAgentRepository(
 
     override suspend fun stopLiveApp(name: String): HostLiveApp = services.hostArtifacts.stop(name)
 
+    override suspend fun networkSecrets(): List<NetworkSecret> = services.hostSecrets.list()
+
+    override suspend fun createNetworkSecret(request: CreateNetworkSecret): NetworkSecret = services.hostSecrets.create(request)
+
+    override suspend fun deleteNetworkSecret(id: String): Boolean = services.hostSecrets.delete(id)
+
     private fun onHost(agentId: String): Uuid = hostAgentId(agentId) ?: throw RepositoryException(Problem.NotFound, "$agentId is not an agent on the Host")
 
     private fun room(agentId: String): ChatRoom {

@@ -21,4 +21,5 @@ internal class HostServices(surface: RcpSurface, changed: () -> Unit) {
     val hostLibrary = HostLibrary(hostClient)
     val hostDictation = HostDictation(hostClient)
     val hostArtifacts = HostArtifacts(hostClient)
+    val hostSecrets = HostSecrets(hostClient)
 }

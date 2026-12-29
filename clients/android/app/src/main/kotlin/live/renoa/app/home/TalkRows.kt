@@ -71,9 +71,9 @@ internal fun AgentRow(
     modifier: Modifier = Modifier,
 ) {
     val glance = talk.agent.glance
-    val hasAsk = talk.ask != null
+    val isCard = talk.attentionCard
     val cardModifier =
-        if (hasAsk) {
+        if (isCard) {
             modifier
                 .fillMaxWidth()
                 .tonalSurface(
@@ -94,7 +94,7 @@ internal fun AgentRow(
                 .contextActions(
                     onClick = { act.open(talk) },
                     clickLabel = "Open ${talk.agent.name}",
-                    preview = { Box(Modifier.padding(horizontal = 8.dp)) { AgentRowSummary(talk, roster, now, compact = hasAsk) } },
+                    preview = { Box(Modifier.padding(horizontal = 8.dp)) { AgentRowSummary(talk, roster, now, compact = isCard) } },
                 ) {
                     listOfNotNull(
                         MenuItem("Edit profile", icon = "pencil") { act.edit(talk.agent.id) },
@@ -106,18 +106,18 @@ internal fun AgentRow(
                     )
                 },
         ) {
-            AgentRowSummary(talk, roster, now, compact = hasAsk)
+            AgentRowSummary(talk, roster, now, compact = isCard)
         }
         talk.ask?.let { ask ->
             AskChoices(
                 ask.choices,
                 { act.answer(talk.agent.id, it) },
-                Modifier.padding(start = if (hasAsk) 0.dp else 58.dp),
+                Modifier.padding(start = if (isCard) 0.dp else 58.dp),
             )
         }
         // A question comes first; its failed routine shows once it is answered.
         talk.problem?.takeIf { talk.ask == null }?.let { problem ->
-            Column(Modifier.padding(start = 58.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.padding(start = if (isCard) 0.dp else 58.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (talk.line != problem.title) Text(problem.title, style = Type.footnote, color = Palette.danger)
                 if (problem.canRetry) {
                     SecondaryButton("Run again") { act.runAgain(problem.id) }
