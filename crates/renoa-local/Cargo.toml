@@ -10,6 +10,10 @@ rust-version.workspace = true
 renoa-home = { path = "../renoa-home", version = "0.1.0" }
 aws-lc-rs.workspace = true
 base64.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 monty-pool.workspace = true
 monty-types.workspace = true
 futures-util.workspace = true
@@ -29,6 +33,7 @@ renoa-registry-protocol = { path = "../renoa-registry-protocol", version = "0.1.
 renoa-telemetry = { path = "../renoa-telemetry", version = "0.1.0" }
 reqwest.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
@@ -38,10 +43,13 @@ tar.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process"] }
+tokio-rustls.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 tokio-util = { workspace = true, features = ["io"] }
 url.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
+webpki-root-certs.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

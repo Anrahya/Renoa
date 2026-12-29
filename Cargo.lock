@@ -2788,10 +2788,14 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "bytes",
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "globset",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
  "jiff 0.2.35",
  "mnem",
@@ -2812,6 +2816,7 @@ dependencies = [
  "renoa-telemetry",
  "reqwest",
  "rusqlite",
+ "rustls",
  "schemars 1.2.2",
  "serde",
  "serde-saphyr",
@@ -2821,10 +2826,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.19",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "url",
  "uuid",
+ "webpki-root-certs",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]

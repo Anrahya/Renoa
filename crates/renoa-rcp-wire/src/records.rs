@@ -114,6 +114,7 @@ pub enum HostMethod {
     Get,
     Post,
     Put,
+    Delete,
 }
 
 /// How loudly a node asks to wake its owner. There is no quiet value: what

@@ -70,7 +70,8 @@ impl AgentSession {
         reasoning: crate::ReasoningLevel,
         events: Arc<dyn AgentEventSink>,
     ) -> Result<(Runtime, Vec<Skipped>), LocalHostError> {
-        let workspace = LocalWorkspace::open(&self.workspace)?;
+        let workspace = LocalWorkspace::open(&self.workspace)?
+            .with_network_secrets(Arc::clone(&self.host.network_secrets));
         let (session_context, context_skipped) = self
             .session_context(turn.command_id, turn.principal)
             .await?;

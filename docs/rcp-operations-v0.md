@@ -327,15 +327,15 @@ before its connection closes. The key of a revoked device cannot sign in again.
 
 Inputs:
 
-- `method`: `GET`, `POST` or `PUT`;
+- `method`: `GET`, `POST`, `PUT` or `DELETE`;
 - `path`: `/v1/host` or a path under it, with no query;
-- `body`: the request's JSON text, or none for a `GET`.
+- `body`: the request's JSON text, or none for a `GET` or `DELETE`.
 
 The coordinator sends the call, with the authenticated principal, to the one
 connected node of that principal that serves Host control, and returns the
 node's answer as `HostAnswer`: an HTTP status and JSON text, the Host's result or
 its own refusal. It checks only the path's form, the body's size and that a
-`GET` has none; it knows no Host operation and stores neither the call nor the
+`GET` or `DELETE` has none; it knows no Host operation and stores neither the call nor the
 answer. A browser ticket connection, a surface that authenticated with a bearer
 credential alone, and a principal that owns no node are refused with
 `InvalidRole`. When no node or two nodes serve the Host, or the node does not

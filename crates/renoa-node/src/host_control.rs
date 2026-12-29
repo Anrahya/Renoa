@@ -21,6 +21,7 @@ mod memory;
 mod owner_authorize;
 mod profile;
 mod reply;
+mod secrets;
 mod shares;
 mod sites;
 mod uploads;
@@ -35,7 +36,7 @@ use renoa_protocol::PrincipalId;
 use renoa_rcp_wire::HostMethod;
 
 use crate::{bridge::NodeError, node_store::NodeStore};
-use reply::{METHOD_NOT_ALLOWED, NOT_FOUND, UNAVAILABLE, decode, log};
+use reply::{BAD_REQUEST, METHOD_NOT_ALLOWED, NOT_FOUND, UNAVAILABLE, decode, log};
 
 pub(crate) use reply::Reply;
 
@@ -109,12 +110,15 @@ enum Operation {
     LibraryUpsert(String),
     LibraryPatch(String),
     LibraryDelete(String),
+    SecretsList,
+    SecretsCreate,
+    SecretsDelete(String),
 }
 
 /// Every operation at a path, by method. The one table of the Host's control
 /// surface; a path it does not list is unknown.
 fn operations_at(segments: &[&str]) -> Vec<(HostMethod, Operation)> {
-    use HostMethod::{Get, Post, Put};
+    use HostMethod::{Delete, Get, Post, Put};
     use Operation as Op;
     match segments {
         [] => vec![(Get, Op::Observe)],
@@ -175,6 +179,8 @@ fn operations_at(segments: &[&str]) -> Vec<(HostMethod, Operation)> {
         ],
         ["library", slug, "patch"] => vec![(Post, Op::LibraryPatch((*slug).to_owned()))],
         ["library", slug, "delete"] => vec![(Post, Op::LibraryDelete((*slug).to_owned()))],
+        ["secrets"] => vec![(Get, Op::SecretsList), (Post, Op::SecretsCreate)],
+        ["secrets", id] => vec![(Delete, Op::SecretsDelete((*id).to_owned()))],
         _ => Vec::new(),
     }
 }
@@ -210,6 +216,17 @@ fn resolve(method: HostMethod, path: &str) -> Result<Operation, Reply> {
                 "This address does not accept that method.",
             )
         })
+}
+
+fn reject_delete_body(method: HostMethod, body: Option<&str>) -> Result<(), Reply> {
+    if matches!(method, HostMethod::Delete) && body.is_some() {
+        return Err(Reply::failure(
+            BAD_REQUEST,
+            "invalid_request",
+            "A GET or DELETE call has no body; send body null.",
+        ));
+    }
+    Ok(())
 }
 
 impl HostControl {
@@ -274,6 +291,9 @@ impl HostControl {
             Ok(operation) => operation,
             Err(reply) => return reply,
         };
+        if let Err(reply) = reject_delete_body(method, body) {
+            return reply;
+        }
         // A Host replaced under a running node is never served as the old one.
         if self.host.host_id().await.ok() != Some(self.observer.host_id()) {
             return Reply::failure(
@@ -437,6 +457,9 @@ impl HostControl {
                 )?;
                 main_agent::set(host, host_id, principal, change).await
             }
+            Operation::SecretsList => secrets::list(host).await,
+            Operation::SecretsCreate => secrets::create(host, body).await,
+            Operation::SecretsDelete(id) => secrets::delete(host, &id).await,
         })
     }
 

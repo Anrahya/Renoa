@@ -3,11 +3,13 @@
 //! A background command gets its own process group and writes its output to
 //! a log file in the workspace. The call returns as soon as it starts, so the
 //! agent can talk and take steers while it runs, and checks on it with more
-//! shell calls. A watcher owns the process: when the command ends it stops
-//! whatever the command left in its group and appends one closing line to the
-//! log; at the job's timeout it stops the group. When the Host shuts down its
-//! runtime, dropping the watcher kills the group without a closing line; a
-//! Host that is killed outright leaves the job to its service manager.
+//! shell calls. The child writes the log directly, so it is not live-stream
+//! scrubbed; the child environment carries only placeholders. A watcher owns
+//! the process: when the command ends it stops whatever the command left in
+//! its group and appends one closing line to the log; at the job's timeout it
+//! stops the group. When the Host shuts down its runtime, dropping the watcher
+//! kills the group without a closing line; a Host that is killed outright
+//! leaves the job to its service manager.
 
 use std::{
     fs::{self, OpenOptions},
@@ -23,6 +25,7 @@ use tokio::process::{Child, Command};
 use uuid::Uuid;
 
 use crate::{
+    network_secrets::ChildEnvironment,
     process::{child_pid, configure_process_group, kill_process_group, stop_process_group},
     tool_error::io_error,
 };
@@ -45,6 +48,7 @@ pub(super) fn start(
     root: &Path,
     command: &str,
     timeout_seconds: u64,
+    egress: Option<&ChildEnvironment>,
 ) -> Result<ToolOutput, ToolError> {
     let job = Uuid::new_v4();
     let relative = PathBuf::from(JOBS_DIRECTORY).join(format!("{job}.log"));
@@ -67,6 +71,14 @@ pub(super) fn start(
         .stdout(log)
         .stderr(errors);
     configure_process_group(&mut process);
+    if let Some(egress) = egress {
+        process.envs(
+            egress
+                .vars()
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_os_str())),
+        );
+    }
     let started = process
         .spawn()
         .map_err(|error| io_error("start shell", &error, false))

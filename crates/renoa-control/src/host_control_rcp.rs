@@ -107,7 +107,9 @@ fn check(request: &HostRequest) -> Result<(), &'static str> {
         );
     }
     match (&request.body, request.method) {
-        (Some(_), HostMethod::Get) => Err("A GET call has no body; send body null."),
+        (Some(_), HostMethod::Get | HostMethod::Delete) => {
+            Err("A GET or DELETE call has no body; send body null.")
+        }
         _ => Ok(()),
     }
 }

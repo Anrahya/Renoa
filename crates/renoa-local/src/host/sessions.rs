@@ -130,7 +130,8 @@ impl LocalHost {
     ) -> Result<Arc<AgentSession>, LocalHostError> {
         let agent_id = definition.agent_id();
         let session_id = SessionId::from_uuid(session_uuid);
-        let workspace = LocalWorkspace::open(cwd)?;
+        let workspace = LocalWorkspace::open(cwd)?
+            .with_network_secrets(Arc::clone(&self.config.network_secrets));
         let workspace_path = std::fs::canonicalize(cwd)?;
         let models = discover_models_for(&self.config, definition.provider_restriction()).await?;
         let preference = definition.model();

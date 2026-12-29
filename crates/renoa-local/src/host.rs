@@ -16,6 +16,7 @@ pub(crate) mod history;
 mod lease;
 mod mcp;
 mod models;
+mod network_secrets;
 pub(crate) mod observation;
 pub(crate) mod owner_rhythm;
 pub(crate) mod peers;
@@ -150,6 +151,7 @@ pub(crate) struct HostConfig {
     pub(crate) claims: crate::agent_session::claim::Claims,
     pub(crate) site_origin: Option<String>,
     pub(crate) upstox_stream: Arc<crate::plugins::host::upstox::stream::UpstoxStreamHub>,
+    pub(crate) network_secrets: Arc<crate::network_secrets::NetworkSecrets>,
 }
 
 struct HostInitialization {
@@ -278,6 +280,10 @@ impl LocalHost {
         let home = crate::RenoaHome::at(data_directory)
             .map_err(|error| LocalHostError::Configuration(error.to_string()))?;
         home.initialize()?;
+        let network_secrets = Arc::new(
+            crate::network_secrets::NetworkSecrets::initialize(&home)
+                .map_err(|error| LocalHostError::Configuration(error.to_string()))?,
+        );
         let data_directory = home.path().to_path_buf();
         let sessions = session_root(&data_directory)?;
         let host_database = data_directory.join(catalog::HOST_DATABASE);
@@ -348,6 +354,7 @@ impl LocalHost {
                 upstox_stream: Arc::new(
                     crate::plugins::host::upstox::stream::UpstoxStreamHub::default(),
                 ),
+                network_secrets,
             }),
         })
     }
@@ -356,6 +363,7 @@ impl LocalHost {
     /// WebSocket market feed) when the hosting node shuts down.
     pub async fn shutdown_background_streams(&self) {
         self.config.upstox_stream.shutdown().await;
+        self.config.network_secrets.shutdown().await;
     }
 
     /// The origin of the node's site gateway, which published sites and live

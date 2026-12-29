@@ -3522,3 +3522,229 @@ else if(action==='stream') {
 }
 else process.exit(2);
 ";
+
+fn network_secret_body(operation: Uuid) -> Value {
+    json!({
+        "operation_id": operation,
+        "name": "Payments API",
+        "secret_value": "real-secret-value-123",
+        "allowed_hosts": [" Api.Example.COM ", "*.Example.ORG"],
+        "auth_format": {"kind": "header", "header_name": "X-Api-Key"},
+        "placeholder_env_var": "MY_API_KEY",
+    })
+}
+
+fn has_network_secret_ca(f: &Fixture) -> bool {
+    std::fs::read_dir(f.root().join("state")).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("network-secrets-ca-")
+        })
+    })
+}
+
+async fn delete_network_secret_with_body(f: &Fixture, id: &str) -> Response {
+    f.browser
+        .client
+        .request(
+            Method::DELETE,
+            format!("{}/v1/host/secrets/{id}", f.browser.http),
+        )
+        .header("origin", ORIGIN)
+        .header("cookie", &f.browser.cookie)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .expect("DELETE secret with body")
+}
+
+async fn delete_network_secret_request(f: &Fixture, id: &str) -> Response {
+    f.browser
+        .client
+        .request(
+            Method::DELETE,
+            format!("{}/v1/host/secrets/{id}", f.browser.http),
+        )
+        .header("origin", ORIGIN)
+        .header("cookie", &f.browser.cookie)
+        .send()
+        .await
+        .expect("DELETE secret")
+}
+
+async fn assert_network_secret_refusals(f: &Fixture, body: &Value, id: Uuid) {
+    let invalid_cases = [
+        ("allowed_hosts", json!([]), "empty allowed_hosts"),
+        ("allowed_hosts", json!(["*.com"]), "wildcard TLD"),
+        (
+            "allowed_hosts",
+            json!(["https://api.example.com"]),
+            "scheme in host",
+        ),
+        ("placeholder_env_var", json!("PATH"), "reserved env"),
+        ("placeholder_env_var", json!("RENOA_FOO"), "renoa env"),
+        ("secret_value", json!("line\ninjected"), "injected newline"),
+        (
+            "auth_format",
+            json!({"kind": "header", "header_name": "host"}),
+            "forbidden header",
+        ),
+    ];
+    for (field, value, label) in invalid_cases {
+        let mut invalid = body.clone();
+        invalid["operation_id"] = json!(Uuid::new_v4());
+        invalid[field] = value;
+        let response = f.browser.post("/v1/host/secrets", &invalid).await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "{label}: {}",
+            response.status()
+        );
+    }
+    let unknown = f
+        .browser
+        .write(
+            Method::POST,
+            "/v1/host/secrets",
+            ORIGIN,
+            &json!({"operation_id": Uuid::new_v4(), "unexpected": true}),
+        )
+        .send()
+        .await
+        .expect("unknown field");
+    assert!(matches!(
+        unknown.status(),
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ));
+    let malformed = f
+        .browser
+        .client
+        .post(format!("{}/v1/host/secrets", f.browser.http))
+        .header("origin", ORIGIN)
+        .header("cookie", &f.browser.cookie)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .expect("malformed json");
+    assert!(matches!(
+        malformed.status(),
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+    ));
+    let wrong_method = f
+        .browser
+        .write(Method::PUT, "/v1/host/secrets", ORIGIN, body)
+        .send()
+        .await
+        .expect("PUT secrets");
+    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let post_id = f
+        .browser
+        .post(&format!("/v1/host/secrets/{id}"), &json!({}))
+        .await;
+    assert_eq!(post_id.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let get_id = f
+        .browser
+        .get(&format!("/v1/host/secrets/{id}"))
+        .send()
+        .await
+        .expect("GET secret id");
+    assert_eq!(get_id.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let malformed_id = delete_network_secret_request(f, "not-a-uuid").await;
+    assert_eq!(malformed_id.status(), StatusCode::BAD_REQUEST);
+    let with_body = delete_network_secret_with_body(f, &id.to_string()).await;
+    assert_eq!(with_body.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        with_body.json::<Value>().await.expect("delete refusal")["code"],
+        "invalid_request"
+    );
+}
+
+#[tokio::test]
+async fn owner_manages_write_only_network_secrets_idempotently_with_refusals() {
+    within(Box::pin(async {
+        let f = Fixture::serving().await;
+        assert_eq!(
+            f.browser.json_of("/v1/host/secrets").await,
+            json!({"secrets": []})
+        );
+        let body = network_secret_body(Uuid::new_v4());
+        let response = f.browser.post("/v1/host/secrets", &body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created: Value = response.json().await.expect("created secret");
+        let created_text = created.to_string();
+        assert!(!created_text.contains("real-secret-value-123"));
+        assert!(!created_text.contains("renoa_secret_"));
+        assert_eq!(created["name"], "Payments API");
+        assert_eq!(
+            created["allowed_hosts"],
+            json!(["api.example.com", "*.example.org"])
+        );
+        assert_eq!(
+            created["auth_format"],
+            json!({"kind": "header", "header_name": "x-api-key"})
+        );
+        assert_eq!(created["placeholder_env_var"], "MY_API_KEY");
+        let id = Uuid::parse_str(created["id"].as_str().expect("secret id")).expect("uuid");
+        assert!(has_network_secret_ca(&f));
+
+        let replay = f
+            .browser
+            .post("/v1/host/secrets", &body)
+            .await
+            .json::<Value>()
+            .await
+            .expect("replay");
+        assert_eq!(replay, created);
+        let mut changed = body.clone();
+        changed["name"] = json!("Other");
+        let conflict = f.browser.post("/v1/host/secrets", &changed).await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            conflict.json::<Value>().await.expect("conflict")["code"],
+            "operation_reused"
+        );
+        let mut duplicate = body.clone();
+        duplicate["operation_id"] = json!(Uuid::new_v4());
+        duplicate["secret_value"] = json!("another-secret-value");
+        let duplicate_response = f.browser.post("/v1/host/secrets", &duplicate).await;
+        assert_eq!(duplicate_response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            duplicate_response.json::<Value>().await.expect("duplicate")["code"],
+            "placeholder_env_var_conflict"
+        );
+
+        assert_network_secret_refusals(&f, &body, id).await;
+        let listed = f.browser.json_of("/v1/host/secrets").await;
+        assert_eq!(listed["secrets"].as_array().expect("secrets").len(), 1);
+        let listed_text = listed.to_string();
+        assert!(!listed_text.contains("real-secret-value-123"));
+        assert!(!listed_text.contains("renoa_secret_"));
+
+        let deleted = delete_network_secret_request(&f, &id.to_string()).await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(
+            deleted.json::<Value>().await.expect("delete body"),
+            json!({"id": id.to_string(), "deleted": true})
+        );
+        assert!(!has_network_secret_ca(&f));
+        let deleted_again = delete_network_secret_request(&f, &id.to_string()).await;
+        assert_eq!(deleted_again.status(), StatusCode::OK);
+        assert_eq!(
+            deleted_again.json::<Value>().await.expect("delete body"),
+            json!({"id": id.to_string(), "deleted": false})
+        );
+        assert_eq!(
+            f.browser.json_of("/v1/host/secrets").await,
+            json!({"secrets": []})
+        );
+        f.close().await;
+    }))
+    .await;
+}
