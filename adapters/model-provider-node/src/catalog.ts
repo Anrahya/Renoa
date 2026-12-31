@@ -17,6 +17,7 @@ import {
   type OpenCodeTransport,
 } from "./providers/opencode-go.js";
 import { ANTHROPIC_BASE_URL } from "./providers/anthropic.js";
+import { COMMAND_CODE_BASE_URL, COMMAND_CODE_MODELS } from "./providers/command-code.js";
 import { DEEPSEEK_BASE_URL } from "./providers/deepseek.js";
 import { OPENROUTER_BASE_URL } from "./providers/openrouter.js";
 import { VERTEX_TEMPLATE_BASE_URL } from "./providers/google-vertex.js";
@@ -61,6 +62,7 @@ const PINNED_CATALOGS: Readonly<Record<ProviderId, Readonly<Record<string, objec
   "google-vertex": GOOGLE_VERTEX_MODELS,
   "qwen-token-plan-individual": QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS,
   meta: META_MODELS,
+  "command-code": COMMAND_CODE_MODELS,
 };
 
 export function loadPinnedCatalog(provider: ProviderId): readonly CatalogEntry[] {
@@ -230,6 +232,8 @@ function supportsApi(provider: ProviderId, api: unknown): api is Api {
       return api === "openai-completions";
     case "meta":
       return api === "openai-responses";
+    case "command-code":
+      return api === "openai-completions";
   }
 }
 
@@ -262,6 +266,9 @@ function trustedBaseUrl(
   }
   if (provider === "meta") {
     return value === META_BASE_URL;
+  }
+  if (provider === "command-code") {
+    return value === COMMAND_CODE_BASE_URL;
   }
   if (provider === "openrouter") {
     return typeof api === "string" && api in OPENROUTER_BASE_URL

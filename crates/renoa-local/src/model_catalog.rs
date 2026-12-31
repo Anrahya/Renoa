@@ -26,6 +26,8 @@ pub enum ModelProvider {
     QwenTokenPlanIndividual,
     #[serde(rename = "meta")]
     Meta,
+    #[serde(rename = "command-code")]
+    CommandCode,
 }
 
 impl ModelProvider {
@@ -40,6 +42,7 @@ impl ModelProvider {
             "google-vertex" => Some(Self::GoogleVertex),
             "qwen-token-plan-individual" => Some(Self::QwenTokenPlanIndividual),
             "meta" => Some(Self::Meta),
+            "command-code" => Some(Self::CommandCode),
             _ => None,
         }
     }
@@ -55,6 +58,7 @@ impl ModelProvider {
             Self::GoogleVertex => "google-vertex",
             Self::QwenTokenPlanIndividual => "qwen-token-plan-individual",
             Self::Meta => "meta",
+            Self::CommandCode => "command-code",
         }
     }
 
@@ -69,6 +73,7 @@ impl ModelProvider {
             Self::GoogleVertex => "Google Vertex AI",
             Self::QwenTokenPlanIndividual => "Qwen Token Plan Individual",
             Self::Meta => "Meta",
+            Self::CommandCode => "Command Code",
         }
     }
 }
@@ -294,6 +299,7 @@ mod tests {
             ModelProvider::GoogleVertex,
             ModelProvider::QwenTokenPlanIndividual,
             ModelProvider::Meta,
+            ModelProvider::CommandCode,
         ] {
             // A new variant must be added to this list: the match is exhaustive.
             match provider {
@@ -304,7 +310,8 @@ mod tests {
                 | ModelProvider::OpenRouter
                 | ModelProvider::GoogleVertex
                 | ModelProvider::QwenTokenPlanIndividual
-                | ModelProvider::Meta => {}
+                | ModelProvider::Meta
+                | ModelProvider::CommandCode => {}
             }
             assert_eq!(ModelProvider::from_id(provider.as_str()), Some(provider));
             assert_eq!(
@@ -341,6 +348,11 @@ mod tests {
         );
         assert_eq!(ModelProvider::from_id("meta"), Some(ModelProvider::Meta));
         assert_eq!(ModelProvider::Meta.name(), "Meta");
+        assert_eq!(
+            ModelProvider::from_id("command-code"),
+            Some(ModelProvider::CommandCode)
+        );
+        assert_eq!(ModelProvider::CommandCode.name(), "Command Code");
         assert_eq!(ModelProvider::from_id("mistral"), None);
     }
 }

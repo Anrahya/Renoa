@@ -228,6 +228,9 @@ function requireCredential(
   if (provider === "meta" && credential.type !== "api_key") {
     throw new Error("Meta requires an API key");
   }
+  if (provider === "command-code" && credential.type !== "api_key") {
+    throw new Error("Command Code requires an API key");
+  }
   return credential;
 }
 

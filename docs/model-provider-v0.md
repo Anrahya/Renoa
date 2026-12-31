@@ -2,7 +2,7 @@
 
 `@renoa/model-provider` is the Node process that translates Renoa's
 provider-neutral model contract into Anthropic, xAI, OpenCode Go, DeepSeek,
-OpenRouter, Google Vertex AI, Qwen Token Plan Individual, and Meta API calls. The provider protocols and bundled catalogs come from Pi's published
+OpenRouter, Google Vertex AI, Qwen Token Plan Individual, Meta, and Command Code API calls. The provider protocols and bundled catalogs come from Pi's published
 `@earendil-works/pi-ai` package, pinned to an exact version; Renoa owns the
 contract mapping, credentials, retry, and request identity around it.
 
@@ -20,6 +20,7 @@ speaks the same stdin/stdout protocol and environment contract.
 - Google Vertex AI over an API key bound to a service account, with its project
 - Qwen Token Plan Individual over its API key
 - Meta over its API key
+- Command Code over its Provider API key
 - OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google
   Vertex transports
 - one retry policy: Pi's own client retries are off (`maxRetries: 0`)
@@ -61,6 +62,7 @@ without a sibling `worker.js` are not cached across calls.
 | Google Vertex AI | API key and project | Vertex through Google's SDK, under the key's project and location, from the bundled catalog only |
 | Qwen Token Plan Individual | API key | Chat Completions at `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1`, from the bundled catalog |
 | Meta | API key | Responses at `https://api.meta.ai/v1`, from the bundled catalog plus `muse-ember-1.1` until Pi lists it there |
+| Command Code | API key | Chat Completions at `https://api.commandcode.ai/provider/v1`, from Renoa's pinned catalog (`deepseek/deepseek-v4.1-flash`) |
 
 OpenCode availability comes from its official `/inference/go/v1/models` endpoint.
 Limits, modalities, tool support, costs, and reasoning levels come from the
@@ -210,7 +212,7 @@ pnpm --dir adapters/model-provider-node install --frozen-lockfile --ignore-scrip
 pnpm --dir adapters/model-provider-node build
 export RENOA_MODEL_BRIDGE="$PWD/adapters/model-provider-node/dist/src/main.js"
 export RENOA_MODEL_AUTH_STORE="$HOME/.config/renoa/pi-auth.sqlite"
-export RENOA_MODEL_PROVIDERS=xai,opencode-go # any of anthropic, xai, opencode-go, deepseek, openrouter, google-vertex, qwen-token-plan-individual, meta
+export RENOA_MODEL_PROVIDERS=xai,opencode-go # any of anthropic, xai, opencode-go, deepseek, openrouter, google-vertex, qwen-token-plan-individual, meta, command-code
 export RENOA_MODEL_PROVIDER=opencode-go # default for new ACP sessions
 export RENOA_MODEL=deepseek-v4-pro
 export RENOA_MODEL_REASONING=high # optional
@@ -219,7 +221,7 @@ export RENOA_MODEL_REASONING=high # optional
 Authenticate with `pnpm --dir adapters/model-provider-node auth:xai`,
 `auth:opencode-go`, `auth:deepseek`, `auth:anthropic`, `auth:openrouter`,
 `auth:google-vertex` (with `GOOGLE_CLOUD_PROJECT` and an optional
-`GOOGLE_CLOUD_LOCATION`, default `global`), `auth:qwen-token-plan-individual`, or `auth:meta`; API keys are read from standard input. The RCP Pi node still uses `RENOA_PI_*` harness settings
+`GOOGLE_CLOUD_LOCATION`, default `global`), `auth:qwen-token-plan-individual`, `auth:meta`, or `auth:command-code`; API keys are read from standard input. The RCP Pi node still uses `RENOA_PI_*` harness settings
 and is not this adapter.
 
 `renoa-agent` exposes enabled models as `provider/model` ACP identities. The
