@@ -14,6 +14,7 @@ const PROVIDERS = [
   { id: "deepseek", label: "DeepSeek" },
   { id: "qwen-token-plan-individual", label: "Qwen Token Plan Individual" },
   { id: "meta", label: "Meta" },
+  { id: "command-code", label: "Command Code" },
 ] as const;
 
 for (const { id, label } of PROVIDERS) {

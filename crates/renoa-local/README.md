@@ -69,7 +69,7 @@ pnpm --dir adapters/mcp-registry-node build
 
 Enroll provider credentials into an owner-only SQLite file before starting the
 host. SuperGrok uses `pnpm --dir adapters/model-provider-node auth:xai`.
-OpenCode Go, DeepSeek, Anthropic, OpenRouter, Google Vertex AI, Qwen Token Plan Individual, and Meta use the non-echoing piped-key flow (a Vertex key also needs the project it belongs to):
+OpenCode Go, DeepSeek, Anthropic, OpenRouter, Google Vertex AI, Qwen Token Plan Individual, Meta, and Command Code use the non-echoing piped-key flow (a Vertex key also needs the project it belongs to):
 
 ```sh
 printf '%s' "$OPENCODE_API_KEY" | pnpm --dir adapters/model-provider-node auth:opencode-go
@@ -79,6 +79,7 @@ printf '%s' "$OPENROUTER_API_KEY" | pnpm --dir adapters/model-provider-node auth
 printf '%s' "$GOOGLE_CLOUD_API_KEY" | GOOGLE_CLOUD_PROJECT=my-project pnpm --dir adapters/model-provider-node auth:google-vertex
 printf '%s' "$QWEN_TOKEN_PLAN_API_KEY" | pnpm --dir adapters/model-provider-node auth:qwen-token-plan-individual
 printf '%s' "$META_API_KEY" | pnpm --dir adapters/model-provider-node auth:meta
+printf '%s' "$CMD_API_KEY" | pnpm --dir adapters/model-provider-node auth:command-code
 ```
 
 Existing `~/.config/renoa/pi-auth.sqlite` files remain the credential store.
@@ -90,7 +91,7 @@ Then configure one model and run a turn:
 ```sh
 export RENOA_MODEL_BRIDGE='/absolute/path/to/adapters/model-provider-node/dist/src/main.js'
 export RENOA_MODEL_AUTH_STORE='/absolute/path/to/pi-auth.sqlite'
-export RENOA_MODEL_PROVIDER='xai' # or anthropic, opencode-go, deepseek, openrouter, google-vertex, qwen-token-plan-individual, meta
+export RENOA_MODEL_PROVIDER='xai' # or anthropic, opencode-go, deepseek, openrouter, google-vertex, qwen-token-plan-individual, meta, command-code
 export RENOA_MODEL='grok-4.7'
 export RENOA_MODEL_REASONING='high' # optional: off|minimal|low|medium|high|xhigh|max
 export RENOA_MCP_ADAPTER='/absolute/path/to/adapters/mcp-client-node/dist/src/main.js'

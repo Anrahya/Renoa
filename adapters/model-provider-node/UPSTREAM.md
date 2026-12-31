@@ -102,3 +102,14 @@ published.
 Pi's `meta` catalog (including `muse-ember-1.1`) and `openai-responses`
 transport (at `https://api.meta.ai/v1`) are used as published. Renoa uses Meta
 Model API keys only (not Meta's Muse subscription OAuth).
+
+## Command Code
+
+Command Code is not in Pi's bundled provider catalog. Renoa owns its pinned
+`command-code` catalog (`src/providers/command-code.ts`, currently
+`deepseek/deepseek-v4.1-flash`) over Pi's `openai-completions` transport at
+`https://api.commandcode.ai/provider/v1` using a Command Code Provider API key
+and DeepSeek thinking/reasoning compatibility settings, verified 2027-01-01
+against `https://api.commandcode.ai/provider/v1/models` and live
+`/provider/v1/chat/completions` probes. No external Command Code provider code
+is copied.

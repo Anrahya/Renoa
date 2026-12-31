@@ -20,6 +20,7 @@ export type ApiKeyProvider = Extract<
   | "google-vertex"
   | "qwen-token-plan-individual"
   | "meta"
+  | "command-code"
 >;
 
 /** Stores the API key read from standard input; the key is never printed. */

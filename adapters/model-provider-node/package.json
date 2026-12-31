@@ -9,6 +9,7 @@
   },
   "scripts": {
     "auth:anthropic": "pnpm run build && node dist/src/auth-anthropic.js",
+    "auth:command-code": "pnpm run build && node dist/src/auth-command-code.js",
     "auth:deepseek": "pnpm run build && node dist/src/auth-deepseek.js",
     "auth:google-vertex": "pnpm run build && node dist/src/auth-google-vertex.js",
     "auth:meta": "pnpm run build && node dist/src/auth-meta.js",
